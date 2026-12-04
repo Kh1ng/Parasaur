@@ -1,10 +1,42 @@
 name: Frontend
 
+# Runs only for changes that can reach the web app, the server it is tested
+# against, or the scripts these jobs call. A Rust-only or docs-only change
+# skips the browser suite (about eight runner-minutes).
 on:
   push:
     branches: [main]
+    # Keep this list identical to the pull_request list below.
+    paths:
+      - '.github/workflows/frontend.yml'
+      - 'apps/web/**'
+      - 'apps/server/**'
+      - 'apps/desktop/**'
+      - 'packages/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'tsconfig.base.json'
+      - 'scripts/dev-runner*'
+      - 'scripts/prebuilt-worker-prerequisites*'
+      - 'scripts/test-desktop-settings.mjs'
+      - 'scripts/dashboard-recovery*'
+      - 'scripts/navigation-presentation*'
   pull_request:
     branches: [main]
+    paths:
+      - '.github/workflows/frontend.yml'
+      - 'apps/web/**'
+      - 'apps/server/**'
+      - 'apps/desktop/**'
+      - 'packages/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'tsconfig.base.json'
+      - 'scripts/dev-runner*'
+      - 'scripts/prebuilt-worker-prerequisites*'
+      - 'scripts/test-desktop-settings.mjs'
+      - 'scripts/dashboard-recovery*'
+      - 'scripts/navigation-presentation*'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

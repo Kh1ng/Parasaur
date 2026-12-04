@@ -83,15 +83,21 @@ test('workflow git diff excludes base-only changes and includes deleted/renamed 
     assert.equal(result.status, 0, result.stderr);
     const matrix = JSON.parse(readFileSync(output, 'utf8').split('\n')[0].slice('matrix='.length));
     assert.deepEqual(matrix.include.map(row => row.language), ['rust', 'swift']);
-    for (const event of ['push', 'schedule', 'workflow_dispatch']) {
+    const select = env => {
       writeFileSync(output, '');
-      const full = spawnSync('bash', ['-c', script], {
-        cwd: dir, encoding: 'utf8',
-        env: { ...process.env, EVENT_NAME: event, BASE_SHA: base, HEAD_SHA: head, GITHUB_OUTPUT: output },
+      const run = spawnSync('bash', ['-c', script], {
+        cwd: dir, encoding: 'utf8', env: { ...process.env, HEAD_SHA: head, GITHUB_OUTPUT: output, ...env },
       });
-      assert.equal(full.status, 0, full.stderr);
-      const fullMatrix = JSON.parse(readFileSync(output, 'utf8').split('\n')[0].slice('matrix='.length));
-      assert.deepEqual(fullMatrix, codeqlScope([], true), `${event} scans every language`);
+      assert.equal(run.status, 0, run.stderr);
+      return JSON.parse(readFileSync(output, 'utf8').split('\n')[0].slice('matrix='.length));
+    };
+    assert.deepEqual(select({ EVENT_NAME: 'push', BASE_SHA: base }).include.map(row => row.language),
+      ['rust', 'swift'], 'a push scans the languages it changed');
+    const unknown = '1'.repeat(40);
+    assert.deepEqual(select({ EVENT_NAME: 'push', BASE_SHA: unknown }), codeqlScope([], true),
+      'a push from an unknown commit scans every language');
+    for (const event of ['schedule', 'workflow_dispatch']) {
+      assert.deepEqual(select({ EVENT_NAME: event, BASE_SHA: base }), codeqlScope([], true), `${event} scans every language`);
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

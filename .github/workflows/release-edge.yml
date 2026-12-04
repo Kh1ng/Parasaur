@@ -1,18 +1,20 @@
 name: Release — Edge channel
 
-# Issue #1416: a green merge to main publishes a versioned build through a
-# prerelease "edge" channel, so no tag is needed for every merge and every
-# GAH surface (central, workers, the desktop app) can show "Update
-# available" against the same artifacts. The moving prerelease tag `edge`
-# is deleted and recreated per publish; the versioned truth lives in the
-# edge-manifest.json asset (product version + commit + SHA-256 per asset).
+# Issue #1416: main publishes a versioned build through a prerelease "edge"
+# channel, so no tag is needed and every GAH surface (central, workers, the
+# desktop app) can show "Update available" against the same artifacts. The
+# moving prerelease tag `edge` is deleted and recreated per publish; the
+# versioned truth lives in the edge-manifest.json asset (product version +
+# commit + SHA-256 per asset).
+#
+# Started by hand (Actions > Release — Edge channel > Run workflow, on main).
+# It used to follow every green merge, which cost about 20 runner-minutes a
+# merge, a quarter of them on macOS, for builds no node was installing. The
+# trusted-source gate still accepts a `workflow_run` event so that trigger
+# can be restored by adding it back here.
 
 on:
   workflow_dispatch:
-  workflow_run: # zizmor: ignore[dangerous-triggers] -- every job is gated on trusted-source below
-    workflows: ["CI"]
-    types: [completed]
-    branches: [main]
 
 permissions:
   contents: read
