@@ -3,7 +3,7 @@ name = "gah-desktop"
 version = "0.3.0"
 description = "GAH desktop control surface and worker controls"
 authors = ["Kh1ng"]
-license = "MIT"
+license = "AGPL-3.0-only"
 repository = "https://github.com/Kh1ng/git-agent-harness"
 edition = "2021"
 

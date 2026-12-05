@@ -1,7 +1,7 @@
 {
   "name": "gah-server",
   "version": "0.3.0",
-  "license": "MIT",
+  "license": "AGPL-3.0-only",
   "type": "module",
   "main": "dist/bin.js",
   "bin": {

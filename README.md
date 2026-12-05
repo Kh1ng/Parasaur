@@ -1092,3 +1092,13 @@ tests — implement until they pass, then remove the ignore.
   config is caught at setup time, not inside a paid dispatch loop. Doctor
   passing should mean "dispatch will not waste money on config errors".
 - **Smart MR titles from ticket**: Parse `Suggested MR Title:` field from the ticket file and use it as the MR title instead of the generic `[GAH] improve: <repo>`. Fall back to generic if field not present.
+
+## License
+
+Parasaur is free software, licensed under the
+[GNU Affero General Public License, version 3](LICENSE) (`AGPL-3.0-only`).
+If you run a modified version as a network service, the license requires you
+to offer its users the source of your version.
+
+The hosted enterprise service is a separate product under its own terms and is
+not part of this repository.
