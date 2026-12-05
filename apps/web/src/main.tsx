@@ -6,11 +6,14 @@ import { WebSocketProvider } from './ws/WebSocketContext.js';
 import { useUiStore } from './store/uiStore.js';
 import { applyTheme } from './lib/themes.js';
 import { withBasePath } from './lib/basePath.js';
+import { installStaleBuildReload } from './lib/staleBuild.js';
 import './index.css';
 
 // The embed route's root is code-split with the chat it renders; the
 // dashboard's entry bundle carries neither.
 const EmbedApp = lazy(() => import('./pages/EmbedPage.js').then((module) => ({ default: module.EmbedApp })));
+
+installStaleBuildReload();
 
 // Apply the persisted/default theme before first paint.
 applyTheme(useUiStore.getState().theme);
