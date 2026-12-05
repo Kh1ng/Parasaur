@@ -92,7 +92,7 @@ test('workflow git diff excludes base-only changes and includes deleted/renamed 
       return JSON.parse(readFileSync(output, 'utf8').split('\n')[0].slice('matrix='.length));
     };
     assert.deepEqual(select({ EVENT_NAME: 'push', BASE_SHA: base }).include.map(row => row.language),
-      ['rust', 'swift'], 'a push scans the languages it changed');
+      ['javascript-typescript', 'rust', 'swift'], 'a rewritten push compares both tips, including old-only files');
     const unknown = '1'.repeat(40);
     assert.deepEqual(select({ EVENT_NAME: 'push', BASE_SHA: unknown }), codeqlScope([], true),
       'a push from an unknown commit scans every language');
