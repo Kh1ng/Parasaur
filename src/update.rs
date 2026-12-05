@@ -613,13 +613,9 @@ fn resolve_web_deploy_root(configured: Option<OsString>) -> Result<Option<PathBu
     Ok(Some(root))
 }
 
-/// Runs the `apps/web` workspace build directly rather than the root
-/// `build:web` script. `build:web` carries an npm `prebuild:web` lifecycle
-/// hook that reruns the whole server integration suite -- fine for CI, but
-/// on the production host it can hang on a flaky integration test (issue
-/// #1010) and wedge the updater before it ever restarts the server. CI still
-/// calls `npm run build:web` and keeps exercising that hook; only this
-/// deploy path skips it.
+/// Builds the `apps/web` workspace directly. An update must never run the
+/// server test suite: a hung test once wedged the updater before it could
+/// restart the server (issue #1010).
 const WEB_BUILD_ARGS: &[&str] = &["run", "--workspace=apps/web", "build"];
 
 /// Deploys `apps/web/dist` into the configured web root. Ordering makes the

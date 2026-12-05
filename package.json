@@ -16,7 +16,6 @@
     "build:contracts": "npm run --workspace=packages/contracts build",
     "build:shared": "npm run --workspace=packages/shared build",
     "build:server": "npm run build:contracts && npm run build:shared && npm run --workspace=apps/server build",
-    "prebuild:web": "npm run test:server",
     "build:web": "npm run --workspace=apps/web build",
     "build:all": "npm run build && npm run build:desktop",
     "build:desktop": "npm run --workspace=apps/desktop build",

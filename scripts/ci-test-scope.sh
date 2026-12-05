@@ -9,6 +9,9 @@ while IFS= read -r -d '' path; do
       has_rust_changes=true
       has_desktop_changes=true
       ;;
+    # Node-only scripts and their tests. No Rust build or test reads them.
+    scripts/*.test.mjs|scripts/codeql-scope.mjs|scripts/dev-runner.js|scripts/test-supabase-*)
+      ;;
     Cargo.toml|Cargo.lock|build.rs|.cargo/*|src/*|tests/*|scripts/*)
       has_rust_changes=true
       ;;

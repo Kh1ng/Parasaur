@@ -710,8 +710,8 @@ test('a session preview auto-detects its server and releases live connections on
   // previewProxy.ts), but a node whose tailscaled runs in userspace-network
   // mode (no TUN) can report a Tailscale IP that black-holes a self-connect
   // from this same process -- the http.get() below would hang until the
-  // whole test's 30s timeout, wedging `gah update`'s web-build prebuild
-  // gate. Tailscale detection itself is covered hermetically in
+  // whole test's 30s timeout (this once wedged `gah update`, issue #1010).
+  // Tailscale detection itself is covered hermetically in
   // tailscaleDetect.test.ts; this test only needs a reachable target.
   previewProxy.configure({ advertiseHost: '127.0.0.1' });
 

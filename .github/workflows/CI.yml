@@ -208,7 +208,9 @@ jobs:
       - name: Check Supabase config and migration hygiene
         run: node --test scripts/supabase-hygiene.test.mjs
 
-      # The prebuild hook runs all server and mock-control-plane tests.
+      - name: Run server and mock-control-plane tests
+        run: npm run test:server
+
       - name: Build frontend assets
         run: npm run build:web
 

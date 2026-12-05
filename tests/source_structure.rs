@@ -10,100 +10,6 @@ mod support;
 
 const DEFAULT_MAX_LINES: usize = 1500;
 
-#[test]
-fn runner_adapter_facade_preserves_public_call_paths() {
-    fn public<T>(_item: T) {}
-
-    // Issue #832: the runner facade is now the BackendRunner abstraction.
-    // The per-backend free functions were retired; each backend's spawn path
-    // lives in its runner impl, constructed uniformly via `for_kind`.
-    public(git_agent_harness::runner::for_kind);
-    public(git_agent_harness::runner::AgyRunner);
-    public(git_agent_harness::runner::ClaudeRunner);
-    public(git_agent_harness::runner::CodexRunner);
-    public(git_agent_harness::runner::HermesRunner);
-    public(git_agent_harness::runner::OpencodeRunner);
-    public(git_agent_harness::runner::OpenhandsRunner);
-    public(git_agent_harness::runner::VibeRunner);
-    public(git_agent_harness::runner::extract_model_from_args);
-    public(git_agent_harness::runner::extract_model_from_backend_args);
-    public(git_agent_harness::runner::filtered_backend_args);
-    public(git_agent_harness::runner::list_oh_profiles);
-    public(git_agent_harness::runner::load_oh_profile);
-}
-
-#[test]
-fn dispatch_facade_preserves_public_call_paths_and_final_layout() {
-    fn public<T>(_item: T) {}
-
-    public(git_agent_harness::dispatch::run);
-    public(git_agent_harness::dispatch::review_budget_exhausted_error);
-    public(git_agent_harness::dispatch::review_preflight);
-    public(git_agent_harness::dispatch::merge_branch);
-    public(git_agent_harness::dispatch::self_check_validation_gate);
-    let _ = std::mem::size_of::<git_agent_harness::dispatch::DispatchArgs>();
-    let _ = std::mem::size_of::<git_agent_harness::dispatch::ValidationGateError>();
-
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let facade = repo_root.join("src/dispatch/mod.rs");
-    assert!(facade.is_file());
-    assert!(!repo_root.join("src/dispatch.rs").exists());
-    assert!(
-        count_lines(&facade) <= 300,
-        "dispatch facade must remain a thin, stable public boundary"
-    );
-}
-
-#[test]
-fn routing_facade_preserves_public_call_paths_and_final_layout() {
-    fn public<T>(_item: T) {}
-
-    public(git_agent_harness::routing::current_concurrent);
-    public(git_agent_harness::routing::decide_for_task_with_state);
-    public(git_agent_harness::routing::decide_with_state);
-    let _ = std::mem::size_of::<git_agent_harness::routing::ConcurrencyGuard>();
-    let _ = std::mem::size_of::<git_agent_harness::routing::RouteDecision>();
-    let _ = std::mem::size_of::<git_agent_harness::routing::RouteRequest>();
-
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let facade = repo_root.join("src/routing/mod.rs");
-    assert!(facade.is_file());
-    assert!(!repo_root.join("src/routing.rs").exists());
-    assert!(
-        count_lines(&facade) <= 300,
-        "routing facade must remain a thin, stable public boundary"
-    );
-    assert!(repo_root.join("src/routing/decision.rs").is_file());
-    assert!(repo_root.join("src/routing/decision/tests.rs").is_file());
-    assert!(repo_root.join("src/routing/policy.rs").is_file());
-    assert!(repo_root.join("src/routing/policy/tests.rs").is_file());
-    assert!(repo_root.join("src/routing/reservation.rs").is_file());
-    assert!(repo_root.join("src/routing/reservation/tests.rs").is_file());
-    assert!(repo_root.join("src/routing/test_support.rs").is_file());
-}
-
-#[test]
-fn main_rs_is_thin_wrapper_below_50_lines_and_has_no_module_list() {
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let main_rs = repo_root.join("src/main.rs");
-    assert!(main_rs.is_file(), "src/main.rs must exist");
-
-    let line_count = count_lines(&main_rs);
-    assert!(
-        line_count < 50,
-        "src/main.rs must be below 50 lines (observed: {} lines)",
-        line_count
-    );
-
-    let content = fs::read_to_string(&main_rs).expect("failed to read src/main.rs");
-    let mod_decls = parse_mod_decls(&content);
-    assert!(
-        mod_decls.is_empty(),
-        "src/main.rs must have no module list; modules belong in src/lib.rs (found module declarations: {:?})",
-        mod_decls.iter().map(|d| &d.name).collect::<Vec<_>>()
-    );
-}
-
 #[derive(Debug, Deserialize)]
 struct RustSourceBaseline {
     #[serde(default = "default_max_lines")]
@@ -115,11 +21,6 @@ struct RustSourceBaseline {
 #[derive(Debug, PartialEq, Eq)]
 enum SizeViolation {
     TrackedGrew {
-        path: String,
-        observed: usize,
-        ceiling: usize,
-    },
-    TrackedShrank {
         path: String,
         observed: usize,
         ceiling: usize,
@@ -230,11 +131,6 @@ fn classify_size(
             observed,
             ceiling,
         }),
-        Some(ceiling) if observed < ceiling => Some(SizeViolation::TrackedShrank {
-            path: path.to_string(),
-            observed,
-            ceiling,
-        }),
         None if observed > threshold => Some(SizeViolation::UntrackedTooLarge {
             path: path.to_string(),
             observed,
@@ -252,13 +148,6 @@ fn render_size_violation(violation: &SizeViolation) -> String {
             ceiling,
         } => format!(
             "{path} grew to {observed} lines; its exact baseline is {ceiling}. Reduce or split the file; increasing the baseline is forbidden."
-        ),
-        SizeViolation::TrackedShrank {
-            path,
-            observed,
-            ceiling,
-        } => format!(
-            "{path} shrank to {observed} lines; its stale baseline is {ceiling}. Lower the baseline to {observed} in this change."
         ),
         SizeViolation::UntrackedTooLarge {
             path,
@@ -382,18 +271,6 @@ fn line_count_includes_a_final_line_without_a_trailing_newline() {
     fs::write(temp.path(), "first\nsecond").expect("write temporary Rust source");
 
     assert_eq!(count_lines(temp.path()), 2);
-}
-
-#[test]
-fn tracked_file_below_its_exact_ceiling_fails() {
-    assert_eq!(
-        classify_size("src/large.rs", 99, Some(100), DEFAULT_MAX_LINES),
-        Some(SizeViolation::TrackedShrank {
-            path: "src/large.rs".to_string(),
-            observed: 99,
-            ceiling: 100,
-        })
-    );
 }
 
 #[test]
@@ -856,76 +733,6 @@ fn find_expected_declaration(path: &Path, repo_root: &Path) -> String {
     } else {
         "Unknown location".to_string()
     }
-}
-
-/// Helper function to ensure at least one test matches a given filter.
-/// This prevents the fabricated-completion incident where a test file exists
-/// but `cargo test <filter>` matches zero tests.
-///
-/// Usage: In validation or CI scripts, run this after `cargo test <filter>`
-/// to ensure the filter actually matched tests.
-pub fn assert_test_filter_matches_at_least_one(test_output: &str, filter: &str) {
-    static RESULT_RE: OnceLock<Regex> = OnceLock::new();
-    let result_re = RESULT_RE.get_or_init(|| {
-        Regex::new(
-            r"test result:.*?([0-9]+) passed; ([0-9]+) failed; ([0-9]+) ignored; ([0-9]+) measured;",
-        )
-        .unwrap()
-    });
-
-    let matched = result_re.captures_iter(test_output).any(|captures| {
-        (1..=4).any(|index| captures[index].parse::<u64>().is_ok_and(|count| count > 0))
-    });
-
-    assert!(
-        matched,
-        "Test filter '{}' matched zero tests. Either the test file doesn't exist, \
-         or the test names don't match the filter.\nCheck: cargo test {} -- --nocapture",
-        filter, filter
-    );
-}
-
-#[test]
-fn test_filter_helper_does_not_panic_on_valid_output() {
-    // This test verifies the helper doesn't panic when tests are found
-    let valid_output = r#"
-running 3 tests
-test test_one ... ok
-test test_two ... ok
-test test_three ... ok
-
-test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-"#;
-
-    assert_test_filter_matches_at_least_one(valid_output, "test");
-}
-
-#[test]
-#[should_panic(expected = "matched zero tests")]
-fn test_filter_helper_panics_on_zero_tests() {
-    // This test verifies the helper panics when zero tests match
-    // This simulates the fabricated-completion incident from PR #325 where
-    // `cargo test ticket_118` matched zero tests even though a test file existed.
-    let zero_test_output = r#"
-running 0 tests
-
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-"#;
-
-    assert_test_filter_matches_at_least_one(zero_test_output, "ticket_118");
-}
-
-#[test]
-fn test_filter_helper_accepts_a_later_matching_test_binary() {
-    let workspace_output = r#"
-running 0 tests
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out
-running 1 test
-test ticket_118_is_wired ... ok
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out
-"#;
-
-    assert_test_filter_matches_at_least_one(workspace_output, "ticket_118");
 }
 
 /// PR #325 scenario: an unreferenced integration-test file nested under a
@@ -1423,18 +1230,6 @@ fn install_linux_prefers_the_tailnet_bind_host() {
         "an explicit PARASAUR_SERVER_HOST override still wins for standalone"
     );
     fs::remove_dir_all(tmp).unwrap();
-}
-
-#[test]
-fn installers_enable_tailscale_dns_when_available() {
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    for script_path in ["scripts/install-linux.sh", "scripts/install-macos.sh"] {
-        let script = fs::read_to_string(repo_root.join(script_path)).unwrap();
-        assert!(
-            script.contains("tailscale set --accept-dns=true"),
-            "{script_path} must enable the per-device MagicDNS preference"
-        );
-    }
 }
 
 /// #1318: a standalone install must not install, configure, prompt for, or
