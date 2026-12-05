@@ -59,6 +59,13 @@ function boundedString(value: unknown, limit: number): string | null {
   return value;
 }
 
+/** A project path, ref or file path. These go into the first chat message as page context, and
+ * anyone can write them into a link. Without white space they stay names and cannot be sentences. */
+function nameField(value: unknown, limit: number): string | null {
+  const text = value === undefined ? null : boundedString(value, limit);
+  return text !== null && !/\s/.test(text) ? text : null;
+}
+
 function httpOrigin(value: string): string | null {
   try {
     const url = new URL(value);
@@ -96,15 +103,15 @@ export function readEmbedContext(fields: { gitlab?: unknown; url?: unknown; proj
     : null;
   const iidText = typeof fields.iid === 'number' ? String(fields.iid) : boundedString(fields.iid, 32);
   const iid = iidText !== null && /^\d{1,10}$/.test(iidText) && !iidText.startsWith('0') ? Number(iidText) : null;
-  const project = fields.project === undefined ? null : boundedString(fields.project, CONTEXT_FIELD_LIMIT);
+  const project = nameField(fields.project, CONTEXT_FIELD_LIMIT);
   return {
     gitlab,
     url,
     project: project !== null && !project.startsWith('/') ? project : null,
     kind,
     iid,
-    ref: fields.ref === undefined ? null : boundedString(fields.ref, CONTEXT_FIELD_LIMIT),
-    path: fields.path === undefined ? null : boundedString(fields.path, CONTEXT_URL_LIMIT)
+    ref: nameField(fields.ref, CONTEXT_FIELD_LIMIT),
+    path: nameField(fields.path, CONTEXT_URL_LIMIT)
   };
 }
 
