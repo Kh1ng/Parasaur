@@ -337,6 +337,13 @@
     background-color: rgb(var(--accent) / 0.15);
   }
 
+  /* Muted text is below 4.5:1 on the tint that marks a selected row, in every
+     theme. On that tint it takes the secondary colour, which is above 5:1. */
+  .bg-accent\/10 .text-muted,
+  .bg-accent\/15 .text-muted {
+    color: rgb(var(--ink-secondary));
+  }
+
   /* Beside the main panel the sidebar is a narrow column whatever the
      viewport, so page grids inside it stack. */
   @media (min-width: 1280px) {
