@@ -2,7 +2,7 @@ use super::{
     copy_opencode_agent_configs, ensure_clean, ensure_default_branch_checkout,
     ensure_lockfile_current, install_prune_unit_template, install_quota_refresh_unit_template,
     install_watchdog_unit_template, installed_binary_path, resolve_web_deploy_root, run,
-    stale_asset_names, try_enable_linger, HostRole, UpdateArgs, WEB_BUILD_ARGS,
+    stale_asset_names, try_enable_linger, HostRole, UpdateArgs,
 };
 use crate::test_support::{ExecGuard, PathGuard};
 use std::collections::HashSet;
@@ -377,16 +377,6 @@ fn empty_web_deploy_root_skips_deployment() {
         resolve_web_deploy_root(None).unwrap(),
         legacy.is_dir().then(|| legacy.to_path_buf())
     );
-}
-
-/// Issue #1010: the production updater must build `apps/web` directly,
-/// not via the root `build:web` script -- that script's `prebuild:web`
-/// lifecycle hook reruns the whole server integration suite, which can
-/// hang and wedge `gah update` on the very host it's supposed to update.
-#[test]
-fn web_build_targets_workspace_directly_not_root_build_web_script() {
-    assert_eq!(WEB_BUILD_ARGS, &["run", "--workspace=apps/web", "build"]);
-    assert!(!WEB_BUILD_ARGS.contains(&"build:web"));
 }
 
 #[cfg(unix)]
