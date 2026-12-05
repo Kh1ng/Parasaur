@@ -149,7 +149,7 @@ test('session error links cannot navigate inside the mobile dashboard', async ({
     Object.defineProperty(window, 'webkit', { configurable: true, value: { messageHandlers: { gahController: {} } } });
   });
   const session = {
-    id: 'failed-session', providerKind: 'claude' as const, status: 'failed' as const,
+    id: 'failed-session', providerKind: 'claude' as const, status: 'error' as const,
     repo: 'owner/repo', mode: 'fix', target: '#1', backend: 'claude',
     error: '[Local link](/work) [External help](https://example.test/help)',
   };
