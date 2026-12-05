@@ -367,10 +367,12 @@ export async function runReportSeries(
  * detail/attempt-timeline view.
  */
 export async function runLedgerWork(workId: string, config?: string): Promise<LedgerEntry[]> {
-  const args = ['ledger', 'work', workId, '--json'];
+  const args = ['ledger', 'work', '--json'];
   if (config) {
     args.push('--config-path', config);
   }
+  // The id comes from a request. After `--` it is always the work id, never an option.
+  args.push('--', workId);
   return runJsonCommand<LedgerEntry[]>(args, config);
 }
 
@@ -422,13 +424,14 @@ export function runCancelDispatch(workId: string, profile?: string, runId?: stri
 export async function runLedgerClearAttempts(
   options: { profile: string; workId: string; dryRun?: boolean; config?: string }
 ): Promise<void> {
-  const args = ['ledger', 'clear-attempts', '--profile', options.profile, options.workId];
+  const args = ['ledger', 'clear-attempts', '--profile', options.profile];
   if (options.dryRun) {
     args.push('--dry-run');
   }
   if (options.config) {
     args.push('--config-path', options.config);
   }
+  args.push('--', options.workId);
   return runVoidCommand(args, options.config, 'gah ledger clear-attempts');
 }
 
@@ -476,13 +479,14 @@ export async function runAvailabilityClear(
 export async function runHoldSet(
   options: { profile: string; workId: string; reason?: string; config?: string }
 ): Promise<void> {
-  const args = ['hold', 'set', '--profile', options.profile, options.workId];
+  const args = ['hold', 'set', '--profile', options.profile];
   if (options.reason) {
     args.push('--reason', options.reason);
   }
   if (options.config) {
     args.push('--config-path', options.config);
   }
+  args.push('--', options.workId);
   return runVoidCommand(args, options.config, 'gah hold set');
 }
 
@@ -493,10 +497,11 @@ export async function runHoldSet(
 export async function runHoldClear(
   options: { profile: string; workId: string; config?: string }
 ): Promise<void> {
-  const args = ['hold', 'clear', '--profile', options.profile, options.workId];
+  const args = ['hold', 'clear', '--profile', options.profile];
   if (options.config) {
     args.push('--config-path', options.config);
   }
+  args.push('--', options.workId);
   return runVoidCommand(args, options.config, 'gah hold clear');
 }
 

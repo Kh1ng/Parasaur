@@ -20,6 +20,7 @@ import {
   runQuota,
   startLoop,
   stopLoop,
+  runLedgerWork, runLedgerClearAttempts, runHoldSet, runHoldClear,
 } from './gahCli.js';
 
 test('native work checks require the explicit CLI flag and affirmative work evidence', async () => {
@@ -946,4 +947,18 @@ exit 0
     if (original === undefined) delete process.env.PARASAUR_BINARY;else process.env.PARASAUR_BINARY = original;
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('a work id from a request is passed after -- so it cannot be read as an option', async () => {
+  const workId = '--config-path=/somewhere/else';
+  // The stand-in succeeds only when its last two arguments are `--` and the id.
+  const restore = pinFakeGah(`for a; do prev=$last; last=$a; done
+[ "$prev" = -- ] && [ "$last" = '${workId}' ] || exit 9
+printf '[]\n'`);
+  try {
+    assert.deepEqual(await runLedgerWork(workId), []);
+    await runLedgerClearAttempts({ profile: 'fixture', workId, dryRun: true });
+    await runHoldSet({ profile: 'fixture', workId, reason: 'because' });
+    await runHoldClear({ profile: 'fixture', workId });
+  } finally { restore(); }
 });
