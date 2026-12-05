@@ -84,7 +84,8 @@ export function FactoryDispatchForm({ profile, repo, backends, nodes, accountSel
     <section className="card-padded" aria-label="Queue work">
       <h3 className="text-sm font-semibold text-primary mb-3 flex items-center gap-2"><Rocket size={15} aria-hidden="true" />Queue work</h3>
       <form onSubmit={event => { event.preventDefault(); dispatch(); }}>
-        <fieldset disabled={locked} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 min-w-0">
+        {/* The page gives this form a new key once the project's repo is known, which empties it. Do not accept input before then. */}
+        <fieldset disabled={locked || !repo} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 min-w-0">
           <label className="text-xs text-muted min-w-0">Mode
             <select aria-label="Mode" value={mode} onChange={event => { edit(); setMode(event.target.value as typeof mode); }} className={CONTROL}>
               {MODES.map(value => <option key={value}>{value}</option>)}
