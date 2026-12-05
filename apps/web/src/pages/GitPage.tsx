@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { FolderGit2, GitBranch, GitCommit, GitPullRequest, ExternalLink } from 'lucide-react';
 import { ExternalAnchor } from '../components/ExternalAnchor';
 import { useWsReconnectRefresh } from '../hooks/useWsReconnectRefresh.js';
@@ -39,7 +39,12 @@ export function GitPage() {
   const [reviewOpen, setReviewOpen] = useState(false);
   const [reviewTarget, setReviewTarget] = useState<ChatPrSummary | null>(null);
 
+  // Only the newest load may show its result. The page first asks for a default project name,
+  // then for the real one. Without this, the slower reply won: its error stayed on screen beside
+  // the right project's data.
+  const newestLoad = useRef(0);
   const load = async () => {
+    const mine = ++newestLoad.current;
     setLoading(true);
     setError(null);
     try {
@@ -53,15 +58,16 @@ export function GitPage() {
           return e instanceof Error ? e.message : String(e);
         }),
       ]);
+      if (mine !== newestLoad.current) return;
       setStatus(s);
       setLog(l);
       setPrs(p);
       setWorktrees(typeof w === 'string' ? null : w.worktrees.filter((worktree) => !worktree.main));
       setWorktreesError(typeof w === 'string' ? w : null);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (mine === newestLoad.current) setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setLoading(false);
+      if (mine === newestLoad.current) setLoading(false);
     }
   };
 
