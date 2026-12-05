@@ -49,6 +49,7 @@ export type SessionOptions = DispatchExecutionOptions & {
 
 type ProviderRegistryLike = {
   isProviderAvailable(kind: ProviderKind): boolean;
+  refreshAllFromGah?(): Promise<void>;
 };
 
 type PushBusLike = {
@@ -139,7 +140,9 @@ class SessionManagerImpl {
   private async startSessionFresh(options: SessionOptions): Promise<Session> {
     const sessionId = generateSessionId();
 
-    // Check if provider is available
+    // The registry reads the project list at start. A project added since then, such as the
+    // first one on a new install, is only seen after another read.
+    if (!this.providerRegistry.isProviderAvailable(options.providerKind)) await this.providerRegistry.refreshAllFromGah?.();
     if (!this.providerRegistry.isProviderAvailable(options.providerKind)) {
       throw new GAHError(
         `Provider ${options.providerKind} is not available`,

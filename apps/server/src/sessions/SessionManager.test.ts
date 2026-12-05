@@ -645,3 +645,16 @@ for (const [exitCode, signal, spawnFailed, reason] of [[0, null, false, 'exited'
     assert.deepEqual(manager.getAllSessions()[0]?.execution, session.execution);
   });
 }
+
+test('a provider that became available after the last read can start a session', async () => {
+  let available = false;
+  let reads = 0;
+  const manager = createSessionManager({ disableCleanupTimer: true, pushBus: { publish() {} },
+    providerRegistry: { isProviderAvailable: () => available, refreshAllFromGah: async () => { reads++; available = reads > 1; } },
+    dispatchRunner: () => ({ promise: new Promise(() => {}), cancel: async () => ({ cancelled: true }) }) });
+  const options: SessionOptions = { profile: 'fixture', providerKind: 'auto', instanceId: 'auto-0', repo: 'owner/repo', mode: 'fix' };
+  await assert.rejects(manager.startSession(options), { code: 'PROVIDER_NOT_AVAILABLE' });
+  const session = await manager.startSession(options);
+  assert.equal(reads, 2);
+  await manager.stopSession(session.id);
+});
