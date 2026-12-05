@@ -9,6 +9,20 @@ import { providerIcon } from '../lib/icons.js';
 import { formatDispatchName } from '../lib/format.js';
 import { ExternalAnchor } from './ExternalAnchor.js';
 
+function sessionErrorLink(href: string | undefined): string | undefined {
+  if (!href) return undefined;
+  try {
+    const url = new URL(href);
+    if ((url.protocol === 'https:' || url.protocol === 'http:')
+      && url.origin !== window.location.origin && !url.username && !url.password) {
+      return url.href;
+    }
+  } catch {
+    // Node error text can contain relative links and malformed URLs.
+  }
+  return undefined;
+}
+
 type SessionDetailModalProps = {
   session: Session;
   onClose: () => void;
@@ -113,7 +127,7 @@ export function SessionDetailModal({ session, onClose }: SessionDetailModalProps
               <h4 className="text-xs font-medium text-critical uppercase tracking-wide mb-1">Error</h4>
               <div className="text-sm text-primary">
                 {/* The text comes from the node. A link in it opens outside the dashboard, never in this tab. */}
-                <ReactMarkdown components={{ a: ({ node: _node, ...props }) => <ExternalAnchor {...props} /> }}>{session.error}</ReactMarkdown>
+                <ReactMarkdown components={{ a: ({ node: _node, href, ...props }) => <ExternalAnchor {...props} href={sessionErrorLink(href)} /> }}>{session.error}</ReactMarkdown>
               </div>
             </div>
           )}
