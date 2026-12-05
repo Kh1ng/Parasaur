@@ -2,7 +2,8 @@
 
 Pull requests scan only languages with changed source or build inputs.
 Each selected scan analyzes the complete language database, including unchanged source files.
-Pushes to `main`, the weekly schedule and manual runs scan all six languages.
+Pushes to `main` scan changes between the previous and new tips.
+The weekly schedule, manual runs, and pushes with no available previous tip scan all six languages.
 
 | Changed files | Selected scan | Runner |
 | --- | --- | --- |
