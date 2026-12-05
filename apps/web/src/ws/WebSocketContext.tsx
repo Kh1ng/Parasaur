@@ -146,11 +146,15 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
         // Status/event fetches remain available; activity is supplementary.
       }
     };
-    refreshActivity();
-    const timer = window.setInterval(refreshActivity, 5000);
+    // A hidden tab shows nothing, so it does not ask. It asks again as soon as it is shown.
+    const refreshIfShown = () => { if (document.visibilityState !== 'hidden') void refreshActivity(); };
+    refreshIfShown();
+    const timer = window.setInterval(refreshIfShown, 5000);
+    document.addEventListener('visibilitychange', refreshIfShown);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', refreshIfShown);
     };
   }, [activityProfile]);
 
