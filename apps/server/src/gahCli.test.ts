@@ -799,8 +799,16 @@ wait
         'grandchild must be terminated along with its parent process group'
       );
 
-      const dispatchResult = await dispatch.promise;
-      assert.notEqual(dispatchResult.exitCode, 0);
+      // The dispatch polls for its process group with a timer that does not
+      // hold the event loop. Hold the loop here, or Node can end the test file
+      // while this promise is still pending.
+      const holdLoop = setInterval(() => undefined, 50);
+      try {
+        const dispatchResult = await dispatch.promise;
+        assert.notEqual(dispatchResult.exitCode, 0);
+      } finally {
+        clearInterval(holdLoop);
+      }
     } finally {
       if (original === undefined) delete process.env.PARASAUR_BINARY;
       else process.env.PARASAUR_BINARY = original;
