@@ -7,6 +7,7 @@ import { useSessionOutput } from '../ws/sessionOutputStore.js';
 import { StatusBadge, type StatusTone } from './ui/StatusBadge.js';
 import { providerIcon } from '../lib/icons.js';
 import { formatDispatchName } from '../lib/format.js';
+import { ExternalAnchor } from './ExternalAnchor.js';
 
 type SessionDetailModalProps = {
   session: Session;
@@ -111,7 +112,8 @@ export function SessionDetailModal({ session, onClose }: SessionDetailModalProps
             <div className="mb-5 p-3 rounded-md badge-critical" style={{ background: 'rgb(var(--status-critical) / 0.08)' }}>
               <h4 className="text-xs font-medium text-critical uppercase tracking-wide mb-1">Error</h4>
               <div className="text-sm text-primary">
-                <ReactMarkdown>{session.error}</ReactMarkdown>
+                {/* The text comes from the node. A link in it opens outside the dashboard, never in this tab. */}
+                <ReactMarkdown components={{ a: ({ node: _node, ...props }) => <ExternalAnchor {...props} /> }}>{session.error}</ReactMarkdown>
               </div>
             </div>
           )}

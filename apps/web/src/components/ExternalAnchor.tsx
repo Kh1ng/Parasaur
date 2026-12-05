@@ -1,5 +1,5 @@
 import { type AnchorHTMLAttributes, type MouseEvent } from 'react';
-import { openExternal } from '../lib/hostBridge';
+import { isExternalWebUrl, openExternal } from '../lib/hostBridge';
 
 type ExternalAnchorProps = AnchorHTMLAttributes<HTMLAnchorElement>;
 
@@ -15,8 +15,11 @@ type ExternalAnchorProps = AnchorHTMLAttributes<HTMLAnchorElement>;
  *
  * Modified clicks (cmd/ctrl/shift/alt, non-primary buttons) fall
  * through to the browser default.
+ *
+ * An address that is not http, https or mailto is not rendered as a link.
  */
-export function ExternalAnchor({ href, onClick, rel, ...rest }: ExternalAnchorProps) {
+export function ExternalAnchor({ href: requested, onClick, rel, ...rest }: ExternalAnchorProps) {
+  const href = isExternalWebUrl(requested) ? requested : undefined;
   return (
     <a
       href={href}

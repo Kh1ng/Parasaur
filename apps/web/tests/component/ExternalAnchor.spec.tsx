@@ -49,6 +49,22 @@ const externalOpens = (element: HTMLElement) =>
   (element.ownerDocument.defaultView as unknown as { __externalOpens?: string[] }).__externalOpens;
 
 test.describe('ExternalAnchor', () => {
+  test('an address that is not http, https or mailto is not a link and opens nothing', async ({ mount, page }) => {
+    await installHost(page, {});
+    for (const href of ['javascript:alert(1)', 'data:text/html,<p>x</p>', 'JaVaScRiPt:alert(1)', ' javascript:alert(1)', 'file:///etc/passwd']) {
+      const component = await mount(<ExternalAnchor href={href}>Open</ExternalAnchor>);
+      await expect(component).not.toHaveAttribute('href');
+      await component.click();
+      expect(await component.evaluate(externalOpens)).toEqual([]);
+      await component.unmount();
+    }
+    const mail = await mount(<ExternalAnchor href="mailto:someone@example.test">Write</ExternalAnchor>);
+    await expect(mail).toHaveAttribute('href', 'mailto:someone@example.test');
+    await mail.unmount();
+    const own = await mount(<ExternalAnchor href="/?page=work#gah_signin=x">Open</ExternalAnchor>);
+    await expect(own).toHaveAttribute('href', '/?page=work#gah_signin=x');
+  });
+
   test('renders a plain anchor with hardening rel and no target', async ({ mount }) => {
     const component = await mount(
       <ExternalAnchor href="https://github.com/owner/repo/pull/12">View PR</ExternalAnchor>
