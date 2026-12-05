@@ -800,15 +800,17 @@ wait
         'grandchild must be terminated along with its parent process group'
       );
 
-      // The dispatch polls for its process group with a timer that does not
-      // hold the event loop. Hold the loop here, or Node can end the test file
-      // while this promise is still pending.
-      const holdLoop = setInterval(() => undefined, 50);
+      // The dispatch polls with an unreferenced timer. Keep the test alive
+      // until it settles or the deadline reports a failure.
+      let deadline: ReturnType<typeof setTimeout> | undefined;
       try {
-        const dispatchResult = await dispatch.promise;
+        const timedOut = new Promise<never>((_, reject) => {
+          deadline = setTimeout(() => reject(new Error('Dispatch did not settle after cancellation')), 15_000);
+        });
+        const dispatchResult = await Promise.race([dispatch.promise, timedOut]);
         assert.notEqual(dispatchResult.exitCode, 0);
       } finally {
-        clearInterval(holdLoop);
+        clearTimeout(deadline);
       }
     } finally {
       if (original === undefined) delete process.env.PARASAUR_BINARY;
