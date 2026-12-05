@@ -50,7 +50,8 @@ jobs:
             || ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
             node scripts/codeql-scope.mjs --all </dev/null >> "$GITHUB_OUTPUT"
           else
-            range="$BASE_SHA...$HEAD_SHA"
+            range="$BASE_SHA..$HEAD_SHA"
+            if [ "$EVENT_NAME" = pull_request ]; then range="$BASE_SHA...$HEAD_SHA"; fi
             # Include both paths of renames, plus deletions. Do not truncate large PRs.
             git diff --name-only --no-renames -z "$range" \
               | node scripts/codeql-scope.mjs >> "$GITHUB_OUTPUT"

@@ -63,8 +63,8 @@ Validation is layered so a bad value can never lock you out of the config:
 
 ### Release channel and in-app updates (issue #1416)
 
-A green merge to `main` publishes a prerelease **edge** channel build
-(`.github/workflows/release-edge.yml`): the `gah` and `gah-mcp-server`
+Run **Release — Edge channel** on `main` from GitHub Actions to publish
+a prerelease **edge** channel build. The workflow publishes the `gah` and `gah-mcp-server`
 binaries (Linux x86_64, macOS universal), the server bundle
 (`gah-server-bundle.tar.gz`: the prebuilt `apps/server` and `apps/web` dist
 outputs plus

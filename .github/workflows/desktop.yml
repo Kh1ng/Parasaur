@@ -37,6 +37,8 @@ on:
       - 'src/installer/**'
       - 'tests/installer_scripts.rs'
       - 'src/update.rs'
+      - 'packages/**'
+      - 'package.json'
       - 'package-lock.json'
       - 'tsconfig.base.json'
   push:
