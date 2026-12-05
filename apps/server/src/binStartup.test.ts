@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { WebSocket } from 'ws';
 
-for (const initiallyEmpty of [false, true]) test(`the real entrypoint ${initiallyEmpty ? 'starts healthy without projects, then observes the first project' : 'serves health and info while status is held'}, reports failure, then recovers`, { skip: process.platform === 'win32' ? 'POSIX executable fixture' : false, timeout: 20000 }, async () => {
+for (const initiallyEmpty of [false, true]) test(`the real entrypoint ${initiallyEmpty ? 'starts healthy without projects, then observes the first project' : 'serves health and info while status is held'}, reports failure, then recovers`, { skip: process.platform === 'win32' ? 'POSIX executable fixture' : false, timeout: 40000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), 'gah-startup-'));
   const cli = join(root, 'gah');
   const entered = join(root, 'status-entered');
@@ -54,9 +54,9 @@ if(args[0]==='status'){
     assert.equal(response.status, 200);
     return response.json() as Promise<{ status: string; checks: Record<string, { ready: boolean; error?: string }> }>;
   };
+  // All startup checks share this budget so cleanup runs before the test timeout.
+  const deadline = Date.now() + 30000;
   const until = async (check: () => Promise<boolean>, message: string) => {
-    // Generous: a loaded CI runner can take seconds to start the server. A pass returns as soon as the check holds.
-    const deadline = Date.now()+30000;
     while (true) {
       try { if (await check()) return; } catch { /* Listener may not exist yet. */ }
       assert.equal(child.exitCode, null, output);
@@ -77,7 +77,7 @@ if(args[0]==='status'){
     await until(async () => existsSync(entered) && (initiallyEmpty || (await health()).checks.providerRegistry.ready === false), 'Listener must answer while status remains blocked');
     assert.equal(existsSync(gate), false);
     assert.equal((await health()).status, initiallyEmpty ? 'healthy' : 'starting');
-    const info = await fetch(origin+'/api/info', { headers: { Authorization: 'Bearer startup-fixture-owner' } });
+    const info = await fetch(origin+'/api/info', { signal: AbortSignal.timeout(5000), headers: { Authorization: 'Bearer startup-fixture-owner' } });
     assert.equal(info.status, 200);
     writeFileSync(gate, 'fail');
     await until(async () => (await health()).checks.providerRegistry.error === 'Provider status refresh failed', 'A failed initial read must remain visible');
