@@ -25,8 +25,11 @@ if(args[0]==='status'&&args.includes('--role')){console.log(JSON.stringify({role
 if(args[0]==='status'){
  if(args[args.indexOf('--profile')+1]!=='startup-project'){console.error('unexpected profile');process.exit(1)}
  fs.writeFileSync(${JSON.stringify(entered)},'entered');
- const timer=setInterval(()=>{if(!fs.existsSync(${JSON.stringify(gate)}))return;
-  clearInterval(timer);if(fs.readFileSync(${JSON.stringify(gate)},'utf8')==='fail'){console.error('fixture status unavailable');process.exit(1)}
+ const timer=setInterval(()=>{
+  // The test creates the file and then writes it. An empty read means the write has not landed yet.
+  let mode='';try{mode=fs.readFileSync(${JSON.stringify(gate)},'utf8')}catch{}
+  if(!mode)return;
+  clearInterval(timer);if(mode==='fail'){console.error('fixture status unavailable');process.exit(1)}
   console.log(${JSON.stringify(JSON.stringify(snapshot))});process.exit(0);
  },20);
 }else{console.log('{}')}
@@ -52,7 +55,8 @@ if(args[0]==='status'){
     return response.json() as Promise<{ status: string; checks: Record<string, { ready: boolean; error?: string }> }>;
   };
   const until = async (check: () => Promise<boolean>, message: string) => {
-    const deadline = Date.now()+6000;
+    // Generous: a loaded CI runner can take seconds to start the server. A pass returns as soon as the check holds.
+    const deadline = Date.now()+30000;
     while (true) {
       try { if (await check()) return; } catch { /* Listener may not exist yet. */ }
       assert.equal(child.exitCode, null, output);
