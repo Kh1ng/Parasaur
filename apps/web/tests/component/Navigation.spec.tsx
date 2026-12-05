@@ -143,3 +143,19 @@ test('session details use a modal with a named command input and Escape dismissa
   await expect(modal).not.toBeVisible();
   await expect.poll(() => closed).toBe(true);
 });
+
+test('session error links cannot navigate inside the mobile dashboard', async ({ mount, page }) => {
+  await page.evaluate(() => {
+    Object.defineProperty(window, 'webkit', { configurable: true, value: { messageHandlers: { gahController: {} } } });
+  });
+  const session = {
+    id: 'failed-session', providerKind: 'claude' as const, status: 'error' as const,
+    repo: 'owner/repo', mode: 'fix', target: '#1', backend: 'claude',
+    error: '[Local link](/work) [External help](https://example.test/help)',
+  };
+  await mount(<WebSocketProvider><SessionDetailModal session={session} onClose={() => {}} /></WebSocketProvider>);
+  const start = page.url();
+  await page.getByText('Local link', { exact: true }).click();
+  expect(page.url()).toBe(start);
+  await expect(page.getByRole('link', { name: 'External help' })).toHaveAttribute('href', 'https://example.test/help');
+});

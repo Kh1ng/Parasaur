@@ -7,6 +7,21 @@ import { useSessionOutput } from '../ws/sessionOutputStore.js';
 import { StatusBadge, type StatusTone } from './ui/StatusBadge.js';
 import { providerIcon } from '../lib/icons.js';
 import { formatDispatchName } from '../lib/format.js';
+import { ExternalAnchor } from './ExternalAnchor.js';
+
+function sessionErrorLink(href: string | undefined): string | undefined {
+  if (!href) return undefined;
+  try {
+    const url = new URL(href);
+    if ((url.protocol === 'https:' || url.protocol === 'http:')
+      && url.origin !== window.location.origin && !url.username && !url.password) {
+      return url.href;
+    }
+  } catch {
+    // Node error text can contain relative links and malformed URLs.
+  }
+  return undefined;
+}
 
 type SessionDetailModalProps = {
   session: Session;
@@ -111,7 +126,8 @@ export function SessionDetailModal({ session, onClose }: SessionDetailModalProps
             <div className="mb-5 p-3 rounded-md badge-critical" style={{ background: 'rgb(var(--status-critical) / 0.08)' }}>
               <h4 className="text-xs font-medium text-critical uppercase tracking-wide mb-1">Error</h4>
               <div className="text-sm text-primary">
-                <ReactMarkdown>{session.error}</ReactMarkdown>
+                {/* The text comes from the node. A link in it opens outside the dashboard, never in this tab. */}
+                <ReactMarkdown components={{ a: ({ node: _node, href, ...props }) => <ExternalAnchor {...props} href={sessionErrorLink(href)} /> }}>{session.error}</ReactMarkdown>
               </div>
             </div>
           )}

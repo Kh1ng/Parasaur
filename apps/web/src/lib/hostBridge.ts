@@ -35,6 +35,22 @@ function detectHost(): HostKind {
 export type ExternalOpenResult = 'handled' | 'passthrough';
 
 /**
+ * True for a URL the dashboard may open outside itself: http, https or mailto. A relative
+ * address counts as the page's own scheme.
+ * Link targets often come from a node or from agent output, so a `javascript:` or `data:`
+ * address must never become a link, whatever the page's content policy is.
+ */
+export function isExternalWebUrl(href: string | undefined): href is string {
+  if (!href) return false;
+  try {
+    const base = typeof window === 'undefined' ? undefined : window.location.href;
+    return ['http:', 'https:', 'mailto:'].includes(new URL(href, base).protocol);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Opens an external HTTP(S) URL from a user's anchor click.
  *
  * Returns `'handled'` when the open is done and the caller must cancel
@@ -45,6 +61,7 @@ export type ExternalOpenResult = 'handled' | 'passthrough';
  * knowledge for general callers.
  */
 export function openExternal(href: string): ExternalOpenResult {
+  if (!isExternalWebUrl(href)) return 'handled';
   switch (detectHost()) {
     case 'desktop': {
       void import('@tauri-apps/api/core')
