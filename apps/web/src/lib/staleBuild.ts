@@ -10,8 +10,9 @@ const RETRY_AFTER_MS = 60_000;
 type Store = Pick<Storage, 'getItem' | 'setItem'>;
 
 /** Returns true when it reloaded the page. */
-export function reloadForStaleBuild(now: number, store: Store, reload: () => void): boolean {
+export function reloadForStaleBuild(now: number, getStore: () => Store, reload: () => void): boolean {
   try {
+    const store = getStore();
     const last = Number(store.getItem(RELOADED_AT_KEY) ?? 0);
     if (now - last < RETRY_AFTER_MS) return false;
     store.setItem(RELOADED_AT_KEY, String(now));
@@ -26,6 +27,6 @@ export function reloadForStaleBuild(now: number, store: Store, reload: () => voi
 /** Vite sends this event when a page's file fails to load. */
 export function installStaleBuildReload(): void {
   window.addEventListener('vite:preloadError', (event) => {
-    if (reloadForStaleBuild(Date.now(), window.sessionStorage, () => window.location.reload())) event.preventDefault();
+    if (reloadForStaleBuild(Date.now(), () => window.sessionStorage, () => window.location.reload())) event.preventDefault();
   });
 }
