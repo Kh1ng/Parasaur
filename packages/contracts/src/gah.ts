@@ -989,6 +989,28 @@ export interface GitReviewFile {
   untracked: boolean;
 }
 
+/** Unified diff for a checkout or a session worktree, served by
+ * GET /api/git/diff. `mode: 'worktree'` is uncommitted changes against HEAD
+ * (untracked files included as new-file diffs); `mode: 'base'` is the
+ * branch's committed changes against `base`. The patch is plain unified
+ * diff text; the browser parses it. */
+export interface GitDiffResult {
+  mode: 'worktree' | 'base';
+  /** Branch name; null on a detached HEAD (worktree mode). */
+  branch: string | null;
+  /** Base branch name when mode is 'base'; null otherwise. */
+  base: string | null;
+  patch: string;
+  readOnly?: boolean;
+  /** True when the server hit its file/byte budget and cut the patch short. */
+  truncated?: boolean;
+  /** Changed files whose content is withheld: sensitive paths, and files
+   * whose content is a copy or move of a sensitive file. */
+  hiddenFiles?: string[];
+  /** True when the patch was produced with `git diff -w`. */
+  whitespace?: boolean;
+}
+
 export interface GitReviewCommit {
   hash: string;
   short: string;

@@ -139,7 +139,7 @@ import {
 import { ChatRewindError, rewindChatSession, undoChatRewind } from './managerChat/chatRewind.js';
 import { PreviewTargetRefusedError } from './managerChat/previewProxy.js';
 import { reclaimChatSessions } from './managerChat/chatMaintenance.js';
-import { getSession, listAllChatSessions, resolveSessionCwd, chatSessionStoreOptions } from './managerChat/chatSessions.js';
+import { getSession, listAllChatSessions, peekSessionCwd, resolveSessionCwd, chatSessionStoreOptions } from './managerChat/chatSessions.js';
 import { MAX_CHAT_SEARCH_QUERY_LENGTH, searchChatMessages } from './managerChat/chatSearch.js';
 import { usageRollup } from './managerChat/usageRollup.js';
 import { MessagingBridge } from './managerChat/messagingBridge.js';
@@ -150,7 +150,7 @@ import { timed } from './serverTiming.js';
 import type { AuthHealthMonitor, AuthHealthProber } from './authHealth.js';
 import { LoginRepairError, type LoginRepairBroker, type LoginRepairs, type RepairPrincipal } from './loginRepair.js';
 import { createWorkerChatRouter } from './workerChat.js';
-import { getGitStatusCached, getGitBranchesCached, getGitLogCached, getGitWorktreesCached, getGitReviewState, getReviewChangesForHelper, getSelectedChangesForHelper, commitGitChanges, cliInDir } from './gitCache.js';
+import { getGitStatusCached, getGitBranchesCached, getGitLogCached, getGitWorktreesCached, getGitReviewState, getReviewChangesForHelper, getSelectedChangesForHelper, getWorktreeDiff, getBranchDiff, commitGitChanges, cliInDir, GitDiffClientError } from './gitCache.js';
 import { commitMessageInput, helperFallback, linkedIssueNumbers, prSummaryInput, publicSuggestion, readHelperUsage, recordHelperUsage, runHelperTask, type HelperTaskResult } from './managerChat/helperTasks.js';
 import { fetchLinkedChatIssues } from './managerChat/issueChats.js';
 import { createGitLabMergeRequest, findOpenPullRequest, publishPullRequest, updatePullRequest } from './gitPullRequest.js';
@@ -2898,6 +2898,19 @@ export function createServer(
     return { kind: 'checkout', cwd: resolved.cwd };
   }
 
+  /** Read-only variant of resolveGitTarget for inspection routes: a pruned
+   * session worktree is reported as read-only, never rematerialized with
+   * `git worktree add`. */
+  async function resolveGitTargetReadOnly(profile: string, sessionId?: string): Promise<GitTarget> {
+    const profileInfo = await resolveProfileInfo(profile);
+    if (!profileInfo) return { kind: 'error', status: 404, error: 'Profile not found' };
+    if (!sessionId) return { kind: 'checkout', cwd: profileInfo.local_path };
+    const peeked = await peekSessionCwd(profile, sessionId, profileInfo, chatSessionStoreOptions);
+    if (!peeked) return { kind: 'error', status: 404, error: 'Chat session not found' };
+    if (peeked.kind === 'read-only') return { kind: 'read-only', branch: peeked.branch };
+    return { kind: 'checkout', cwd: peeked.cwd };
+  }
+
   app.get('/api/git/status', async (req, res) => {
     const profile = typeof req.query.profile === 'string' ? req.query.profile : defaultProfile();
     const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : undefined;
@@ -2926,6 +2939,7 @@ export function createServer(
     const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : undefined;
     const nodeId = typeof req.query.nodeId === 'string' ? req.query.nodeId : undefined;
     const base = typeof req.query.base === 'string' ? req.query.base : undefined;
+    const whitespace = req.query.w === '1' || req.query.w === 'true';
     try {
       const route = await chatRoute(profile, nodeId, undefined, false);
       const review = route.remote
@@ -2954,7 +2968,7 @@ export function createServer(
               readOnly: true
             };
           }
-          const state = await getGitReviewState(target.cwd, base);
+          const state = await getGitReviewState(target.cwd, base, { whitespace });
           return {
             ...state,
             provider: profileInfo.provider,
@@ -2971,6 +2985,56 @@ export function createServer(
         ? detail
         : 'Failed to prepare git review';
       res.status(502).json({ error: 'Failed to prepare git review', message });
+    }
+  });
+
+  // Starts git processes, so it sits behind the process limiter like the
+  // other work-starting routes.
+  app.get('/api/git/diff', processLimiter, async (req, res) => {
+    const profile = typeof req.query.profile === 'string' ? req.query.profile : defaultProfile();
+    // A supplied-but-malformed scope field (empty or repeated parameter,
+    // wrong type) is a client error; it must never fall through to the
+    // shared profile checkout.
+    const sessionIdRaw = req.query.sessionId;
+    if (sessionIdRaw !== undefined && (typeof sessionIdRaw !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(sessionIdRaw))) {
+      return res.status(400).json({ error: 'Invalid chat session identity' });
+    }
+    const nodeIdRaw = req.query.nodeId;
+    if (nodeIdRaw !== undefined && (typeof nodeIdRaw !== 'string' || !nodeIdRaw || nodeIdRaw.length > 128)) {
+      return res.status(400).json({ error: 'Invalid node identity' });
+    }
+    const baseRaw = req.query.base;
+    if (baseRaw !== undefined && typeof baseRaw !== 'string') return res.status(400).json({ error: 'Invalid base branch' });
+    const mode = req.query.mode === 'base' ? 'base' : req.query.mode === 'worktree' ? 'worktree' : null;
+    if (!mode) return res.status(400).json({ error: "mode must be 'worktree' or 'base'" });
+    const whitespace = req.query.w === '1' || req.query.w === 'true';
+    const sessionId = sessionIdRaw as string | undefined;
+    const nodeId = nodeIdRaw as string | undefined;
+    const base = baseRaw as string | undefined;
+    try {
+      // ponytail: diffs are read only where the worktree lives; a worker
+      // action for remote sessions is a follow-up. The session's own record
+      // decides where it lives, whatever node the request names.
+      const remoteOnly = () => res.status(409).json({ error: 'git_diff_remote_unavailable', message: 'Diff is not available for chats on another node yet.' });
+      const owner = sessionId ? getSession(profile, sessionId, chatSessionStoreOptions)?.nodeId : undefined;
+      if (owner && owner !== getCoordinatorIdentity(undefined, coordinatorPort).node_id) return remoteOnly();
+      const route = await chatRoute(profile, nodeId, undefined, false);
+      if (route.remote) return remoteOnly();
+      const target = await resolveGitTargetReadOnly(route.profileName, sessionId);
+      if (target.kind === 'error') return res.status(target.status).json({ error: target.error });
+      let result: object;
+      if (target.kind === 'read-only') {
+        result = { mode, branch: target.branch, base: null, patch: '', readOnly: true };
+      } else if (mode === 'worktree') {
+        result = { mode, base: null, ...await getWorktreeDiff(target.cwd, { whitespace }), whitespace };
+      } else {
+        result = { mode, ...await getBranchDiff(target.cwd, base, { whitespace }), whitespace };
+      }
+      const identity = getCoordinatorIdentity(undefined, coordinatorPort);
+      res.json({ ...result, ownerNodeId: route.nodeId ?? identity.node_id, ownerNodeName: route.nodeName ?? identity.display_name });
+    } catch (error) {
+      if (error instanceof GitDiffClientError) return res.status(400).json({ error: 'git_diff_failed', message: error.message });
+      res.status(502).json({ error: 'git_diff_failed', message: 'Failed to read git diff' });
     }
   });
 

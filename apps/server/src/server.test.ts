@@ -2,16 +2,19 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createServer, initializeSkillBank } from './server.js';
 import { chooseDefaultProfile } from './defaultProfile.js';
-import { resetCachedCoordinatorIdentity } from './coordinatorIdentity.js';
+import { getCoordinatorIdentity, resetCachedCoordinatorIdentity } from './coordinatorIdentity.js';
+import { configureChatRouting } from './chatRouting.js';
+import { RegistryService } from './registryService.js';
+import { addRemoteProject } from './projectCatalog.js';
 import type { ConfigProfileSummary, DoctorSnapshot, ProfileSummary, SettingsConfigProfileSummary } from '@git-agent-harness/contracts';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { archiveSession, createSession, setChatSessionStoreOptions } from './managerChat/chatSessions.js';
+import { archiveSession, createSession, setChatSessionStoreOptions, storeSession } from './managerChat/chatSessions.js';
 import { withFixtureServer } from './fixtureGahHarness.js';
 
 const gitFixtures = resolve(dirname(fileURLToPath(import.meta.url)), '../tests/fixtures');
@@ -73,6 +76,7 @@ test('process-starting routes are rate-limited while sibling reads are not', asy
     assert.equal(limited.status, 429);
     assert.equal((await limited.json() as { error: string }).error, 'rate_limited');
     assert.equal((await fetch(`${base}/api/dispatch`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).status, 429, 'the bucket is shared across process routes');
+    assert.equal((await fetch(`${base}/api/git/diff?mode=worktree`)).status, 429, 'the git diff read shares the bucket');
     assert.notEqual((await fetch(`${base}/api/manager-chat/sessions?profile=missing-profile`)).status, 429, 'GET on the same path is not limited');
     assert.notEqual((await fetch(`${base}/api/manager-chat/sessions/all`)).status, 429, 'GET on a sibling path is not limited');
   });
@@ -955,6 +959,170 @@ test('git routes reject stale sessions and expose worktree-less sessions as read
     // Confirm none of the rejected attempts ever touched local_path.
     const log = execFileSync('git', ['log', '--oneline'], { cwd: checkout }).toString();
     assert.equal(log.trim().split('\n').length, 1, 'only the initial commit exists in the shared checkout');
+  } finally {
+    await new Promise<void>((done) => server.close(() => done()));
+    process.env = savedEnv;
+    resetCachedCoordinatorIdentity();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+/** GET /api/git/diff: mode/scope validation, read-only sessions, no
+ * rematerialized worktrees, and 4xx (not 502) for client errors. */
+test('GET /api/git/diff validates mode and scope and serves both diff modes', { timeout: 30_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'gah-git-diff-route-'));
+  const checkout = join(root, 'checkout');
+  execFileSync('mkdir', ['-p', checkout]);
+  execFileSync('git', ['init', '--quiet', '--initial-branch=main'], { cwd: checkout });
+  execFileSync('git', ['config', 'user.email', 't@t'], { cwd: checkout });
+  execFileSync('git', ['config', 'user.name', 't'], { cwd: checkout });
+  writeFileSync(join(checkout, 'README.md'), '# repo\n');
+  execFileSync('git', ['add', '.'], { cwd: checkout });
+  execFileSync('git', ['commit', '--quiet', '-m', 'init'], { cwd: checkout });
+  const origin = join(root, 'origin.git');
+  execFileSync('git', ['init', '--quiet', '--bare', '--initial-branch=main', origin]);
+  execFileSync('git', ['-C', checkout, 'remote', 'add', 'origin', origin]);
+  execFileSync('git', ['-C', checkout, 'push', '-q', '-u', 'origin', 'main']);
+  execFileSync('git', ['-C', checkout, 'switch', '-q', '-c', 'feat/diff']);
+  writeFileSync(join(checkout, 'committed.txt'), 'in branch\n');
+  execFileSync('git', ['-C', checkout, 'add', 'committed.txt']);
+  execFileSync('git', ['-C', checkout, 'commit', '--quiet', '-m', 'branch change']);
+  writeFileSync(join(checkout, 'dirty.txt'), 'uncommitted\n');
+
+  const profile = 'git-diff-route';
+  const profileListPath = join(root, 'profile-list.json');
+  const worktreeBase = join(root, 'worktrees');
+  writeFileSync(profileListPath, JSON.stringify([{
+    name: profile,
+    display_name: 'Git Diff Route',
+    provider: 'github',
+    repo: 'owner/repo',
+    repo_id: 'repo',
+    local_path: checkout,
+    worktree_base: worktreeBase,
+    web_url: 'https://github.com/owner/repo',
+    max_parallel_workers: null,
+    max_open_managed_mrs: 1,
+    manager_wake_autonomy: null,
+    validation_timeout_seconds: 300
+  }]));
+
+  const savedEnv = { ...process.env };
+  process.env.PARASAUR_BINARY = join(gitFixtures, 'gah', 'gah');
+  process.env.PARASAUR_FIXTURE_PROFILE_LIST = profileListPath;
+  process.env.PARASAUR_CHAT_STATE_DIR = join(root, 'chat');
+  process.env.PARASAUR_GATEWAY_SETTINGS_PATH = join(root, 'gateway.json');
+  process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH = join(root, 'manager-chat.json');
+  process.env.PARASAUR_COORDINATOR_IDENTITY_PATH = join(root, 'coordinator-identity.json');
+  resetCachedCoordinatorIdentity();
+
+  const profileInfo = { repo_id: 'repo', local_path: checkout, worktree_base: worktreeBase };
+  const app = createServer({});
+  const server = http.createServer(app);
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  try {
+    const diff = (query: string) => fetch(`${baseUrl}/api/git/diff?profile=${profile}${query}`);
+
+    // Unknown mode is a 400.
+    assert.equal((await diff('&mode=all')).status, 400);
+    assert.equal((await diff('')).status, 400, 'missing mode is a 400');
+
+    // Empty or repeated session ids must not fall through to the profile checkout.
+    assert.equal((await diff('&mode=worktree&sessionId=')).status, 400);
+    const repeated = await fetch(`${baseUrl}/api/git/diff?profile=${profile}&mode=worktree&sessionId=a&sessionId=b`);
+    assert.equal(repeated.status, 400, 'repeated session id is rejected, not routed to local_path');
+
+    // Unknown session: 404, and the shared checkout is untouched.
+    assert.equal((await diff('&mode=worktree&sessionId=nope')).status, 404);
+    const log = execFileSync('git', ['log', '--oneline'], { cwd: checkout }).toString();
+    assert.equal(log.trim().split('\n').length, 2, 'no commit was created in the shared checkout');
+    assert.equal(execFileSync('git', ['-C', checkout, 'worktree', 'list', '--porcelain'], { encoding: 'utf8' }).split('\n').filter((line) => line.startsWith('worktree ')).length, 1, 'no worktree was materialized');
+
+    // Worktree mode: uncommitted changes of the profile checkout.
+    const worktree = await diff('&mode=worktree');
+    assert.equal(worktree.status, 200);
+    const worktreeBody = await worktree.json() as { mode: string; branch: string; patch: string; truncated: boolean; hiddenFiles?: string[] };
+    assert.equal(worktreeBody.mode, 'worktree');
+    assert.equal(worktreeBody.branch, 'feat/diff');
+    assert.match(worktreeBody.patch, /dirty\.txt/);
+    assert.equal(worktreeBody.truncated, false);
+
+    // Base mode: committed branch changes against main.
+    const base = await diff('&mode=base');
+    assert.equal(base.status, 200);
+    const baseBody = await base.json() as { mode: string; base: string; patch: string };
+    assert.equal(baseBody.mode, 'base');
+    assert.equal(baseBody.base, 'main');
+    assert.match(baseBody.patch, /committed\.txt/);
+    assert.doesNotMatch(baseBody.patch, /dirty\.txt/);
+
+    // w=1 asks git for -w.
+    const ws = await diff('&mode=worktree&w=1');
+    assert.equal((await ws.json() as { whitespace?: boolean }).whitespace, true);
+
+    // Invalid base is a 400 client error, not a 502.
+    assert.equal((await diff('&mode=base&base=--upload-pack%3Dx')).status, 400);
+    // Unavailable base is a 400 too -- including names with apostrophes.
+    assert.equal((await diff('&mode=base&base=no-such-branch')).status, 400);
+    assert.equal((await diff("&mode=base&base=don%27t")).status, 400);
+
+    // A detached HEAD still serves worktree mode, with branch: null.
+    execFileSync('git', ['-C', checkout, 'checkout', '--quiet', '--detach', 'HEAD']);
+    const detached = await diff('&mode=worktree');
+    assert.equal(detached.status, 200);
+    assert.equal((await detached.json() as { branch: string | null }).branch, null);
+    execFileSync('git', ['-C', checkout, 'switch', '-q', 'feat/diff']);
+
+    // A worktree-less session reports read-only instead of reading the profile checkout.
+    const session = await createSession({ profile, profileInfo, backend: 'codex', worktree: false }, { stateDir: join(root, 'chat') });
+    const readOnly = await diff(`&mode=worktree&sessionId=${session.id}`);
+    assert.equal(readOnly.status, 200);
+    assert.deepEqual(await readOnly.json(), {
+      mode: 'worktree',
+      branch: session.branch,
+      base: null,
+      patch: '',
+      readOnly: true,
+      ownerNodeId: JSON.parse(readFileSync(process.env.PARASAUR_COORDINATOR_IDENTITY_PATH, 'utf8')).node_id,
+      ownerNodeName: JSON.parse(readFileSync(process.env.PARASAUR_COORDINATOR_IDENTITY_PATH, 'utf8')).display_name
+    });
+    // The read-only session must not have read the profile checkout's dirty state.
+    const prPatch = (await (await diff(`&mode=worktree&sessionId=${session.id}`)).json() as { patch: string }).patch;
+    assert.equal(prPatch, '');
+
+    // A session whose worktree was pruned reads as read-only; the read never
+    // recreates the worktree.
+    const pruned = await createSession({ profile, profileInfo, backend: 'codex' }, { stateDir: join(root, 'chat') });
+    assert.ok(pruned.worktreePath);
+    execFileSync('git', ['-C', checkout, 'worktree', 'remove', '--force', pruned.worktreePath]);
+    const prunedRead = await diff(`&mode=worktree&sessionId=${pruned.id}`);
+    assert.equal(prunedRead.status, 200);
+    assert.equal((await prunedRead.json() as { readOnly?: boolean }).readOnly, true);
+    assert.equal(existsSync(pruned.worktreePath), false, 'the diff read did not recreate the worktree');
+
+    // A chat on another node gets a stable 409; the worker is never asked
+    // (its advertised URL is unreachable, so any request would be a 502).
+    process.env.PARASAUR_PROJECT_CATALOG_PATH = join(root, 'projects.json');
+    const registry = new RegistryService(join(root, 'registry.json'));
+    configureChatRouting(registry);
+    const central = getCoordinatorIdentity();
+    registry.registerNode({ node_id: 'far', display_name: 'far', advertised_url: 'http://127.0.0.1:9', version: central.version, schema_digest: central.schema_digest, transport_mode: 'loopback', secret_ref: 'env:COORDINATOR_TOKEN', profiles: [profile], last_observed_at: new Date().toISOString(), last_observed_state: 'healthy' });
+    const project = addRemoteProject('far', JSON.parse(readFileSync(profileListPath, 'utf8'))[0]);
+    const remote = await fetch(`${baseUrl}/api/git/diff?profile=${encodeURIComponent(project.chat_profile)}&nodeId=far&mode=worktree`);
+    assert.equal(remote.status, 409);
+    assert.deepEqual(await remote.json(), { error: 'git_diff_remote_unavailable', message: 'Diff is not available for chats on another node yet.' });
+    // The session's own record decides: a local profile whose session moved
+    // to the worker is refused even when the request names no node, or
+    // names this one.
+    const moved = await createSession({ profile, profileInfo, backend: 'codex', worktree: false }, { stateDir: join(root, 'chat') });
+    storeSession({ ...moved, nodeId: 'far', worktreePath: checkout }, { stateDir: join(root, 'chat') });
+    for (const query of [`&mode=worktree&sessionId=${moved.id}`, `&mode=worktree&sessionId=${moved.id}&nodeId=${encodeURIComponent(central.node_id)}`]) {
+      const refused = await diff(query);
+      assert.equal(refused.status, 409, query);
+      assert.equal((await refused.json() as { error: string }).error, 'git_diff_remote_unavailable');
+    }
   } finally {
     await new Promise<void>((done) => server.close(() => done()));
     process.env = savedEnv;

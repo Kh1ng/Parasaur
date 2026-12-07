@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { summarizeChatUsage, type SessionUsageSummary } from '../lib/chatUsage.js';
 import ReactMarkdown from 'react-markdown';
-import { MoreHorizontal, Send, Square, MessageSquare, GitBranch, Plus, Archive, Wrench, ShieldAlert, MonitorPlay, X, ExternalLink, HardDrive, RefreshCw, Sparkles, GitPullRequest, AlertTriangle, FileText, Image as ImageIcon, Loader2, Search, ChevronUp, ChevronDown, TerminalSquare } from 'lucide-react';
+import { MoreHorizontal, Send, Square, MessageSquare, GitBranch, Plus, Archive, Wrench, ShieldAlert, MonitorPlay, X, ExternalLink, HardDrive, RefreshCw, Sparkles, GitPullRequest, AlertTriangle, FileText, Image as ImageIcon, Loader2, FileDiff, Search, ChevronUp, ChevronDown, TerminalSquare } from 'lucide-react';
 import { useWebSocket } from '../ws/WebSocketContext.js';
 import { TerminalPanel } from '../components/TerminalPanel.js';
 import { ExternalAnchor } from '../components/ExternalAnchor';
@@ -17,6 +17,8 @@ import { DEFAULT_CONVERSATION_ID, readNavigation, updateNavigation, type Page } 
 import { ProviderPicker, type ProviderSelection, type ProviderPickerProps } from '../components/ProviderPicker.js';
 import { ProjectRail } from '../components/ProjectRail.js';
 import { CommitPrDialog } from '../components/CommitPrDialog.js';
+import { SessionDiffPanel } from '../components/SessionDiffPanel.js';
+import { afterSend, formatDiffComments, formatLineRange, type DiffComment } from '../lib/diffComments.js';
 import { ChatSessionDetailDrawer } from '../components/ChatSessionDetailDrawer.js';
 import { ChatRewindDialog } from '../components/ChatRewindDialog.js';
 import { OpenLocalCheckout } from '../components/OpenLocalCheckout.js';
@@ -599,7 +601,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   * conversation's outgoing turns, the same resolved context the embed view's
   * seeded issue/MR chats carry. Absent outside the embed surfaces. */
   gitlabContext?: EmbedContext | null }) {
-  const { sendMessage, messages, isConnected, reconnectSeq, terminalAvailable } = useWebSocket();
+  const { sendMessage, messages, isConnected, reconnectSeq, chatQuotedContext, terminalAvailable } = useWebSocket();
   const wsProfile = useWebSocket().profile;
   const profileOverride = useUiStore((s) => s.profileOverride);
   const setProfileOverride = useUiStore((s) => s.setProfileOverride);
@@ -645,6 +647,12 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   const [previewOpen, setPreviewOpen] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [previewPortDraft, setPreviewPortDraft] = useState('');
+  /** Diff panel for the active session's worktree, and the line comments
+   * collected from it that ride along with the next outgoing message.
+   * Comments are keyed to the checkout identity (profile/session/node) so a
+   * switch never sends them to the wrong checkout; they survive reconnects. */
+  const [diffOpen, setDiffOpen] = useState(false);
+  const [pendingComments, setPendingComments] = useState<{ key: string; items: DiffComment[] } | null>(null);
   /** WP3: mixed-content detection — an HTTPS dashboard embedding an HTTP
    * preview gets blocked by the browser. A blocked frame keeps an
    * accessible-but-empty contentDocument (about:blank); a loaded frame is
@@ -928,6 +936,14 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   const chosenNode = nodeChoice?.profile === profile && nodeChoice.sessionId === sessionId ? nodeChoice.nodeId
     : activeSession?.nodeId ?? currentProfileInfo?.node_id ?? centralNodeId ?? '';
   const selectedNode = nodeSnapshot.nodes.find(node => node.nodeId === chosenNode);
+  // Pending diff comments are keyed to the checkout identity
+  // (profile/session/node): a switch drops them, a reconnect keeps them.
+  const checkoutKey = `${profile}|${sessionId ?? ''}|${chosenNode ?? ''}`;
+  const activeComments = pendingComments?.key === checkoutKey ? pendingComments.items : [];
+  useEffect(() => {
+    setPendingComments(null);
+    setDiffOpen(false);
+  }, [profile, sessionId, chosenNode]);
   const nodeReady = !nodeSnapshot.loading && !nodeSnapshot.error && !!(selectedNode?.eligible ?? selectedNode?.chatCapable);
   const accountLabelScope = JSON.stringify([profile, skillBackend, chosenNode]);
   const backendInstanceLabels = accountLabels?.scope === accountLabelScope ? accountLabels.labels : {};
@@ -1136,6 +1152,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
     setPreview(null);
     setPreviewOpen(false);
     setPreviewPortDraft('');
+    setDiffOpen(false);
     steeringRequestIds.current.clear();
     if (sessionId && sessionId !== DEFAULT_CONVERSATION_ID) {
       gahApi
@@ -1750,6 +1767,13 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
         deliveredContextRef.current = signature;
       }
     }
+    // Pending diff comments travel as quoted context on a send: the server
+    // frames the block for the agent and titles a new session from the draft
+    // alone. A slash command (checked on the draft, before any preamble), a
+    // steer into a running turn, and a server without quotedContext carry none.
+    const withheld = text.startsWith('/') ? 'command' : turnBusy ? 'steer' : !chatQuotedContext ? 'server' : undefined;
+    const { block, included } = withheld ? { block: '', included: 0 } : formatDiffComments(activeComments);
+    const shown = block ? `${message}\n\n${block}` : message;
     const requestId = generateRequestId();
     const sentAttachments = readyAttachments.map((pending) => pending.attachment);
     if (sentAttachments.length > 0) {
@@ -1759,7 +1783,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
     }
     setTurns((prev) => [...prev, {
       role: 'user',
-      text: message,
+      text: shown,
       ...(sentAttachments.length > 0 ? { attachments: sentAttachments } : {}),
       ...(turnBusy ? { steeringRequestId: requestId } : {})
     }]);
@@ -1772,27 +1796,34 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
     }
     setPendingAttachments([]);
     setPaletteOpen(false);
+    let sent: boolean;
     if (turnBusy) {
       steeringRequestIds.current.add(requestId);
-      sendMessage({
+      sent = sendMessage({
         type: 'manager.chat.steer',
         requestId,
         profile,
         message,
         ...(sessionId ? { sessionId } : {})
       });
-      return;
+    } else {
+      setPendingRequest({ id: requestId, profile, nodeId: chosenNode, nodeName: selectedNode?.displayName });
+      sent = sendMessage({
+        type: 'manager.chat.send',
+        requestId,
+        profile,
+        nodeId: chosenNode,
+        message,
+        ...(block ? { quotedContext: block } : {}),
+        ...(sessionId ? { sessionId } : {}),
+        ...(sentAttachments.length > 0 ? { attachments: sentAttachments.map((attachment) => attachment.id) } : {})
+      });
     }
-    setPendingRequest({ id: requestId, profile, nodeId: chosenNode, nodeName: selectedNode?.displayName });
-    sendMessage({
-      type: 'manager.chat.send',
-      requestId,
-      profile,
-      nodeId: chosenNode,
-      message,
-      ...(sessionId ? { sessionId } : {}),
-      ...(sentAttachments.length > 0 ? { attachments: sentAttachments.map((attachment) => attachment.id) } : {})
-    });
+    // Only comments that went out on an enqueued message are cleared; the
+    // rest stay pending and the user is told.
+    const { remaining, notice } = afterSend(activeComments, included, sent, withheld);
+    if (remaining.length !== activeComments.length) setPendingComments(remaining.length ? { key: checkoutKey, items: remaining } : null);
+    if (notice) setTurns((prev) => [...prev, { role: 'system', text: notice }]);
   };
 
   const handleCancel = () => {
@@ -2133,6 +2164,20 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
                     onRefresh={loadGitData}
                   />
                 </div>
+              )}
+              {currentProfileInfo && (
+                <button
+                  type="button"
+                  onClick={() => { setDiffOpen((open) => !open); closeTools(); }}
+                  disabled={remoteSession}
+                  className="chat-menu-item"
+                  aria-expanded={diffOpen}
+                  title={remoteSession
+                    ? 'The diff is not available for chats on another node yet.'
+                    : "Show this session's diff; select lines to leave a comment on them"}
+                >
+                  <FileDiff size={14} aria-hidden="true" /> Diff
+                </button>
               )}
               {activeSession && activeSession.archivedAt === null && (
                 <button
@@ -2522,6 +2567,38 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
         </div>
         </div>
 
+        {diffOpen && currentProfileInfo && !remoteSession && (
+          <div className="mx-auto mt-2 w-full max-w-3xl shrink-0 overflow-hidden rounded-xl border border-subtle bg-card">
+            <SessionDiffPanel
+              key={checkoutKey}
+              profile={profile}
+              sessionId={sessionId}
+              nodeId={chosenNode || undefined}
+              onAddComment={(comment) => setPendingComments((current) => ({
+                key: checkoutKey,
+                items: [...(current?.key === checkoutKey ? current.items : []), comment]
+              }))}
+              onClose={() => setDiffOpen(false)}
+            />
+          </div>
+        )}
+        {activeComments.length > 0 && (
+          <div className="mx-auto mt-2 flex w-full max-w-3xl shrink-0 flex-wrap items-center gap-1.5" aria-label="Pending diff comments attached to the next message">
+            <span className="text-[11px] text-muted">Next message quotes:</span>
+            {activeComments.map((comment, index) => (
+              <span key={index} className="inline-flex max-w-full items-center gap-1 rounded-md border border-subtle bg-raised px-2 py-0.5 text-[11px] text-secondary">
+                <span className="shrink-0 font-mono text-primary">{comment.path} {formatLineRange(comment.startLine, comment.endLine)}</span>
+                <span className="truncate" title={comment.text}>{comment.text}</span>
+                <button type="button" aria-label={`Remove comment on ${comment.path}`} className="shrink-0 text-muted hover:text-primary"
+                  onClick={() => setPendingComments((current) => current && current.key === checkoutKey
+                    ? { key: checkoutKey, items: current.items.filter((_, i) => i !== index) }
+                    : current)}>
+                  <X size={11} />
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
         {rewindTurn !== null && activeSession && (
           <ChatRewindDialog profile={profile} sessionId={activeSession.id} turn={rewindTurn} onClose={() => setRewindTurn(null)}
             laterMessages={Math.max(1, turns.length - turns.findIndex((turn) => turn.role === 'user' && turn.turn === rewindTurn))}
