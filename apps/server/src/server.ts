@@ -476,7 +476,7 @@ export function createServer(
   const mutation = mutationSafety(getCoordinatorIdentity(undefined, coordinatorPort).node_id);
   if (configDeps.ownerRoutes) app.use('/api/owner', requireOwner, configDeps.ownerRoutes(mutation));
   app.use(workerRouteGuard(node));
-  if (configDeps.scheduledChatTasks) app.use('/api/scheduled-chat-tasks', requireOwner, scheduledChatTasksRouter(configDeps.scheduledChatTasks));
+  if (configDeps.scheduledChatTasks) app.use('/api/scheduled-chat-tasks', requireOwner, scheduledChatTasksRouter(configDeps.scheduledChatTasks, mutation));
   if(node.role==='worker' && configDeps.nativeWorker) app.use('/api/native-worker',nativeWorkerRouter(configDeps.nativeWorker));
   if (node.role === 'central') app.use('/api/integrations/gitlab',
     gitLabQueueRouter(app.locals.gitLabEventsStore, app.locals.gitLabEventsQueue, mutation));

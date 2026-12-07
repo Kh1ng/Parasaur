@@ -509,8 +509,8 @@ export type ScheduledChatSchedule =
 export type ScheduledChatTarget = { kind: 'new' } | { kind: 'session'; sessionId: string };
 
 /** The owner-editable fields of a scheduled chat prompt. `backend` and
- * `model` choose the chat a `new` target opens; a `session` target keeps
- * that chat's own backend and model. */
+ * `model` are pinned for every run, whatever the target chat currently
+ * uses. A `session` target runs on that chat's node, fixed at save time. */
 export interface ScheduledChatTaskInput {
   name: string;
   prompt: string;
@@ -521,11 +521,16 @@ export interface ScheduledChatTaskInput {
   schedule: ScheduledChatSchedule;
   target: ScheduledChatTarget;
   enabled: boolean;
+  /** Off (the default): every permission request waits for the owner and an
+   * unanswered one cancels the run. On: the global permission mode applies,
+   * so `bypass` auto-approves in-worktree actions with nobody watching. */
+  allowUnattendedTools: boolean;
 }
 
 export type ScheduledChatRunOutcome = 'running' | 'succeeded' | 'cancelled' | 'failed' | 'skipped';
 
 export interface ScheduledChatRun {
+  id: string;
   startedAt: string;
   finishedAt: string | null;
   outcome: ScheduledChatRunOutcome;
@@ -538,8 +543,24 @@ export interface ScheduledChatTask extends ScheduledChatTaskInput {
   id: string;
   createdAt: string;
   updatedAt: string;
-  /** Null when paused or when a one-off run has already happened. */
+  /** Null when paused, suspended, or when a one-off run has already happened. */
   nextRunAt: string | null;
+  /** Why the scheduler stopped this task; cleared by an edit or resume. */
+  suspendedReason: string | null;
+  consecutiveFailures: number;
   /** Newest first, bounded. */
   runs: ScheduledChatRun[];
+  /** Chats a `new` target opened, newest first; older ones are archived. */
+  chats: string[];
+  /** Last chat-log sequence this task saw on a `session` target. */
+  chatSeq: number | null;
+}
+
+export interface ScheduledChatTaskList {
+  tasks: ScheduledChatTask[];
+  /** Stored entries that failed validation; kept in the file, never run. */
+  quarantined: number;
+  /** Why the store refuses changes and does not schedule, if it does. */
+  unavailable: string | null;
+  limits: { maxTasks: number; minIntervalMinutes: number; minNewChatIntervalMinutes: number; backends: string[] };
 }

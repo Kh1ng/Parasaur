@@ -56,7 +56,7 @@ import {
 import { previewProxy, detectDevPort, loopbackHttpReady } from './previewProxy.js';
 import { runProfileList, runSubscriptionRoutes, runQuotaFailure, type SubscriptionRoute, type QuotaFailure } from '../gahCli.js';
 import { randomUUID } from 'node:crypto';
-import type { ChatSessionEvent, ChatTranscriptTurn, ChatUsage, ScheduledChatTask, Skill } from '@git-agent-harness/contracts';
+import type { ChatSessionEvent, ChatTranscriptTurn, ChatUsage, Skill } from '@git-agent-harness/contracts';
 import type { ProfileSummary } from '@git-agent-harness/contracts';
 import { resolveSkillBindings } from '../skillBank.js';
 import { chatRoute, localChatNodeId, rememberWorkspace, type ChatRoute } from '../chatRouting.js';
@@ -129,6 +129,25 @@ let permissionPublisher: PermissionPublish | undefined;
 export interface ManagerChatTurnHooks {
   onPermission?: PermissionPublish;
   wakeRetry?: boolean;
+  /** A scheduled prompt (scheduledChatRunner.ts): nobody is watching. */
+  scheduled?: ScheduledTurn;
+}
+
+/** Rules for an unattended turn. They hold on every quota-handoff attempt. */
+export interface ScheduledTurn {
+  /** False: every permission request waits for a person whatever the global
+   * mode. True: the global mode applies, as for a person's own turn. */
+  allowUnattendedTools: boolean;
+  /** An unanswered request cancels the whole turn after this long. */
+  permissionTimeoutMs: number;
+  onPermissionTimeout?: () => void;
+  /** Pinned by the task; the chat's current backend, account and model are ignored. */
+  backend: string;
+  model: string | null;
+  /** Replay at most this many history entries. */
+  historyLimit: number;
+  /** Aborting stops the turn, including one still queued or preparing. */
+  signal: AbortSignal;
 }
 
 /** Durable live state changed; clients refetch the authoritative fold. */
@@ -214,6 +233,7 @@ interface ActiveTurn {
   /** In-flight previewProxy.set promises (WP3), awaited before the turn
    * resolves so a clear() racing a pending set can't leak a listener. */
   previewSets: Promise<unknown>[];
+  scheduled?: ScheduledTurn;
 }
 const activeTurns = new Map<string, ActiveTurn>();
 
@@ -811,9 +831,10 @@ export async function runTurn(
               return;
             }
             const writer = active.chunkWriter;
+            const mode = active.scheduled && !active.scheduled.allowUnattendedTools ? 'ask' : readSettings().permissionMode;
             const autoOption = context.route?.remote || !writer
               ? null
-              : autoApprovedOption(readSettings().permissionMode, request, context.worktree);
+              : autoApprovedOption(mode, request, context.worktree);
             if (writer && autoOption) {
               const decision = (optionId: string): ChatSessionEvent => ({
                 type: 'permission/decision', seq: ++active.seq, turn: active.turnNo, permissionId, optionId,
@@ -848,8 +869,14 @@ export async function runTurn(
               if (active.pendingPermission?.permissionId === permissionId) {
                 console.warn(`[managerChat] permission ${permissionId} timed out unanswered -- cancelling`);
                 active.pendingPermission.resolve('cancelled');
+                // Unattended, the provider may carry on and ask again:
+                // the whole turn stops through the normal cancel path.
+                if (active.scheduled) {
+                  active.scheduled.onPermissionTimeout?.();
+                  void cancelManagerChatTurn(profile, context.sessionId);
+                }
               }
-            }, PERMISSION_TIMEOUT_MS);
+            }, active.scheduled?.permissionTimeoutMs ?? PERMISSION_TIMEOUT_MS);
             timeout.unref?.();
             active.cancelSettled.then(() => {
               if (active.pendingPermission?.permissionId === permissionId) {
@@ -1014,18 +1041,15 @@ export function enqueueManagerWake(profile: string, backend: string, message: st
       .finally(() => updatedPublisher?.({ type: 'manager.chat.updated', requestId, profile })));
 }
 
-/** One scheduled prompt (scheduledChatTasks.ts) as the owner's own turn:
- * same session creation, permission mode, quota handoff and node routing. */
-export async function runScheduledChatTask(task: ScheduledChatTask, onSession: (sessionId: string) => void): Promise<{ cancelled: boolean }> {
-  const nodeId = task.nodeId ?? undefined;
-  const sessionId = task.target.kind === 'session'
-    ? task.target.sessionId
-    : (await createChatSession(task.profile, task.backend, task.model, task.name, undefined, nodeId)).id;
-  onSession(sessionId);
-  const requestId = `scheduled-${randomUUID()}`;
-  const { cancelled } = await sendManagerChatMessage(task.profile, task.prompt, requestId, sessionId, undefined, nodeId)
-    .finally(() => updatedPublisher?.({ type: 'manager.chat.updated', requestId, profile: task.profile, sessionId }));
-  return { cancelled };
+/** Clients refetch a chat that changed outside a client request. */
+export function publishChatUpdated(profile: string, sessionId: string, requestId: string): void {
+  updatedPublisher?.({ type: 'manager.chat.updated', requestId, profile, sessionId });
+}
+
+/** The highest event sequence in a chat's log, so a scheduled task can tell
+ * whether anyone else wrote to the chat since it last looked. */
+export function lastChatSeq(profile: string, sessionId: string): number {
+  return loadLog(profile, { ...logOptions, sessionId }, false).reduce((highest, event) => Math.max(highest, event.seq), 0);
 }
 
 export function sendManagerChatMessage(
@@ -1147,13 +1171,17 @@ export function sendManagerChatMessage(
   const key = chatKey(profile, sessionId);
   const sessionOpts = sessionId && sessionId !== 'default' ? { ...logOptions, sessionId } : logOptions;
   const prior = turnQueueByProfile.get(key) ?? Promise.resolve();
+  const stopScheduled = () => { void cancelManagerChatTurn(profile, sessionId); };
   const turn = prior.catch(() => undefined).then(async (): Promise<ManagerChatTurnResult> => {
     if (activeProfiles.has(key)) throw new Error('This conversation workspace is busy. Wait for its operation to finish.');
     activeProfiles.add(key);
     try {
-    const sessionContext = await prepareSession();
+    const prepared = await prepareSession();
+    const sessionContext = hooks.scheduled
+      ? { ...prepared, backend: hooks.scheduled.backend, backendInstance: null, model: hooks.scheduled.model, reasoningEffort: null }
+      : prepared;
     const existing = loadLog(profile, sessionOpts);
-    const history = deriveModelHistory(existing);
+    const history = hooks.scheduled ? deriveModelHistory(existing).slice(-hooks.scheduled.historyLimit) : deriveModelHistory(existing);
     const turnNo = existing.reduce((highest, event) => Math.max(highest, event.turn), 0) + 1;
     const now = Date.now();
     const compaction = isCompactionCommand(message);
@@ -1169,9 +1197,11 @@ export function sendManagerChatMessage(
       resolveCancel: () => resolveCancel(),
       /** In-flight previewProxy.set promises (WP3): awaited before the turn
        * resolves so a clear() racing a pending set can't leak a listener. */
-      previewSets: []
+      previewSets: [],
+      scheduled: hooks.scheduled
     };
     activeTurns.set(key, active);
+    if (hooks.scheduled?.signal.aborted) stopScheduled(); else hooks.scheduled?.signal.addEventListener('abort', stopScheduled, { once: true });
     const publishLifecycle = (event: ChatLifecycleUpdate, occurredAt = Date.now()): void => {
       lifecyclePublisher?.({
         profile,
@@ -1500,6 +1530,7 @@ export function sendManagerChatMessage(
     } finally {
       activeProfiles.delete(key);
       activeTurns.delete(key);
+      hooks.scheduled?.signal.removeEventListener('abort', stopScheduled);
     }
   });
   turnQueueByProfile.set(key, turn.catch(() => undefined));

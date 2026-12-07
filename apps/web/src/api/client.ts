@@ -1043,7 +1043,7 @@ type ScheduledChatTask = import('@git-agent-harness/contracts').ScheduledChatTas
 type ScheduledChatTaskInput = import('@git-agent-harness/contracts').ScheduledChatTaskInput;
 const scheduledTaskPath = (id: string, action = '') => `/api/scheduled-chat-tasks/${encodeURIComponent(id)}${action}`;
 export const scheduledChatTasksApi = {
-  list: () => getJson<{ tasks: ScheduledChatTask[]; limits: { maxTasks: number; minIntervalMinutes: number; backends: string[] } }>('/api/scheduled-chat-tasks'),
+  list: () => getJson<import('@git-agent-harness/contracts').ScheduledChatTaskList>('/api/scheduled-chat-tasks'),
   create: (input: ScheduledChatTaskInput) => postJson<ScheduledChatTask, ScheduledChatTaskInput>('/api/scheduled-chat-tasks', input),
   update: (id: string, input: ScheduledChatTaskInput) => putJson<ScheduledChatTask, ScheduledChatTaskInput>(scheduledTaskPath(id), input),
   remove: (id: string) => deleteJson<object>(scheduledTaskPath(id)),
