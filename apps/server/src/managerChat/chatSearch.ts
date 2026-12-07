@@ -207,6 +207,7 @@ export async function searchChatMessages(query: string, opts: ChatSearchOptions 
     const parsed = await parseLogSliced(raw, signal);
     skippedLines += parsed.skippedLines;
     if (parsed.events.length === 0) continue;
+    // Use the same rewind-aware fold as the history response.
     const folded = foldEvents(parsed.events);
     const turns = folded.turns;
     // Parity with the repaired view: an open (interrupted) turn's saved

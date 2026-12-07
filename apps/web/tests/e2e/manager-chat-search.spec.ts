@@ -46,6 +46,10 @@ test('a rail message hit opens the other chat scrolled to that message', async (
     const box = await page.locator('[data-msg-row="seq:45"]').boundingBox();
     return box === null || box.y < 0 || box.y >= viewportHeight();
   }, { timeout: 10_000 }).toBe(true);
+
+  await composer.fill('a new message after the search jump');
+  await page.getByRole('button', { name: 'Send' }).click();
+  await expect(page.getByText('a new message after the search jump', { exact: true })).toBeInViewport();
 });
 
 test('find-in-chat focuses its input, steps matches with Enter and closes with Escape', async ({ page, request }) => {
@@ -76,4 +80,43 @@ test('find-in-chat focuses its input, steps matches with Enter and closes with E
   await input.press('Escape');
   await expect(input).toHaveCount(0);
   await expect(findButton).toBeFocused();
+});
+
+test('find navigation keeps capped highlights and treats a split mark as one match', async ({ page, request }) => {
+  await selectScenario(request, 'normal');
+  await page.routeWebSocket('**/ws**', (ws) => {
+    const server = ws.connectToServer();
+    server.onMessage((raw) => {
+      const message = JSON.parse(String(raw));
+      if (message.type !== 'manager.chat.history') {
+        ws.send(raw);
+        return;
+      }
+      ws.send(JSON.stringify({
+        ...message,
+        turns: [
+          { role: 'user', text: '**bold** plain', timestamp: 1, rowId: 'seq:1' },
+          { role: 'assistant', text: 'bold plain '.repeat(1000), timestamp: 2, rowId: 'seq:2' }
+        ]
+      }));
+    });
+  });
+  await page.goto('/?page=chat&profile=fixture&chat=default');
+  await expect(page.locator('[data-msg-row="seq:1"]')).toHaveText('bold plain');
+  await page.getByRole('button', { name: 'Find in chat', exact: true }).click();
+  const input = page.getByRole('searchbox', { name: 'Find in chat' });
+  await input.fill('bold plain');
+
+  const status = page.getByRole('status').filter({ hasText: /\/1000\+/ });
+  const marks = page.locator('mark.chat-find-mark');
+  const current = page.locator('mark.chat-find-current');
+  await expect(status).toHaveText('1/1000+');
+  await expect(marks).toHaveCount(1001);
+  await expect(current).toHaveText(['bold', ' plain']);
+  await input.press('Enter');
+  await expect(status).toHaveText('2/1000+');
+  await expect(marks).toHaveCount(1001);
+  await expect(page.locator('[data-msg-row="seq:2"]').locator(current)).toHaveText('bold plain');
+  await input.press('Shift+Enter');
+  await expect(current).toHaveText(['bold', ' plain']);
 });

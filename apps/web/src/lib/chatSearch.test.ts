@@ -57,6 +57,33 @@ describe('chat search snippet/highlight helper', () => {
     ]);
   });
 
+  test('matches use whole NFC clusters and highlight each source range once', () => {
+    expect(findTextMatches('\u1ea1\u0301', '\u1ea1')).toEqual([{ index: 0, text: '\u1ea1\u0301' }]);
+    const family = '👩‍👩‍👧‍👦';
+    expect(findTextMatches(family, '👩')).toEqual([{ index: 0, text: family }]);
+    expect(highlightParts(family + '!', '👩')).toEqual([
+      { text: family, match: true },
+      { text: '!', match: false }
+    ]);
+  });
+
+  test('only link syntax is unwrapped, leaving literal brackets searchable', () => {
+    const literal = '[cancelled] [error] [permission requested] items[0]';
+    expect(searchableMessageText(literal)).toBe(literal);
+    expect(searchableMessageText('[literal][missing]')).toBe('[literal][missing]');
+  });
+
+  test.each([
+    ['unclosed brackets', '['.repeat(50_000) + 'a'],
+    ['unclosed emphasis', '**a '.repeat(25_000)]
+  ])('extracts searchable text with %s in under 50 ms', (_, text) => {
+    const start = performance.now();
+    const result = searchableMessageText(text);
+    const elapsed = performance.now() - start;
+    expect(result).toBe(text);
+    expect(elapsed).toBeLessThan(50);
+  });
+
   test('snippetAround trims with ellipses and never splits a surrogate pair', () => {
     const text = `${'a'.repeat(100)}NEEDLE${'b'.repeat(100)}`;
     expect(snippetAround(text, 100, 6, 10)).toBe(`…${'a'.repeat(10)}NEEDLE${'b'.repeat(10)}…`);
@@ -97,6 +124,7 @@ describe('chat search snippet/highlight helper', () => {
     expect(findTextMatches(searchableMessageText('**bold** plain'), 'bold plain')).toEqual([{ index: 0, text: 'bold plain' }]);
     expect(searchableMessageText('a *b* c _d_ e ~~f~~ g')).toBe('a b c d e f g');
     expect(searchableMessageText('foo_bar_baz stays')).toBe('foo_bar_baz stays');
+    expect(searchableMessageText('__foo_bar__ and **bold with *italic* text**')).toBe('foo_bar and bold with italic text');
     // Code fence lines (with their info string) do not render.
     expect(searchableMessageText('```js\nconst x = 1;\n```')).toBe('\nconst x = 1;\n');
     expect(searchableMessageText('plain message')).toBe('plain message');

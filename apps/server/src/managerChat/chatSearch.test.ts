@@ -92,6 +92,20 @@ async function withStateDir(fn: (stateDir: string) => Promise<void> | void): Pro
   }
 }
 
+test('search hides rewound messages until the rewind is undone', () => withStateDir(async (stateDir) => {
+  const events = promptReply([
+    { role: 'user', text: 'visible needle' },
+    { role: 'user', text: 'hidden needle' }
+  ]);
+  events.push({ type: 'session/rewind', seq: 7, turn: 0, fromTurn: 2, timestamp: NOW + 7 });
+  seedChat(stateDir, 'alpha', null, null, events);
+
+  const search = () => searchChatMessages('needle', { stateDir, profile: 'alpha' });
+  assert.deepEqual((await search()).results[0].matches.map(match => match.rowId), ['seq:2']);
+  appendEvents('alpha', [{ type: 'session/rewind-undone', seq: 8, turn: 0, timestamp: NOW + 8 }], { stateDir });
+  assert.deepEqual((await search()).results[0].matches.map(match => match.rowId), ['seq:2', 'seq:5']);
+}));
+
 /** Rich log without compaction: prompt, assistant, tool call pending then
  * completed (same row), tool result, permission exchange, harness error,
  * a cancelled turn with saved chunks, and an interrupted open turn. */

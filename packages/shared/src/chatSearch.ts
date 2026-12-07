@@ -29,8 +29,7 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-interface GraphemeForm {
-  normalized: string;
+interface GraphemeOffsets {
   /** mapStart[i] / mapEnd[i]: original-text range of the source grapheme
    * covering NFC index i. */
   mapStart: number[];
@@ -38,35 +37,18 @@ interface GraphemeForm {
 }
 
 /**
- * NFC form of `text` with a per-index map back to whole source graphemes.
+ * Map each index of the NFC form back to a whole source grapheme.
  * Falls back to code-point segmentation when Intl.Segmenter is unavailable.
  */
-function nfcForm(text: string): GraphemeForm {
-  const normalized = text.normalize('NFC');
-  if (normalized === text) {
-    // Already NFC: every code point is its own grapheme; mapStart[i] = i and
-    // mapEnd[i] = end of the code point starting at i.
-    const mapStart: number[] = [];
-    const mapEnd: number[] = [];
-    for (let i = 0; i < text.length; i += 1) {
-      mapStart.push(i);
-      const high = text.charCodeAt(i);
-      mapEnd.push(high >= 0xd800 && high <= 0xdbff && i + 1 < text.length ? i + 2 : i + 1);
-    }
-    mapStart.push(text.length);
-    mapEnd.push(text.length);
-    return { normalized, mapStart, mapEnd };
-  }
+function graphemeOffsets(text: string): GraphemeOffsets {
   const mapStart: number[] = [];
   const mapEnd: number[] = [];
-  let acc = '';
   const pushSegment = (segment: string, start: number) => {
     const segmentNfc = segment.normalize('NFC');
     for (let i = 0; i < segmentNfc.length; i += 1) {
       mapStart.push(start);
       mapEnd.push(start + segment.length);
     }
-    acc += segmentNfc;
   };
   if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
     const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
@@ -76,40 +58,43 @@ function nfcForm(text: string): GraphemeForm {
   } else {
     // Code-point fallback when Intl.Segmenter is unavailable.
     let index = 0;
-    for (const char of Array.from(text)) {
+    for (const char of text) {
       pushSegment(char, index);
       index += char.length;
     }
   }
-  return { normalized: acc, mapStart, mapEnd };
+  return { mapStart, mapEnd };
 }
 
-/** Every case-insensitive, NFC-normalised occurrence of `query` in `text`,
- * with offsets into the original `text` (whole graphemes). An empty or
+/** Case-insensitive, NFC-normalised matches for `query` in `text`, with
+ * overlapping source ranges merged at whole grapheme boundaries. An empty or
  * whitespace-only query matches nothing. At most `maxMatches` hits are
  * collected (pass a cap so a pathological query cannot allocate millions of
  * records). */
 export function findTextMatches(text: string, query: string, maxMatches = Infinity): TextMatch[] {
   const needle = query.trim().normalize('NFC');
-  if (needle === '' || text === '') return [];
-  const { normalized, mapStart, mapEnd } = nfcForm(text);
+  if (needle === '' || text === '' || maxMatches <= 0) return [];
+  // ASCII (except CRLF) has one code unit per grapheme. NFC alone does not
+  // imply that: combining marks and joined emoji can already be normalized.
+  const needsOffsets = /[^\x00-\x7f]|\r\n/.test(text);
+  const normalized = needsOffsets ? text.normalize('NFC') : text;
+  let offsets: GraphemeOffsets | undefined;
   const pattern = new RegExp(escapeRegExp(needle), 'giu');
   const matches: TextMatch[] = [];
   let match: RegExpExecArray | null;
   while ((match = pattern.exec(normalized)) !== null) {
-    if (match[0].length === 0) {
-      if (pattern.lastIndex >= normalized.length) break;
-      pattern.lastIndex += 1;
-      continue;
-    }
-    const nfcStart = match.index;
-    const nfcEnd = nfcStart + match[0].length;
+    if (needsOffsets) offsets ??= graphemeOffsets(text);
     // Map back to whole source graphemes: start of the first covered
     // grapheme, end of the grapheme covering the last matched character.
-    const start = mapStart[nfcStart];
-    const end = nfcEnd >= normalized.length ? text.length : mapEnd[nfcEnd - 1];
-    matches.push({ index: start, text: text.slice(start, end) });
+    const start = offsets?.mapStart[match.index] ?? match.index;
+    const end = offsets?.mapEnd[pattern.lastIndex - 1] ?? pattern.lastIndex;
+    const previous = matches.at(-1);
+    if (previous && start < previous.index + previous.text.length) {
+      if (end > previous.index + previous.text.length) previous.text = text.slice(previous.index, end);
+      continue;
+    }
     if (matches.length >= maxMatches) break;
+    matches.push({ index: start, text: text.slice(start, end) });
   }
   return matches;
 }
@@ -193,30 +178,55 @@ function decodeEntities(text: string): string {
  * (e.g. "bold plain" inside `**bold** plain`) stays searchable.
  */
 export function searchableMessageText(text: string): string {
-  let out = text;
+  const references = new Set<string>();
   // Link reference definitions occupy their own line: `[id]: url "title"`.
-  out = out.replace(/^\s{0,3}\[[^\]]+\]:\s*\S+(?:\s+"[^"]*")?\s*$/gm, '');
-  // Inline links/images and reference usages keep only the visible label.
-  out = out.replace(/(!?)\[([^\]]*)\]\([^)\s]*(?:\s+"[^"]*")?\)/g, '$2');
-  out = out.replace(/(!?)\[([^\]]*)\]\[[^\]]*\]/g, '$2');
-  out = out.replace(/(!?)\[([^\]]*)\]/g, '$2');
+  const referenceKey = (label: string) => label.trim().replace(/\s+/g, ' ').toLowerCase();
+  let out = text.replace(/^(?:[ \t]*\r?\n)?[ \t]{0,3}\[([^\[\]\r\n]+)\]:[ \t]*\S+(?:[ \t]+"[^"\r\n]*")?[ \t]*\r?$/gm, (_, label: string) => {
+    references.add(referenceKey(label));
+    return '';
+  });
+  // Stop at the next opener so unmatched brackets cannot rescan the suffix.
+  out = out.replace(/(?<!\\)!?\[([^\[\]]*)\]\([^\[)\s]*(?:[ \t]+"[^"\[\r\n]*")?\)/g, '$1');
+  out = out.replace(/(?<!\\)!?\[([^\[\]]*)\]\[([^\[\]]*)\]/g, (whole, label: string, reference: string) =>
+    references.has(referenceKey(reference || label)) ? label : whole);
   // Autolinks render as their label.
-  out = out.replace(/<(https?:\/\/[^>\s]+)>/g, '$1');
+  out = out.replace(/<(https?:\/\/[^<>\s]+)>/g, '$1');
   // Fenced code blocks: the fence lines (and their info string) never render.
-  out = out.replace(/^\s{0,3}`{3,}[^\n]*$/gm, '');
+  out = out.replace(/^[ \t]{0,3}`{3,}[^\n]*$/gm, '');
   // Code spans render their content without the ticks.
-  out = out.replace(/(`+)([^`]*)\1/g, '$2');
-  // Emphasis markers never render; intra-word underscores/snake_case stay.
-  out = out.replace(/(\*\*|__)(?=\S)([\s\S]*?\S)\1/g, '$2');
-  out = out.replace(/(~~)(?=\S)([\s\S]*?\S)\1/g, '$2');
+  out = stripCodeSpanTicks(out);
+  // A doubled delimiter stops the body scan, even when it cannot close
+  // the span. Single markers inside the body may be literal or nested.
+  out = out.replace(/\*\*(?=\S)((?:[^*]|\*(?!\*))+)(?<!\s)\*\*/g, '$1');
+  out = out.replace(/__(?=\S)((?:[^_]|_(?!_))+)(?<!\s)__/g, '$1');
+  out = out.replace(/~~(?=\S)((?:[^~]|~(?!~))+)(?<!\s)~~/g, '$1');
   out = out.replace(/(?<![\w*])\*(?=\S)([^*\n]*?\S)\*(?![\w*])/g, '$1');
   out = out.replace(/(?<![\w_])_(?=\S)([^_\n]*?\S)_(?![\w_])/g, '$1');
   // Block markers: headings, quotes, list bullets.
-  out = out.replace(/^\s{0,3}#{1,6}\s+/gm, '');
-  out = out.replace(/^\s{0,3}>\s?/gm, '');
-  out = out.replace(/^\s*[-*+]\s+(\[[ xX]\]\s+)?/gm, '');
-  out = out.replace(/^\s*\d+[.)]\s+/gm, '');
+  out = out.replace(/^[ \t]{0,3}#{1,6}[ \t]+/gm, '');
+  out = out.replace(/^[ \t]{0,3}>[ \t]?/gm, '');
+  out = out.replace(/^[ \t]*[-*+][ \t]+(\[[ xX]\][ \t]+)?/gm, '');
+  out = out.replace(/^[ \t]*\d+[.)][ \t]+/gm, '');
   // Horizontal rules.
-  out = out.replace(/^\s{0,3}([-*_]\s*){3,}$/gm, '');
+  out = out.replace(/^[ \t]{0,3}([-*_][ \t]*){3,}\r?$/gm, '');
   return decodeEntities(out);
+}
+
+/** Match consecutive runs of equal width without backtracking inside a run. */
+function stripCodeSpanTicks(text: string): string {
+  let out = '';
+  let cursor = 0;
+  let opening: { start: number; length: number } | undefined;
+  for (const run of text.matchAll(/`+/g)) {
+    const start = run.index ?? 0;
+    const length = run[0].length;
+    if (opening?.length === length) {
+      out += text.slice(cursor, opening.start) + text.slice(opening.start + length, start);
+      cursor = start + length;
+      opening = undefined;
+    } else {
+      opening = { start, length };
+    }
+  }
+  return out + text.slice(cursor);
 }

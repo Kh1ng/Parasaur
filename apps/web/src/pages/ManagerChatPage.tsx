@@ -141,10 +141,10 @@ function fromServerTurn(turn: ManagerChatTurn): ChatTurn {
   };
 }
 
-/** Shared budget for rendered find marks, decremented by the rehype pass so
- * counted hits and rendered <mark> elements can never diverge wildly. */
-interface MarkBudget {
-  remaining: number;
+/** The consecutive logical match indices allotted to one transcript row. */
+interface FindMarkRange {
+  startIndex: number;
+  count: number;
 }
 
 /** Walk a hast tree and wrap every occurrence of `needle` in a
@@ -154,8 +154,8 @@ interface MarkBudget {
  * nodes are split; element structure and attributes (links, code) are kept,
  * so highlighting happens inside the rendered markdown instead of replacing
  * the message with raw source. */
-function highlightHastText(root: { children?: unknown[] }, needle: string, budget: MarkBudget): void {
-  if (budget.remaining <= 0 || !root.children) return;
+function highlightHastText(root: { children?: unknown[] }, needle: string, range: FindMarkRange): void {
+  if (!root.children) return;
   const textNodes: { parent: { children: unknown[] }; node: { type: string; value: string }; start: number; end: number }[] = [];
   let full = '';
   const walk = (parent: { children?: unknown[] }): void => {
@@ -171,44 +171,46 @@ function highlightHastText(root: { children?: unknown[] }, needle: string, budge
   };
   walk(root);
   if (full === '' || textNodes.length === 0) return;
-  const matches = findTextMatches(full, needle, budget.remaining);
+  const matches = findTextMatches(full, needle, range.count);
   if (matches.length === 0) return;
-  budget.remaining -= matches.length;
+  let matchIndex = 0;
   for (const entry of textNodes) {
-    const ranges = matches
-      .map((m) => ({ start: Math.max(m.index, entry.start) - entry.start, end: Math.min(m.index + m.text.length, entry.end) - entry.start }))
-      .filter((r) => r.end > r.start)
-      .sort((a, b) => a.start - b.start);
-    if (ranges.length === 0) continue;
     const value = entry.node.value;
     const parts: unknown[] = [];
     let cursor = 0;
-    for (const range of ranges) {
-      if (range.start > cursor) parts.push({ type: 'text', value: value.slice(cursor, range.start) });
-      parts.push({
-        type: 'element',
-        tagName: 'mark',
-        properties: { className: 'chat-find-mark' },
-        children: [{ type: 'text', value: value.slice(range.start, range.end) }]
-      });
-      cursor = range.end;
+    while (matchIndex < matches.length && matches[matchIndex].index < entry.end) {
+      const match = matches[matchIndex];
+      const matchEnd = match.index + match.text.length;
+      const start = Math.max(match.index, entry.start) - entry.start;
+      const end = Math.min(matchEnd, entry.end) - entry.start;
+      if (end > start) {
+        if (start > cursor) parts.push({ type: 'text', value: value.slice(cursor, start) });
+        parts.push({
+          type: 'element',
+          tagName: 'mark',
+          properties: { className: 'chat-find-mark', dataFindIndex: range.startIndex + matchIndex },
+          children: [{ type: 'text', value: value.slice(start, end) }]
+        });
+        cursor = end;
+      }
+      if (matchEnd > entry.end) break;
+      matchIndex += 1;
     }
+    if (parts.length === 0) continue;
     if (cursor < value.length) parts.push({ type: 'text', value: value.slice(cursor) });
     const index = entry.parent.children.indexOf(entry.node);
     if (index >= 0) entry.parent.children.splice(index, 1, ...parts);
   }
 }
 
-function MarkdownMessage({ text, highlight, budget }: { text: string; highlight?: string; budget?: MarkBudget }) {
+function MarkdownMessage({ text, highlight, marks }: { text: string; highlight?: string; marks?: FindMarkRange }) {
   // While a find query is active, matches are highlighted inside the rendered
   // markdown via a rehype pass over text nodes -- the message keeps its normal
   // rendering (code blocks, links) instead of dropping to raw source.
   const needle = highlight?.trim() ?? '';
-  const activeBudget = budget ?? { remaining: MAX_FIND_MARKS };
   const rehypeFind = useMemo(
-    () => (needle === '' ? [] : [() => (tree: { children?: unknown[] }) => highlightHastText(tree, needle, activeBudget)]),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [needle, text]
+    () => (needle && marks ? [() => (tree: { children?: unknown[] }) => highlightHastText(tree, needle, marks)] : []),
+    [needle, marks]
   );
   return (
     <div className="chat-markdown">
@@ -229,8 +231,7 @@ function MarkdownMessage({ text, highlight, budget }: { text: string; highlight?
 /** Query parameter carrying the preview listener's access secret. */
 const PREVIEW_SECRET_PARAM = '__gah_preview';
 
-/** One shared budget for find-in-chat hits: caps both the counted matches and
- * the rendered <mark> elements, so a dense message cannot freeze the page. */
+/** Cap logical find hits. A hit may span multiple inline elements. */
 const MAX_FIND_MARKS = 1000;
 
 /** WP3: the preview URL comes from the server (node address + allocated
@@ -263,12 +264,16 @@ function previewDisplayUrl(url: string): string | null {
 
 /** Slice 3: one agent activity card -- what the agent is doing, which files
  * it touched, and a bounded output summary once it finishes. */
-function ToolCallCard({ tool, forceOpen = false, highlight }: { tool: NonNullable<ChatTurn['tool']>; forceOpen?: boolean; highlight?: string }) {
+function ToolCallCard({ tool, forceOpen = false, highlight, marks }: { tool: NonNullable<ChatTurn['tool']>; forceOpen?: boolean; highlight?: string; marks?: FindMarkRange }) {
   const [open, setOpen] = useState(false);
   // A find hit or a rail-chosen message inside this card expands it, so the
   // match is actually visible when the navigation lands here.
   const expanded = open || forceOpen;
-  const needle = highlight?.trim() ?? '';
+  const titleParts = useMemo(
+    () => highlight && marks ? highlightParts(tool.title ?? '', highlight, marks.count) : null,
+    [tool.title, highlight, marks]
+  );
+  let matchIndex = marks?.startIndex ?? 0;
   const statusColor = tool.status === 'failed'
     ? 'text-critical'
     : tool.status === 'completed'
@@ -285,9 +290,9 @@ function ToolCallCard({ tool, forceOpen = false, highlight }: { tool: NonNullabl
       >
         <Wrench size={12} className="text-muted shrink-0" aria-hidden="true" />
         <span className="min-w-0 truncate text-secondary flex-1">
-          {needle !== '' && findTextMatches(tool.title ?? '', needle).length > 0
-            ? highlightParts(tool.title ?? '', needle).map((part, index) => part.match
-                ? <mark key={index} className="chat-find-mark rounded-sm bg-accent/40 px-0.5 text-primary">{part.text}</mark>
+          {titleParts
+            ? titleParts.map((part, index) => part.match
+                ? <mark key={index} data-find-index={matchIndex++} className="chat-find-mark rounded-sm bg-accent/40 px-0.5 text-primary">{part.text}</mark>
                 : <span key={index}>{part.text}</span>)
             : tool.title}
         </span>
@@ -844,26 +849,32 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
    * (derived from the parsed markdown: link destinations, entities and markup
    * are not rendered; tool cards contribute their always-visible title).
    * One shared budget caps both the counted hits and the rendered marks. */
-  const findMatches = useMemo(() => {
+  const { visibleFindMatches, findMarksByTurn, findCapped } = useMemo(() => {
     const needle = findQuery.trim();
-    if (!needle) return [];
-    const found: { turnIndex: number; rowId: string | undefined; index: number; text: string }[] = [];
-    // Collect one past the budget so the counter can show "N+".
-    let budget = MAX_FIND_MARKS + 1;
-    turns.forEach((turn, turnIndex) => {
-      if (budget <= 0) return;
-      const text = turn.role === 'tool' && turn.tool ? (turn.tool.title ?? '') : searchableMessageText(turn.text);
-      for (const hit of findTextMatches(text, needle, budget)) {
-        found.push({ turnIndex, rowId: turn.rowId, index: hit.index, text: hit.text });
-        budget -= 1;
+    const visibleFindMatches: number[] = [];
+    const findMarksByTurn = new Map<number, FindMarkRange>();
+    let findCapped = false;
+    if (findOpen && needle) {
+      for (const [turnIndex, turn] of turns.entries()) {
+        if (turn.tool && liveTools[turn.tool.toolCallId]) continue;
+        const text = turn.role === 'tool' && turn.tool ? (turn.tool.title ?? '') : searchableMessageText(turn.text);
+        const startIndex = visibleFindMatches.length;
+        const remaining = MAX_FIND_MARKS - startIndex;
+        // Check one extra match so the counter can show "N+".
+        const count = findTextMatches(text, needle, remaining + 1).length;
+        const allowed = Math.min(count, remaining);
+        if (allowed > 0) {
+          findMarksByTurn.set(turnIndex, { startIndex, count: allowed });
+          for (let index = 0; index < allowed; index += 1) visibleFindMatches.push(turnIndex);
+        }
+        if (count > remaining) {
+          findCapped = true;
+          break;
+        }
       }
-    });
-    return found;
-  }, [turns, findQuery]);
-  /** Render-pass budget shared by every message's mark pass. */
-  const findBudget = useMemo<MarkBudget>(() => ({ remaining: MAX_FIND_MARKS }), [findQuery, turns]);
-  const findCapped = findMatches.length > MAX_FIND_MARKS;
-  const visibleFindMatches = findCapped ? findMatches.slice(0, MAX_FIND_MARKS) : findMatches;
+    }
+    return { visibleFindMatches, findMarksByTurn, findCapped };
+  }, [turns, findOpen, findQuery, liveTools]);
   const clampedFindIndex = visibleFindMatches.length === 0 ? 0 : Math.min(findIndex, visibleFindMatches.length - 1);
   // Consume a rail-chosen scroll target only against the history that is
   // actually rendered for the target's chat. Runs every render: the target
@@ -871,11 +882,11 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   // cleared once the authoritative history for that chat has arrived --
   // applied if the row exists, dropped if it does not.
   useEffect(() => {
-    if (!pendingMessageTarget || !historyLoaded) return;
+    if (!pendingMessageTarget || pendingMessageTarget.profile !== profile || !historyLoaded) return;
     const rendered = renderedHistoryRef.current;
     if (!rendered || rendered.profile !== pendingMessageTarget.profile) return;
     if (rendered.sessionId !== pendingMessageTarget.sessionId) return;
-    const element = chatScrollRef.current?.querySelector(`[data-msg-row="${pendingMessageTarget.rowId}"]`);
+    const element = chatScrollRef.current?.querySelector(`[data-msg-row="${CSS.escape(pendingMessageTarget.rowId)}"]`);
     setPendingMessageTarget(null);
     if (element) {
       targetAppliedRef.current = true;
@@ -888,8 +899,12 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
     if (!findOpen || visibleFindMatches.length === 0) return;
     const marks = chatScrollRef.current?.querySelectorAll('mark.chat-find-mark');
     if (!marks || marks.length === 0) return;
-    marks.forEach((mark, index) => mark.classList.toggle('chat-find-current', index === clampedFindIndex));
-    const current = marks[Math.min(clampedFindIndex, marks.length - 1)];
+    let current: Element | undefined;
+    marks.forEach((mark) => {
+      const active = mark.getAttribute('data-find-index') === String(clampedFindIndex);
+      mark.classList.toggle('chat-find-current', active);
+      if (active) current ??= mark;
+    });
     current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }, [findOpen, clampedFindIndex, visibleFindMatches, turns]);
   useEffect(() => {
@@ -1045,6 +1060,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   useEffect(() => {
     const pendingSession = pendingSessionRef.current;
     pendingSessionRef.current = null;
+    setPendingMessageTarget(null);
     setSessions([]);
     setStorage(null);
     setSelectedSessionIds(new Set());
@@ -1607,7 +1623,11 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
     // Explicit navigation (a rail search hit) takes priority over the
     // scroll-to-bottom that follows every transcript update, through the
     // render that applies and clears the target.
-    if (pendingMessageTarget || targetAppliedRef.current) return;
+    if (pendingMessageTarget) return;
+    if (targetAppliedRef.current) {
+      targetAppliedRef.current = false;
+      return;
+    }
     scrollAnchorRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [turns, turnBusy, pendingMessageTarget]);
 
@@ -2417,13 +2437,13 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
             // The current find hit or a rail-chosen message inside a tool card
             // expands that card so the match is visible.
             const cardForcedOpen = turn.tool != null && (
-              (findOpen && visibleFindMatches.length > 0 && visibleFindMatches[clampedFindIndex]?.turnIndex === i)
-              || (pendingMessageTarget?.rowId != null && turn.rowId === pendingMessageTarget.rowId)
+              visibleFindMatches[clampedFindIndex] === i
+              || (pendingMessageTarget?.profile === profile && turn.rowId != null && turn.rowId === pendingMessageTarget.rowId)
             );
             return (
             <div key={i} data-msg-row={turn.rowId} className={`flex flex-col ${turn.role === 'user' ? 'items-end' : 'items-start'}`}>
               {turn.role === 'tool' && turn.tool ? (
-                <ToolCallCard tool={turn.tool} forceOpen={cardForcedOpen} highlight={findOpen ? findQuery : undefined} />
+                <ToolCallCard tool={turn.tool} forceOpen={cardForcedOpen} highlight={findQuery} marks={findMarksByTurn.get(i)} />
               ) : (
                 <div
                   className={`min-w-0 text-sm break-words ${
@@ -2436,7 +2456,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
                           : 'w-full text-primary'
                   }`}
                 >
-                  <MarkdownMessage text={turn.text} highlight={findOpen ? findQuery : undefined} budget={findBudget} />
+                  <MarkdownMessage text={turn.text} highlight={findQuery} marks={findMarksByTurn.get(i)} />
                 </div>
               )}
               {turn.role === 'user' && turn.attachments && turn.attachments.length > 0 && (

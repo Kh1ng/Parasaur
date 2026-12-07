@@ -404,9 +404,9 @@ export function foldSession(
   return { profile, ...folded };
 }
 
-/** Fold an already-loaded event list into the derived transcript. Read-only:
- * unlike foldSession this never repairs (appends to) the log, so read-only
- * consumers like chat search can fold safely. */
+/** Fold visible events into the transcript while keeping the raw log cursor.
+ * This never repairs the log, so read-only consumers like chat search can
+ * fold safely and get the same rewind visibility as history. */
 export function foldEvents(raw: ChatSessionEvent[]): Omit<ChatSessionView, 'profile'> {
   const events = visibleEvents(raw);
   const turns: ChatTranscriptTurn[] = [];
