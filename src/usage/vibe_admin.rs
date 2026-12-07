@@ -408,7 +408,7 @@ pub fn admin_spend_limit_to_quota_observation(
         quota_window: Some("monthly".to_string()),
         quota_remaining_percent: Some(remaining_percent),
         quota_reset_at: None,
-        observed_at: time::OffsetDateTime::now_utc()
+        observed_at: crate::clock::now_utc()
             .format(&time::format_description::well_known::Rfc3339)
             .ok(),
         checked_at: None,

@@ -140,7 +140,7 @@ pub fn run(
 }
 
 fn generated_at() -> String {
-    time::OffsetDateTime::now_utc()
+    crate::clock::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_default()
 }

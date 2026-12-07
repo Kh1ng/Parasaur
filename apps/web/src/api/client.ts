@@ -421,6 +421,11 @@ export interface GahDataSource {
   updateChatSession(profile: string, sessionId: string, patch: { backend?: string; backendInstance?: string | null; model?: string | null; reasoningEffort?: string | null; title?: string }): Promise<ChatSessionSummary>;
   archiveChatSession(profile: string, sessionId: string): Promise<ChatSessionSummary>;
   restoreChatSession(profile: string, sessionId: string): Promise<ChatSessionSummary>;
+  /** Uploads one file as a chat attachment of the session and returns the
+   * stored descriptor whose id the send message echoes back. */
+  uploadChatAttachment(profile: string, sessionId: string, file: File): Promise<import('@git-agent-harness/contracts').ChatAttachment>;
+  /** Discards an unsent attachment (chip removed, draft discarded). */
+  deleteChatAttachment(profile: string, sessionId: string, id: string): Promise<{ deleted: boolean }>;
   bulkArchiveChatSessions(profile: string, sessionIds: string[]): Promise<{ sessions: ChatSessionSummary[] }>;
   getChatStorage(profile: string): Promise<ChatReclaimResult>;
   reclaimChatSessions(profile: string, dryRun: boolean): Promise<ChatReclaimResult>;
@@ -479,6 +484,28 @@ async function postJson<T, U>(path: string, body: U): Promise<T> {
     try {
       const body = await res.json();
       if (typeof body?.message === 'string') message = body.message;
+    } catch {
+      // response body wasn't JSON -- fall back to the status text above
+    }
+    throw new GahApiError(message, res.status, path);
+  }
+  return (await res.json()) as T;
+}
+
+/** POSTs a raw (non-JSON) body -- chat attachment uploads. Same error
+ * surface as postJson. */
+async function postRaw<T>(path: string, body: BodyInit): Promise<T> {
+  const url = apiUrl(path);
+  const res = await fetch(url.toString(), {
+    method: 'POST',
+    headers: { ...authHeaders(), 'Content-Type': 'application/octet-stream' },
+    body
+  });
+  if (!res.ok) {
+    let message = `${res.status} ${res.statusText}`;
+    try {
+      const payload = await res.json();
+      if (typeof payload?.message === 'string') message = payload.message;
     } catch {
       // response body wasn't JSON -- fall back to the status text above
     }
@@ -879,6 +906,17 @@ export const gahApi: GahDataSource = {
   },
   restoreChatSession(profile, sessionId) {
     return postJson<ChatSessionSummary, { profile: string; sessionId: string }>('/api/manager-chat/sessions/restore', { profile, sessionId });
+  },
+  uploadChatAttachment(profile, sessionId, file) {
+    // Raw octet-stream body (one file per request): the name travels as a
+    // query parameter and the type alongside it, matching the server route.
+    const path = `/api/manager-chat/attachments?${new URLSearchParams({
+      profile, sessionId, name: file.name, ...(file.type ? { mime: file.type } : {})
+    })}`;
+    return postRaw<import('@git-agent-harness/contracts').ChatAttachment>(path, file);
+  },
+  deleteChatAttachment(profile, sessionId, id) {
+    return deleteJson<{ deleted: boolean }>(`/api/manager-chat/attachments/${encodeURIComponent(id)}`, { profile, sessionId });
   },
   bulkArchiveChatSessions(profile, sessionIds) {
     return postJson<{ sessions: ChatSessionSummary[] }, { profile: string; sessionIds: string[] }>('/api/manager-chat/sessions/archive', { profile, sessionIds });

@@ -545,9 +545,8 @@ impl PartitionKey {
 /// Generate partition key from timestamp
 pub fn partition_key_from_timestamp(timestamp: &str) -> PartitionKey {
     PartitionKey::from_date_str(timestamp).unwrap_or_else(|| {
-        use time::OffsetDateTime;
         // Default to today if parsing fails
-        let now = OffsetDateTime::now_utc();
+        let now = crate::clock::now_utc();
         PartitionKey {
             year: now.year(),
             month: now.month() as u32,
