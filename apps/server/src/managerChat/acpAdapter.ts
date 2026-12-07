@@ -641,13 +641,14 @@ export function createAcpBackend(
     // This process can print its servers' credentials for as long as it runs,
     // even after the owner rotates them: keep them registered until it exits.
     const lease = leaseManagedSecrets(mcpSecrets);
+    child.once('error', () => lease.release());
     child.once('close', () => lease.release());
     const stderrLog = createSecretStreamRedactor((text) => process.stderr.write(text));
     child.stderr.on('data', (chunk: Buffer | string) => {
       state.stderrTail = appendStderrTail(state.stderrTail, chunk);
       stderrLog.push(chunk.toString());
     });
-    child.stderr.on('end', () => stderrLog.boundary());
+    child.stderr.on('end', () => stderrLog.finish());
     // A command that cannot be started (not installed, not executable) is
     // reported as an 'error' event with no 'exit'. Without a listener Node
     // rethrows it and takes the whole server down, so turn it into a failed
@@ -769,18 +770,6 @@ export function createAcpBackend(
       await releaseConversation(gahProfile);
       state = await connect(conversation, input.cwd, mcpServers, mcpSecrets);
     }
-    if (input.model && input.model !== state.currentModelId && state.models.some((m) => m.id === input.model)) {
-      await selectModel(state, input.model);
-    }
-    if (
-      input.reasoningEffort
-      && input.reasoningEffort !== state.currentReasoningEffortId
-      && state.reasoningEfforts.some((effort) => effort.id === input.reasoningEffort)
-    ) {
-      await selectReasoningEffort(state, input.reasoningEffort);
-    }
-    state.client.replyChunks = [];
-    state.client.toolCalls.clear();
     let missingHistory = historyDelta(state.knownHistory, input.history);
     if (missingHistory === null) {
       if (state.mcpServers.length) {
@@ -794,6 +783,18 @@ export function createAcpBackend(
       state.knownHistory = [];
       missingHistory = input.history;
     }
+    if (input.model && input.model !== state.currentModelId && state.models.some((m) => m.id === input.model)) {
+      await selectModel(state, input.model);
+    }
+    if (
+      input.reasoningEffort
+      && input.reasoningEffort !== state.currentReasoningEffortId
+      && state.reasoningEfforts.some((effort) => effort.id === input.reasoningEffort)
+    ) {
+      await selectReasoningEffort(state, input.reasoningEffort);
+    }
+    state.client.replyChunks = [];
+    state.client.toolCalls.clear();
     const slashCommand = commandName(input.prompt) !== null;
     const command = commandName(input.prompt);
     // ponytail: ACP cannot inject roleful history ahead of a native command;

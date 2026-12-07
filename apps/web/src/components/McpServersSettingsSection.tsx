@@ -12,7 +12,7 @@ import { StatusBadge } from './ui/StatusBadge.js';
 /** One value row. `stored` marks a secret already on central, which the page
  * never sees; leaving its value empty keeps it. `touched` stops the
  * credential-name default from overriding the owner's own choice. */
-interface ValueDraft { name: string; value: string; secret: boolean; stored: boolean; touched: boolean }
+interface ValueDraft { name: string; value: string; secret: boolean; stored: boolean; touched: boolean; previousIndex?: number }
 interface TransportDraft {
   type: 'stdio' | 'http';
   command: string; cwd: string; args: ValueDraft[]; env: ValueDraft[];
@@ -30,7 +30,7 @@ const rowFrom = (entry: { name?: string; value: string | null; secret: boolean }
 
 function draftTransport(view: McpTransportView): TransportDraft {
   return view.type === 'stdio'
-    ? { ...emptyTransport(), command: view.command, cwd: view.cwd ?? '', args: view.args.map(rowFrom), env: view.env.map(rowFrom) }
+    ? { ...emptyTransport(), command: view.command, cwd: view.cwd ?? '', args: view.args.map((entry, previousIndex) => ({ ...rowFrom(entry), previousIndex })), env: view.env.map(rowFrom) }
     : { ...emptyTransport(), type: 'http', url: view.url, storedUrl: view.url, headers: view.headers.map(rowFrom) };
 }
 
@@ -39,7 +39,10 @@ const namedInput = (rows: ValueDraft[]): McpNamedValueInput[] => rows.filter(row
 
 function transportInput(draft: TransportDraft): McpServerInput['transport'] {
   return draft.type === 'stdio'
-    ? { type: 'stdio', command: draft.command.trim(), args: draft.args.map(valueInput), env: namedInput(draft.env), cwd: draft.cwd.trim() || null }
+    ? { type: 'stdio', command: draft.command.trim(), args: draft.args.map(row => {
+      const input = valueInput(row);
+      return input.value === null ? { ...input, previousIndex: row.previousIndex } : input;
+    }), env: namedInput(draft.env), cwd: draft.cwd.trim() || null }
     : { type: 'http', url: draft.storedUrl !== null && draft.url === draft.storedUrl ? null : draft.url.trim(), headers: namedInput(draft.headers) };
 }
 
@@ -240,7 +243,10 @@ export function McpServersSettingsSection({ configuredProfiles }: { configuredPr
               return (
                 <div key={index} className="space-y-2 rounded-md border border-subtle p-2">
                   <div className="flex flex-wrap items-center gap-2">
-                    <select className="input" aria-label="Project" value={row.profile} onChange={event => update({ profile: event.target.value })}>
+                    <select className="input" aria-label="Project" value={row.profile} onChange={event => update({
+                      profile: event.target.value,
+                      transport: { ...row.transport, args: row.transport.args.map(arg => ({ ...arg, stored: false })) }
+                    })}>
                       <option value="">Choose a project</option>
                       {[...new Set([...profileNames, row.profile].filter(Boolean))].map(name => <option key={name} value={name}>{name}</option>)}
                     </select>

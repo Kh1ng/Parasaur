@@ -16,6 +16,7 @@ const readline = require('node:readline');
 const mode = process.argv[2];
 const spawnCountPath = process.argv[3];
 let spawnNumber = 1;
+let sessionConfig = [];
 if (spawnCountPath) {
   const previous = fs.existsSync(spawnCountPath) ? Number(fs.readFileSync(spawnCountPath, 'utf8')) : 0;
   spawnNumber = previous + 1;
@@ -69,6 +70,31 @@ lines.on('line', (line) => {
     const slow = request.params.prompt[0].text.includes('slow');
     setTimeout(() => respond({ jsonrpc: '2.0', id: request.id, result: { stopReason: 'end_turn' } }), slow ? 300 : 0);
     return;
+  }
+  if (mode === 'mcp-config') {
+    if (request.method === 'session/new') {
+      const configOptions = [
+        { id: 'model', name: 'Model', type: 'select', category: 'model', currentValue: 'default',
+          options: [{ value: 'default', name: 'Default' }, { value: 'selected', name: 'Selected' }] },
+        { id: 'effort', name: 'Effort', type: 'select', category: 'thought_level', currentValue: 'low',
+          options: [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }] }
+      ];
+      sessionConfig = configOptions;
+      respond({ jsonrpc: '2.0', id: request.id, result: { sessionId: 'fake-session', configOptions } });
+      return;
+    }
+    if (request.method === 'session/set_config_option') {
+      sessionConfig.find(option => option.id === request.params.configId).currentValue = request.params.value;
+      respond({ jsonrpc: '2.0', id: request.id, result: { configOptions: sessionConfig } });
+      return;
+    }
+    if (request.method === 'session/prompt') {
+      const text = [spawnNumber, ...sessionConfig.map(option => option.currentValue)].join(':');
+      respond({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'fake-session',
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
+      respond({ jsonrpc: '2.0', id: request.id, result: { stopReason: 'end_turn' } });
+      return;
+    }
   }
   if (request.method === 'session/new' && mode === 'runtime-models') {
     // Advertise a model list that names the runtime this child was spawned for.
@@ -605,4 +631,32 @@ test('ACP MCP lists: a change retires the agent, a failed start is never reused,
     assert.equal(spawns(), 8, 'the active agent was retired when its prompt settled');
     assert.ok(sessions().every(list => list.every((server: { name: string }) => server.name !== 'remote')), 'HTTP never reached an agent that did not advertise it');
   } finally { setManagedSecrets([]); backend.dispose(); rmSync(fake.dir, { recursive: true, force: true }); }
+});
+
+test('ACP spawn failure releases its managed secret lease before reporting the error', async () => {
+  const fake = fakeAcpScript();
+  const backend = createAcpBackend('Missing ACP binary', () => ({ command: join(fake.dir, 'missing'), args: [] }));
+  const secret = 'spawn-fixture-secret';
+  try {
+    await assert.rejects(backend.runTurn({ key: 'missing', profile: 'fixture' }, {
+      ...emptyTurnInput, mcpSecrets: [secret]
+    }), /command was not found/);
+    assert.equal(redactManagedSecrets(secret), secret);
+  } finally { backend.dispose(); rmSync(fake.dir, { recursive: true, force: true }); }
+});
+
+test('ACP history mismatch reselects the requested model and reasoning effort on a new managed MCP agent', async () => {
+  const fake = fakeAcpScript();
+  const backend = createAcpBackend('MCP config fixture', () => ({
+    command: process.execPath, args: [fake.path, 'mcp-config', join(fake.dir, 'spawns')]
+  }));
+  const conversation = { key: 'config', profile: 'fixture' };
+  const input = {
+    ...emptyTurnInput, model: 'selected', reasoningEffort: 'high',
+    mcpServers: [{ name: 'files', command: 'mcp-files', args: [], env: [] }]
+  };
+  try {
+    assert.equal((await backend.runTurn(conversation, input)).reply, '1:selected:high');
+    assert.equal((await backend.runTurn(conversation, input)).reply, '2:selected:high');
+  } finally { backend.dispose(); rmSync(fake.dir, { recursive: true, force: true }); }
 });

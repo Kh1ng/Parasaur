@@ -256,7 +256,18 @@ function acceptTransport(input: unknown, previous: Transport | undefined): Trans
     const before = previous?.type === 'stdio' ? previous : undefined;
     const kept = before?.command === input.command;
     if (!Array.isArray(input.args) || input.args.length > 64) return invalid('Provide at most 64 arguments.');
-    const args = input.args.map((arg, index) => acceptValue(arg, before?.args[index], kept, `argument ${index + 1}`, argument));
+    const retained = new Set<number>();
+    const args = input.args.map((arg, index) => {
+      const label = `argument ${index + 1}`;
+      const slot = object(arg) && arg.value === null ? arg.previousIndex : undefined;
+      const original = typeof slot === 'number' && Number.isInteger(slot) && slot >= 0 ? before?.args[slot] : undefined;
+      const value = acceptValue(arg, original, kept, label, argument);
+      if (typeof slot === 'number' && original) {
+        if (retained.has(slot)) return invalid(`Each original argument can be kept only once (${label}).`);
+        retained.add(slot);
+      }
+      return value;
+    });
     return { type: 'stdio', command: input.command, args, env: acceptNamed(input.env, before?.env ?? [], kept, ENV_NAME, 'environment variable'), cwd };
   }
   if (input.type === 'http') {

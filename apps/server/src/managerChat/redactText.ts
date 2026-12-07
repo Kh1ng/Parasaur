@@ -45,16 +45,16 @@ export function redactManagedSecrets(value: string): string {
 }
 
 /**
- * Streaming text. A tail that could be the start of a secret is held back. At
- * an event boundary, a deadline or the end it is masked rather than released,
- * and the rest of that secret is dropped if the next text continues it. So a
- * value split across chunks never leaves whole, held text never stalls for
- * long, and output order is kept.
+ * Hold a possible secret until more text arrives. At a pause or event boundary,
+ * publish short tails literally and mask longer ones. Keep matching across
+ * that boundary so the rest of a split secret stays private.
  */
 export function createSecretStreamRedactor(emit: (text: string) => void, deadlineMs = 250) {
   let pending = '';
-  let remainders: string[] = [];
+  let published = 0;
+  let masked = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+
   const heldFrom = (text: string): number => {
     let cut = text.length;
     for (const secret of active) {
@@ -64,34 +64,56 @@ export function createSecretStreamRedactor(emit: (text: string) => void, deadlin
     }
     return cut;
   };
+  const clearDeadline = () => {
+    clearTimeout(timer);
+    timer = undefined;
+  };
   const boundary = () => {
-    if (timer) { clearTimeout(timer); timer = undefined; }
-    if (!pending) return;
-    remainders = active.filter(secret => secret.startsWith(pending)).map(secret => secret.slice(pending.length));
-    pending = '';
-    emit(MASK);
+    clearDeadline();
+    if (masked || published === pending.length) return;
+    masked = pending.length > 2;
+    const tail = masked ? MASK : pending.slice(published);
+    published = pending.length;
+    emit(tail);
   };
   return {
     push(chunk: string): void {
-      if (timer) { clearTimeout(timer); timer = undefined; }
+      clearDeadline();
       let text = pending + chunk;
-      pending = '';
-      if (remainders.length) {
-        const finished = remainders.find(rest => text.startsWith(rest));
-        if (finished !== undefined) { text = text.slice(finished.length); remainders = []; }
-        else if (remainders.some(rest => rest.startsWith(text))) {
-          remainders = remainders.filter(rest => rest.startsWith(text)).map(rest => rest.slice(text.length));
-          return;
-        } else remainders = [];
+      let marker = '';
+      // A full secret can begin in a tail we already published. Suppress its
+      // continuation, adding a marker only if the boundary emitted literal text.
+      for (let offset = 0; offset < published; offset++) {
+        const secret = active.find(value => text.startsWith(value, offset));
+        if (!secret) continue;
+        marker = masked ? '' : MASK;
+        text = text.slice(offset + secret.length);
+        published = 0;
+        break;
       }
-      const redacted = redactManagedSecrets(text);
+      const redacted = text.slice(0, published) + redactManagedSecrets(text.slice(published));
       const cut = heldFrom(redacted);
-      if (cut > 0) emit(redacted.slice(0, cut));
+      const output = marker + redacted.slice(published, cut);
       pending = redacted.slice(cut);
-      if (pending) { timer = setTimeout(boundary, deadlineMs); timer.unref?.(); }
+      published = Math.max(0, published - cut);
+      if (!published) masked = false;
+      if (!masked && pending.length > published) {
+        timer = setTimeout(boundary, deadlineMs);
+        timer.unref?.();
+      }
+      if (output) emit(output);
     },
-    /** Call before emitting any other event, and when the stream ends or fails. */
-    boundary
+    /** Call before emitting another event in the same stream. */
+    boundary,
+    /** At end of stream the remaining tail cannot complete a secret. */
+    finish(): void {
+      clearDeadline();
+      const tail = pending.slice(published);
+      pending = '';
+      published = 0;
+      masked = false;
+      if (tail) emit(tail);
+    }
   };
 }
 
@@ -111,7 +133,7 @@ export function redactTurnStreams<Tool extends ToolCallText>(streams: {
   const chunks = createSecretStreamRedactor(streams.onChunk);
   const onToolCall = streams.onToolCall;
   const r = redactManagedSecrets;
-  const end = () => { chunks.boundary(); lease.release(); };
+  const end = () => { try { chunks.finish(); } finally { lease.release(); } };
   return {
     streams: {
       onChunk: (text: string) => chunks.push(text),

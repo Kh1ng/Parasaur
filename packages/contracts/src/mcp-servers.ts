@@ -12,6 +12,8 @@ export interface McpNamedValueView extends McpValueView { name: string }
 /** A null value keeps the stored secret; it is refused for a non-secret
  * entry, for a name with nothing stored, and after the command or URL changes. */
 export interface McpValueInput { value: string | null; secret: boolean }
+/** A null stdio argument requires its index in the original argument list. */
+export interface McpArgInput extends McpValueInput { previousIndex?: number }
 export interface McpNamedValueInput extends McpValueInput { name: string }
 
 export type McpTransportView =
@@ -20,7 +22,7 @@ export type McpTransportView =
   | { type: 'http'; url: string; headers: McpNamedValueView[] };
 
 export type McpTransportInput =
-  | { type: 'stdio'; command: string; args: McpValueInput[]; env: McpNamedValueInput[]; cwd?: string | null }
+  | { type: 'stdio'; command: string; args: McpArgInput[]; env: McpNamedValueInput[]; cwd?: string | null }
   /** A null url keeps the stored one, query values included. */
   | { type: 'http'; url: string | null; headers: McpNamedValueInput[] };
 

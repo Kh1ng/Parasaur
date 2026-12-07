@@ -56,6 +56,28 @@ test('scope: a global server reaches every project; overrides enable, disable, o
   ]);
 }));
 
+test('stored stdio arguments follow their explicit original slots after deleting and reordering rows', () => withStore(() => {
+  function save(args: unknown[], previousName?: string) {
+    return saveMcpServer({ name: 'args', enabled: true, transport: { type: 'stdio', command: 'mcp-args', args, env: [] } }, previousName);
+  }
+  const keep = (previousIndex: number) => ({ value: null, secret: true, previousIndex });
+  save([
+    { value: 'deleted-secret', secret: true },
+    { value: '--flag', secret: false },
+    { value: 'second-secret', secret: true },
+    { value: 'third-secret', secret: true }
+  ]);
+  assert.throws(() => save([{ value: null, secret: true }], 'args'), /Enter a value for argument 1/);
+  for (const badIndex of [-1, 0.5, 1, 4, '2']) {
+    assert.throws(() => save([{ ...keep(2), previousIndex: badIndex }], 'args'), /Enter a value for argument 1/);
+  }
+  assert.throws(() => save([keep(2), keep(2)], 'args'), /original argument/);
+  save([keep(3), keep(2)], 'args');
+  assert.deepEqual(resolveMcpServers('p', 'claude', owner).servers[0], {
+    name: 'args', command: 'mcp-args', args: ['third-secret', 'second-secret'], env: []
+  });
+}));
+
 test('prototype names: a profile named like an Object member gets no disabled server, and reserved names are refused', () => withStore(dir => {
   saveMcpServer(plain('off', false));
   for (const profile of ['constructor', 'toString', 'valueOf', 'hasOwnProperty']) assert.deepEqual(resolveMcpServers(profile, 'claude', owner).servers, []);
@@ -224,17 +246,58 @@ test('held text keeps event order, is masked at a boundary or deadline, and the 
   const turn = redactTurnStreams({ onChunk: text => events.push(`text:${text}`), onToolResult: (_name, text) => events.push(`tool:${text}`) });
   turn.streams.onChunk('before files-sec');
   turn.streams.onToolResult('shell', 'done');
-  turn.streams.onChunk('ret-1 after');
+  turn.streams.onChunk('ret');
+  await new Promise(resolve => setTimeout(resolve, 300));
+  turn.streams.onChunk('-1 after');
   assert.deepEqual(events, ['text:before ', 'text:[REDACTED:MCP_SECRET]', 'tool:done', 'text: after']);
   // A held tail with nothing after it is released (masked) within the deadline.
   turn.streams.onChunk(' and file');
   await new Promise(resolve => setTimeout(resolve, 400));
   assert.equal(events.at(-1), 'text:[REDACTED:MCP_SECRET]');
-  // A failed turn settles its held tail too.
+  // Failure ends the stream, so the incomplete tail is ordinary text.
   turn.streams.onChunk(' x files-');
   assert.throws(() => turn.fail(new Error('boom files-secret-1')), /boom \[REDACTED:MCP_SECRET\]/);
-  assert.equal(events.at(-1), 'text:[REDACTED:MCP_SECRET]');
+  assert.equal(events.at(-1), 'text:files-');
 }));
+
+test('short prose tails survive a pause, a tool call, and turn end', async () => {
+  const events: string[] = [];
+  const turn = redactTurnStreams({
+    onChunk: text => events.push(text),
+    onToolResult: () => {},
+    onToolCall: () => events.push('<tool>')
+  }, ['files-secret-1']);
+  try {
+    turn.streams.onChunk('if');
+    await new Promise(resolve => setTimeout(resolve, 300));
+    assert.equal(events.join(''), 'if');
+    turn.streams.onChunk(' you are in wifi');
+    turn.streams.onToolCall?.(tool('call'));
+    assert.equal(events.join(''), 'if you are in wifi<tool>');
+    turn.streams.onChunk(' and looking for the file');
+    turn.finish({ reply: '' });
+    assert.equal(events.join(''), 'if you are in wifi<tool> and looking for the file');
+  } finally { turn.finish({ reply: '' }); }
+});
+
+test('a secret split at a one-character pause and a two-character tool boundary stays redacted', async () => {
+  const chunks: string[] = [];
+  const turn = redactTurnStreams({
+    onChunk: text => chunks.push(text),
+    onToolResult: () => {},
+    onToolCall: () => {}
+  }, ['files-secret-1']);
+  try {
+    turn.streams.onChunk('f');
+    await new Promise(resolve => setTimeout(resolve, 300));
+    turn.streams.onChunk('il');
+    turn.streams.onChunk('es-secret-1 fi');
+    turn.streams.onToolCall?.(tool('call'));
+    turn.streams.onChunk('les-secret-1!');
+    turn.finish({ reply: '' });
+    assert.equal(chunks.join(''), 'f[REDACTED:MCP_SECRET] fi[REDACTED:MCP_SECRET]!');
+  } finally { turn.finish({ reply: '' }); }
+});
 
 test('a malformed store entry is skipped with one warning; the rest still resolve', () => withStore(dir => {
   saveMcpServer(plain('good'));
