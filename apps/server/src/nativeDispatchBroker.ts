@@ -6,7 +6,7 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { opendir } from 'node:fs/promises';
 import type { NativeClaimBinding, NativeClaimHold, NativeResultAcknowledgement, NativeReservationRelease,NativeHeldWork } from '@git-agent-harness/contracts';
 import { canonicalWorkId,type ClaimsService } from './claimsService.js';
-import { commitFileAtomic, flushDirectory } from './atomicFile.js';
+import { commitFileAtomic, durableWork, flushDirectory } from './atomicFile.js';
 
 export interface NativeDispatchBinding extends NativeClaimBinding {
   profile: string; repo_id: string; repo: string; work_id: string; mode: string;
@@ -159,6 +159,9 @@ export class NativeDispatchBroker {
    * event loop; only the wait for the disk is asynchronous. Entries leave once
    * durable, so finished runs are not retained in memory. */
   private readonly pending = new Map<string, { journal: Journal; committed: Promise<void> }>();
+  /** For a run with commits in flight, its last journal whose commit fully
+   * succeeded (null: none yet). Status and decisions outside the broker use it. */
+  private readonly confirmed = new Map<string, Journal | null>();
   private readonly timeout: number;
   private readonly selectionTimeout: number;
 
@@ -240,8 +243,15 @@ export class NativeDispatchBroker {
     if (!isNativeRunId(runId)) return Promise.reject(Error('Invalid native run identity'));
     return this.serial(runId, () => this.reconcileRun(this.read(runId)));
   }
-  /** The last journal state on disk: callers decide from it, so a state still being committed is not shown. */
-  get(runId: string): NativeDispatchView { return view(this.read(runId, true)); }
+  /** The last durable journal: callers decide from it, so a state still being
+   * committed (renamed but not yet through its directory flush) is not shown. */
+  get(runId: string): NativeDispatchView {
+    if (!this.pending.has(runId)) return view(this.read(runId, true));
+    if (this.persistenceUncertain) throw Error('Native broker persistence is uncertain; inspect and reload its journal');
+    const durable = this.confirmed.get(runId);
+    if (!durable) throw Error('Native run has no durable journal yet');
+    return view(durable);
+  }
 
   /** Controller recovery observes only dormant runs still backed by canonical
    * ownership. Observation itself never stages or activates a reservation. */
@@ -324,7 +334,11 @@ export class NativeDispatchBroker {
    * receive permission, and only once that record is durable. A lost reply is never replayed as
    * permission; the wrapper must stop and retain its result for reconciliation.
    * This receipt grants no later attempt or publication authority. */
-  async consumeStartGrant(grant: NativeStartGrant): Promise<NativeGrantConsumption> {
+  consumeStartGrant(grant: NativeStartGrant): Promise<NativeGrantConsumption> {
+    // Shutdown admits no new permission and waits for one already being decided.
+    return durableWork(() => this.consumeGrant(grant)).catch(() => ({ allowed: false, reason: 'authority_unavailable' }));
+  }
+  private async consumeGrant(grant: NativeStartGrant): Promise<NativeGrantConsumption> {
     if (!grant || !isNativeRunId(grant.run_id) || !digest(grant.context_sha256) || typeof grant.token !== 'string'
       || !/^[a-f0-9]{64}$/.test(grant.token)) return { allowed: false, reason: 'invalid_grant' };
     if (this.consuming.has(grant.run_id)) return { allowed: false, reason: 'consumption_in_progress' };
@@ -377,7 +391,10 @@ export class NativeDispatchBroker {
    * burn that sequence. Never cache permission or replay an earlier response.
    * The worker must separately enforce its actual holder, source validation,
    * attempt limits and durable job lifecycle before performing the operation. */
-  async authorizeOperation(request: NativeOperationRequest): Promise<NativeOperationAuthorization> {
+  authorizeOperation(request: NativeOperationRequest): Promise<NativeOperationAuthorization> {
+    return durableWork(() => this.authorizeNext(request)).catch(() => ({ allowed: false, reason: 'authority_unavailable' }));
+  }
+  private async authorizeNext(request: NativeOperationRequest): Promise<NativeOperationAuthorization> {
     if (!request || !isNativeRunId(request.run_id) || !digest(request.context_sha256)
       || !Number.isSafeInteger(request.sequence) || request.sequence < 1
       || !['attempt','publish','claim'].includes(request.purpose)) return {allowed:false,reason:'invalid_operation'};
@@ -446,16 +463,20 @@ export class NativeDispatchBroker {
     } finally { if (timer) clearTimeout(timer); }
   }
 
+  /** One offer or reconciliation per run at a time. Shutdown admits no new
+   * one and waits for those already running. */
   private serial(run: string, operation: () => Promise<NativeDispatchView>): Promise<NativeDispatchView> {
     if (this.persistenceUncertain) return Promise.reject(Error('Native broker persistence is uncertain; inspect and reload its journal'));
-    const previous = this.active.get(run);
-    const current = (previous ? previous.catch(() => undefined) : Promise.resolve()).then(() => {
-      if (this.persistenceUncertain) throw Error('Native broker persistence is uncertain; inspect and reload its journal');
-      return operation();
+    return durableWork(() => {
+      const previous = this.active.get(run);
+      const current = (previous ? previous.catch(() => undefined) : Promise.resolve()).then(() => {
+        if (this.persistenceUncertain) throw Error('Native broker persistence is uncertain; inspect and reload its journal');
+        return operation();
+      });
+      this.active.set(run, current);
+      void current.finally(() => { if (this.active.get(run) === current) this.active.delete(run); }).catch(() => undefined);
+      return current;
     });
-    this.active.set(run, current);
-    void current.finally(() => { if (this.active.get(run) === current) this.active.delete(run); }).catch(() => undefined);
-    return current;
   }
   private runPath(run: string): string {
     if (!isNativeRunId(run)) throw Error('Invalid native run identity');
@@ -491,7 +512,7 @@ export class NativeDispatchBroker {
     // Persist the run directory entry as well as the journal inside it.
     await flushDirectory(this.root, process.platform !== 'win32');
     const journal: Journal = { version: 1, binding, activated, binding_sha256: bindingHash(binding), phase: 'prepared', stage_offered: false, start_offered: false, terminal_observed: false, updated_at: new Date(this.now()).toISOString() };
-    await this.write(journal); return journal;
+    await this.write(journal, null); return journal;
   }
   /** The newest journal, including one still being committed, unless `onDisk`. */
   private read(run: string, onDisk = false): Journal {
@@ -543,15 +564,18 @@ export class NativeDispatchBroker {
   }
   /** Make `journal` the state every later read sees, then wait until it is
    * durable. Commits to one journal reach the disk in call order. */
-  private write(journal: Journal): Promise<void> {
+  private write(journal: Journal, base: Journal | null): Promise<void> {
     if (this.persistenceUncertain) return Promise.reject(Error('Native broker persistence is uncertain; inspect and reload its journal'));
     const run = journal.binding.run_id; const text = JSON.stringify(journal);
     const committed = commitFileAtomic(this.journalPath(run), `${text}\n`, 0o600, process.platform !== 'win32')
       .catch((error: unknown) => { this.persistenceUncertain = true; throw error; });
     // Keep exactly what the disk will hold (no `undefined` fields).
     const entry = { journal: JSON.parse(text) as Journal, committed };
+    // `base` was read when nothing was in flight, so it is the durable state.
+    if (!this.pending.has(run)) this.confirmed.set(run, base);
     this.pending.set(run, entry);
-    void committed.finally(() => { if (this.pending.get(run) === entry) this.pending.delete(run); }).catch(() => undefined);
+    void committed.then(() => { if (this.pending.has(run)) this.confirmed.set(run, entry.journal); }, () => undefined)
+      .finally(() => { if (this.pending.get(run) === entry) { this.pending.delete(run); this.confirmed.delete(run); } });
     return committed;
   }
   /** Wait until every journal state already written for `run` is durable. */
@@ -567,7 +591,7 @@ export class NativeDispatchBroker {
     // Retain a running observation when a later read times out, including
     // journals created by versions that only stored the current phase.
     if (current.phase === 'running' || next.phase === 'running') next.execution_observed = true;
-    await this.write(next); return next;
+    await this.write(next, current); return next;
   }
   private async uncertain(journal: Journal, reason: string): Promise<NativeDispatchView> {
     const current = this.read(journal.binding.run_id);
@@ -653,6 +677,10 @@ export class NativeDispatchBroker {
       start_grant: { reservation: { run_id: binding.run_id, node_id: binding.node_id, context_sha256: binding.context_sha256,
         id: reservation.id, expires_at: reservation.expires_at }, issued_at, expires_at: grant.expires_at, token_sha256: hash(grant.token) } });
     if (until <= this.now()) return this.uncertain(journal, 'authority_expired_before_start');
+    // The commit wait may have withdrawn the start: recheck right before the token leaves.
+    const committed = this.read(binding.run_id);
+    if (fenced(committed) || committed.start_grant?.token_sha256 !== hash(grant.token)) return this.uncertain(committed, 'start_unconfirmed');
+    if (!this.owns(binding)) return this.uncertain(committed, 'claim_lost');
     try { return await this.observed(journal, await this.deadline(signal => this.deps.transport.start(binding, grant, signal))); }
     catch { return this.uncertain(journal, 'start_unconfirmed'); }
   }
@@ -732,8 +760,9 @@ export class NativeDispatchBroker {
     }
     const reservation = terminal.start_grant?.reservation;
     const save = async (worker_release: WorkerRelease) => {
-      terminal = { ...this.read(terminal.binding.run_id), worker_release, updated_at: new Date(this.now()).toISOString() };
-      await this.write(terminal);
+      const current = this.read(terminal.binding.run_id);
+      terminal = { ...current, worker_release, updated_at: new Date(this.now()).toISOString() };
+      await this.write(terminal, current);
       return view(terminal);
     };
     if (!reservation) return save({phase:'pending',context_history_cleaned:false,reason:'reservation_unavailable'});
@@ -777,6 +806,6 @@ export class NativeDispatchBroker {
     } catch { reason = 'history_cleanup_pending'; }
     const current = this.read(terminal.binding.run_id);
     const updated = { ...current, history_cleaned: !reason, reason };
-    await this.write(updated); return updated;
+    await this.write(updated, current); return updated;
   }
 }

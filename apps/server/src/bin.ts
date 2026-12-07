@@ -296,8 +296,12 @@ async function main() {
     if (shuttingDown) process.exit(1);
     shuttingDown = true;
     logLifecycle('Shutting down...');
+    // Nothing below may hold the stop indefinitely: the quota process cleanup
+    // takes at most 10 s, and this timer ends the process regardless.
+    setTimeout(() => { logLifecycle('Shutdown did not finish in 11 s; exiting'); process.exit(1); }, 11_000);
     // Accept no new state changes; finish the ones already accepted, but not
-    // for so long that a stalled disk holds the stop indefinitely.
+    // for so long that a stalled disk holds the stop indefinitely. This runs
+    // alongside the cleanup below.
     const drained = drainDurableWork(5000);
     registryService.stopLivenessScheduler();
     app.locals.gitLabEventsQueue?.stop();

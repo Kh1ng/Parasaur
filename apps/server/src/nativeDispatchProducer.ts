@@ -9,7 +9,7 @@ import { canonicalWorkId,type ClaimsService } from './claimsService.js';
 import { NativeDispatchBroker,isNativeRunId,nativeRunPath,type NativeDispatchView,type NativeDispatchBinding } from './nativeDispatchBroker.js';
 import { NativeWorkerHttpTransport } from './nativeWorkerTransport.js';
 import { nativeBinding,openNativeFile } from './nativeWorkerContext.js';
-import { commitFileAtomic } from './atomicFile.js';
+import { commitFileAtomic, durableWork } from './atomicFile.js';
 import { runPlanNativeJob,runPrepareNativeJob,type NativeJobRequest } from './gahCli.js';
 
 interface Preparation {version:1;profile:string;work_id:string;run_id:string;node_id:string;phase:'preparing'|'prepared'}
@@ -48,7 +48,8 @@ export class NativeDispatchProducer {
     const scope=identity(request);const key=this.path(scope.profile,scope.work);
     if(this.uncertain) return Promise.reject(Error('Native preparation persistence unconfirmed'));
     if(this.active) return this.active.key===key?this.active.promise:Promise.reject(Error('Another native preparation is in progress'));
-    const promise=this.prepare(request);this.active={key,promise};
+    // Shutdown admits no new preparation and waits for one in progress.
+    const promise=durableWork(()=>this.prepare(request));this.active={key,promise};
     void promise.finally(()=>{if(this.active?.promise===promise)this.active=undefined;}).catch(()=>undefined);
     return promise;
   }

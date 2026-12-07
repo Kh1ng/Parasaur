@@ -13,6 +13,7 @@ import type { AddressInfo } from 'node:net';
 import { nativeGrantRouter } from './nativeGrantRouter.js';
 import type { NativeResultAcknowledgement, NativeReservationRelease } from '@git-agent-harness/contracts';
 import { ClaimsService, ClaimConflictError } from './claimsService.js';
+import { drainDurableWork } from './atomicFile.js';
 import { NativeDispatchBroker, type NativeAuthorization, type NativeDispatchBinding, type NativeHostReservation, type NativeWorkerObservation, type NativeStartGrant, type NativeOperationRequest, type NativeWorkerRelease } from './nativeDispatchBroker.js';
 
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -1042,4 +1043,51 @@ test('a journal update made during an in-flight consumption commit keeps the con
   } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
   assert.ok(journalOnDisk(f).start_grant.consumed_at, 'the later update kept the consumption record');
   assert.deepEqual(await f.reload().consumeStartGrant(f.grant), { allowed: false, reason: 'already_consumed' });
+});
+
+test('run status keeps the previous journal until the new one survives its directory flush', async t => {
+  const f = fixture(); await f.broker.offerPrepared(f.run, f.binding.context_sha256);
+  const probe = await fs.promises.open(f.runPath, 'r');
+  const handle = Object.getPrototypeOf(probe) as FileHandle; await probe.close();
+  const sync = handle.sync; let release!: () => void; let reached!: () => void;
+  const released = new Promise<void>(resolve => { release = resolve; }); const held = new Promise<void>(resolve => { reached = resolve; });
+  t.mock.method(handle, 'sync', async function (this: FileHandle) {
+    if ((await this.stat()).isDirectory() && journalOnDisk(f).phase === 'terminal') { reached(); await released; }
+    return sync.call(this);
+  });
+  f.observe({ ...f.binding, state: 'terminal', receipt_json: '{"fixture":"finished"}' });
+  try {
+    const reconciled = f.broker.reconcile(f.run);
+    await held;
+    assert.equal(journalOnDisk(f).phase, 'terminal', 'renamed, not yet durable');
+    assert.equal(f.broker.get(f.run).phase, 'result_pending', 'callers decide only from a durable journal');
+    release(); await reconciled;
+  } finally { release(); t.mock.restoreAll(); }
+  assert.equal(f.broker.get(f.run).phase, 'terminal');
+});
+
+test('the start token is not sent when the claim is lost while the start intent commits', async t => {
+  const f = fixture();
+  const gate = holdJournal(f, t, journal => journal.phase === 'start_offered');
+  try {
+    const offered = f.broker.offerPrepared(f.run, f.binding.context_sha256);
+    await gate.held;
+    await f.claims.completeNative('central', 'gah', '#1525', f.binding, async () => f.ack);
+    gate.release();
+    assert.equal((await offered).phase, 'reconciling');
+  } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
+  assert.equal(f.starts, 0, 'transport.start never received the token');
+  assert.equal(journalOnDisk(f).start_offered, true, 'the intent stays for reconciliation');
+});
+
+// Draining closes durable writes for the rest of this process, so this test runs last.
+test('once shutdown starts, the broker admits no new dispatch work', async () => {
+  const f = fixture(); await f.broker.offerPrepared(f.run, f.binding.context_sha256);
+  const other = fixture();
+  assert.equal(await drainDurableWork(5000), true);
+  assert.deepEqual(await f.broker.authorizeOperation(operation(f)), { allowed: false, reason: 'authority_unavailable' });
+  await assert.rejects(f.broker.reconcile(f.run));
+  await assert.rejects(other.broker.offerPrepared(other.run, other.binding.context_sha256));
+  assert.equal(journalOnDisk(f).last_operation, undefined, 'no permission was recorded');
+  assert.equal(other.stages, 0);
 });

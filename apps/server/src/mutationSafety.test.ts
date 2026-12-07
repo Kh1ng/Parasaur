@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { open, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -187,6 +188,60 @@ test('a duplicate that arrives while the first receipt is being written is refus
   } finally {
     release(); t.mock.restoreAll();
     await new Promise<void>(resolve => server.close(() => resolve()));
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('a receipt records whether its action ran, so a retry after a stop can tell', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'gah-mutations-state-'));
+  const app = express();
+  app.use(express.json(), rateLimit({ windowMs: 60_000, limit: 200, validate: false }), authMiddleware);
+  let calls = 0; const during: string[] = [];
+  app.post('/hold', mutationSafety('node', directory)('hold.set'), (_req, res) => {
+    calls++;
+    // Before the action runs, the receipt already says it may have run.
+    for (const name of readdirSync(directory).filter(name => /^[a-f0-9]{64}\.json$/.test(name))) during.push(JSON.parse(readFileSync(join(directory, name), 'utf8')).state);
+    res.json({ ok: true });
+  });
+  const server = http.createServer(app);
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/hold`;
+  const post = (key: string) => fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key }, body: '{}' });
+  const receipts = () => readdirSync(directory).filter(name => /^[a-f0-9]{64}\.json$/.test(name));
+  try {
+    assert.equal((await post('completed-request-0001')).status, 200);
+    const [name] = receipts();
+    assert.equal(JSON.parse(readFileSync(join(directory, name), 'utf8')).state, 'completed');
+    // A process stopped after reserving the key but before running the action.
+    const stopped = spawnSync(process.execPath, ['-e', '']).pid!;
+    writeFileSync(join(directory, name), JSON.stringify({ ...JSON.parse(readFileSync(join(directory, name), 'utf8')), state: 'reserved', pid: stopped, boot: 'stopped-process' }));
+    assert.equal((await post('completed-request-0001')).status, 200, 'an action that never ran runs on retry');
+    assert.equal(calls, 2);
+    assert.deepEqual(during, ['started', 'started']);
+    const retried = await post('completed-request-0001');
+    assert.equal(retried.status, 409, 'and only once');
+    assert.equal(calls, 2);
+    // A process stopped after starting the action: its outcome is unknown, so it never reruns.
+    writeFileSync(join(directory, name), JSON.stringify({ ...JSON.parse(readFileSync(join(directory, name), 'utf8')), state: 'started', pid: stopped, boot: 'stopped-process' }));
+    const started = await post('completed-request-0001');
+    assert.equal(started.status, 409);
+    assert.equal((await started.json() as { state?: string }).state, 'started');
+    assert.equal(calls, 2);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('temporary receipt files left by a stop are removed at startup once they are old', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'gah-mutations-sweep-'));
+  try {
+    const old = join(directory, `${'a'.repeat(64)}.json.123.abcdef.tmp`); const fresh = join(directory, `${'b'.repeat(64)}.json.124.abcdef.tmp`);
+    writeFileSync(old, '{"partial":'); writeFileSync(fresh, '{"live":');
+    const hourAgo = new Date(Date.now() - 2 * 60 * 60 * 1000); utimesSync(old, hourAgo, hourAgo);
+    mutationSafety('node', directory);
+    assert.deepEqual(readdirSync(directory), [`${'b'.repeat(64)}.json.124.abcdef.tmp`], 'a live writer keeps its file');
+  } finally {
     rmSync(directory, { recursive: true, force: true });
   }
 });
