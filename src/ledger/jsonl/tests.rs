@@ -366,7 +366,7 @@ fn capability_history_route_refusal_gates_the_item_on_both_dispatch_paths() {
 
     assert_eq!(
         gate("already_attempted_after_capability_failure").as_deref(),
-        Some("native_route_unavailable")
+        Some("route_unavailable")
     );
     assert_eq!(gate("backend-wide: authentication_error"), None);
 }

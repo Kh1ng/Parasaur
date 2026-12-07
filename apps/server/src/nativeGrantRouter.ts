@@ -29,8 +29,8 @@ export function nativeGrantRouter(deps: {
     if(!deps.producer) return void res.status(503).json({error:'Native controller preparation unavailable'});
     try {res.set('Cache-Control','no-store').json(await deps.producer.reserve(req.body as NativeJobRequest));}
     catch (error) {
-      const route_error=error instanceof NativeRouteRefusalError?error.routeError:undefined;
-      res.status(409).json({error:'Native preparation unconfirmed; inspect its original work/run',reason:refusal('reserve',error),...(route_error?{route_error}:{})});
+      const typed=error instanceof NativeRouteRefusalError?{route_error:error.routeError,...(error.runId?{run_id:error.runId}:{})}:{};
+      res.status(409).json({error:'Native preparation unconfirmed; inspect its original work/run',reason:refusal('reserve',error),...typed});
     }
   });
   const holds:RequestHandler=(req,res)=>{

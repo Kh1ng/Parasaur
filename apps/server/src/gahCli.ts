@@ -216,7 +216,8 @@ function describeNativeRouteRefusal(routeError:NativeRouteRefusal):string {
   return `no eligible backend available for preferred ${routeError.preferred_backend}${routeError.preferred_model?`/${routeError.preferred_model}`:''}${skipped?`; skipped: ${skipped}`:''}${routeError.earliest_reset?`; earliest reset: ${routeError.earliest_reset}`:''}`;
 }
 export class NativeRouteRefusalError extends Error {
-  constructor(readonly routeError:NativeRouteRefusal) {
+  /** `runId`: the central run the refusal belongs to (a cancelled start cooling down). */
+  constructor(readonly routeError:NativeRouteRefusal,readonly runId?:string) {
     super(describeNativeRouteRefusal(routeError));
   }
 }

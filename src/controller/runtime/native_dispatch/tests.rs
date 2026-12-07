@@ -67,7 +67,10 @@ fn central_route_refusal_preserves_candidate_diagnostics() {
             "earliest_reset":null
         }
     });
-    let error = super::route_refusal(&serde_json::to_vec(&response).unwrap()).unwrap();
+    let error = super::route_refusal(&serde_json::to_vec(&response).unwrap())
+        .unwrap()
+        .downcast::<crate::routing::RouteError>()
+        .unwrap();
     assert!(!error.is_capacity_deferral());
     assert_eq!(
         error.to_string(),

@@ -163,7 +163,11 @@ pub fn run(command: LedgerCommands) -> Result<()> {
             anyhow::ensure!(
                 gate.as_ref().is_some_and(|gate| matches!(
                     gate.reason_code.as_deref(),
-                    Some("native_route_unavailable" | "native_handoff_unconfirmed")
+                    Some(
+                        "route_unavailable"
+                            | "native_route_unavailable"
+                            | "native_handoff_unconfirmed"
+                    )
                 )),
                 "Work item has no active native routing gate"
             );

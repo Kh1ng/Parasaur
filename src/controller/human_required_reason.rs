@@ -85,7 +85,7 @@ pub enum HumanRequiredReason {
     /// Every route candidate is excluded by this work item's own capability
     /// history (local or central routing), so no retry can route it. Inspect
     /// the skipped routes and release the work-item gate after correcting routing.
-    NativeRouteUnavailable,
+    RouteUnavailable,
     /// Repeated native handoff responses were unconfirmed and the work item
     /// now requires an operator to inspect the central/worker connection.
     NativeHandoffUnconfirmed,
@@ -115,7 +115,7 @@ impl HumanRequiredReason {
             Self::StuckLoopGate => "stuck_loop_gate",
             Self::TerminalHarnessFailure => "terminal_harness_failure",
             Self::ExternalApiApprovalRequired => "external_api_approval_required",
-            Self::NativeRouteUnavailable => "native_route_unavailable",
+            Self::RouteUnavailable => "route_unavailable",
             Self::NativeHandoffUnconfirmed => "native_handoff_unconfirmed",
             Self::Unknown => "unknown",
         }
@@ -142,7 +142,8 @@ impl HumanRequiredReason {
             "stuck_loop_gate" => Self::StuckLoopGate,
             "terminal_harness_failure" => Self::TerminalHarnessFailure,
             "external_api_approval_required" => Self::ExternalApiApprovalRequired,
-            "native_route_unavailable" => Self::NativeRouteUnavailable,
+            // Written by earlier builds of the native route gate.
+            "route_unavailable" | "native_route_unavailable" => Self::RouteUnavailable,
             "native_handoff_unconfirmed" => Self::NativeHandoffUnconfirmed,
             _ => Self::Unknown,
         }
@@ -168,7 +169,7 @@ impl HumanRequiredReason {
             Self::StuckLoopGate,
             Self::TerminalHarnessFailure,
             Self::ExternalApiApprovalRequired,
-            Self::NativeRouteUnavailable,
+            Self::RouteUnavailable,
             Self::NativeHandoffUnconfirmed,
             Self::Unknown,
         ]

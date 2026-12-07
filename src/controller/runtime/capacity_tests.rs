@@ -255,10 +255,7 @@ fn permanent_native_route_refusal_gates_only_that_work_item() {
     let entries = crate::ledger::read_entries(&cfg).unwrap();
     let gate = crate::ledger::effective_human_gate_from_entries(&entries, "real", "repo", "#155")
         .expect("permanent routing refusal must become a durable item gate");
-    assert_eq!(
-        gate.reason_code.as_deref(),
-        Some("native_route_unavailable")
-    );
+    assert_eq!(gate.reason_code.as_deref(), Some("route_unavailable"));
     assert!(gate
         .message
         .as_deref()
@@ -419,6 +416,7 @@ fn temporary_native_refusals_never_strand_work_after_the_worker_recovers() {
     for reasons in [
         &["backend-wide: authentication_error"][..],
         &["backend instance disabled"],
+        &[crate::routing::BACKEND_NOT_READY],
         &[
             "worker_catalog_unavailable",
             "already_attempted_after_capability_failure",
@@ -439,6 +437,75 @@ fn temporary_native_refusals_never_strand_work_after_the_worker_recovers() {
         "Deferred dispatch_ticket: native run adopted-run on worker worker-a: reserved"
     );
     assert_eq!(effective_gate(&cfg, "#155"), None);
+}
+
+#[test]
+fn an_empty_worker_registry_notifies_once_and_never_gates_an_item() {
+    let tmp = tempfile::tempdir().unwrap();
+    let notified = tmp.path().join("notified");
+    let (_root, cfg) = native_config(&format!(
+        "notify_command = \"cat >> '{}'\"",
+        notified.display()
+    ));
+    let empty = || {
+        let error = no_route(&["no_registered_worker"]);
+        Err(error.into())
+    };
+    for work_id in ["#155", "#155", "#200", "#155"] {
+        let outcome = select_and_submit(&cfg, &ticket_action(work_id), empty);
+        assert!(outcome.starts_with("Deferred item "), "{outcome}");
+    }
+    assert_eq!(effective_gate(&cfg, "#155"), None);
+    assert_eq!(effective_gate(&cfg, "#200"), None);
+    let notices = std::fs::read_to_string(&notified).unwrap_or_default();
+    assert_eq!(
+        notices.matches("no_registered_worker").count(),
+        1,
+        "{notices}"
+    );
+
+    // A worker registers: once the backoff ends the item is handed off.
+    assert!(!backed_off(&cfg, "#155", time::Duration::minutes(6)));
+    let outcome = select_and_submit(&cfg, &ticket_action("#155"), || Ok(offered("reserved")));
+    assert!(outcome.contains("native run adopted-run"), "{outcome}");
+}
+
+#[test]
+fn a_cancelled_start_cooldown_is_journaled_against_the_cancelled_run() {
+    let (_tmp, cfg) = native_config("");
+    let cancelled_run = uuid::Uuid::new_v4().to_string();
+    let body = serde_json::json!({
+        "reason": "cooling down",
+        "run_id": cancelled_run,
+        "route_error": {
+            "kind": "no_eligible_backend",
+            "preferred_backend": "codex",
+            "preferred_model": null,
+            "skipped": [{"backend": "codex", "backend_instance": "worker-a", "model": null,
+                "reason": "native_start_cancelled", "unavailable_until": "2099-01-01T00:00:00Z"}],
+            "earliest_reset": "2099-01-01T00:00:00Z"
+        }
+    });
+    let error = super::native_dispatch::route_refusal(&serde_json::to_vec(&body).unwrap()).unwrap();
+    let action = ticket_action("#155");
+    let args = admitted_args(&action);
+    assert_ne!(args.run_id.as_deref(), Some(cancelled_run.as_str()));
+    let outcome = super::native_dispatch::record_outcome(
+        &cfg,
+        "dispatch_ticket",
+        Some("#155"),
+        &args,
+        Err(error),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(outcome.starts_with("Deferred item "), "{outcome}");
+    let events = crate::events::read_events(&cfg).unwrap();
+    assert_eq!(
+        events.last().unwrap().run_id.as_deref(),
+        Some(cancelled_run.as_str())
+    );
+    assert!(backed_off(&cfg, "#155", time::Duration::minutes(60)));
 }
 
 #[test]

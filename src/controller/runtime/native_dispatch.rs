@@ -54,7 +54,7 @@ fn request(cfg: &GahConfig, path: &str, body: &serde_json::Value) -> Result<Vec<
     if response.status != 200 {
         if path == "reserve" {
             if let Some(route_error) = route_refusal(&response.body) {
-                return Err(route_error.into());
+                return Err(route_error);
             }
         }
         anyhow::bail!(
@@ -66,10 +66,31 @@ fn request(cfg: &GahConfig, path: &str, body: &serde_json::Value) -> Result<Vec<
     Ok(response.body)
 }
 
+/// The central run a refusal belongs to: a cancelled start still cooling down.
+#[derive(Debug)]
+pub(super) struct RefusedRun(pub String);
+impl std::fmt::Display for RefusedRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "native run {}", self.0)
+    }
+}
+
 #[cfg(any(target_os = "linux", test))]
-fn route_refusal(body: &[u8]) -> Option<crate::routing::RouteError> {
+pub(super) fn route_refusal(body: &[u8]) -> Option<anyhow::Error> {
     let response: serde_json::Value = serde_json::from_slice(body).ok()?;
-    serde_json::from_value(response.get("route_error")?.clone()).ok()
+    let route: crate::routing::RouteError =
+        serde_json::from_value(response.get("route_error")?.clone()).ok()?;
+    let error = anyhow::Error::new(route);
+    Some(
+        match response
+            .get("run_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|run| uuid::Uuid::parse_str(run).is_ok())
+        {
+            Some(run) => error.context(RefusedRun(run.to_string())),
+            None => error,
+        },
+    )
 }
 
 /// The central's stated reason for refusing, so the loop's log says what to fix.
@@ -193,7 +214,12 @@ pub(super) fn record_outcome(
             .find_map(|cause| cause.downcast_ref::<crate::routing::RouteError>())
         {
             Some(route_error) if route_error.is_capacity_deferral() => {
-                super::record_capacity_deferral(cfg, args, label, work_id, &error).map(|outcome| {
+                // A cancelled start's cooldown belongs to that run, not to the new request.
+                let mut args = args.clone();
+                if let Some(run) = error.downcast_ref::<RefusedRun>() {
+                    args.run_id = Some(run.0.clone());
+                }
+                super::record_capacity_deferral(cfg, &args, label, work_id, &error).map(|outcome| {
                     outcome.map(|detail| detail.replacen("Deferred ", "Deferred item ", 1))
                 })
             }

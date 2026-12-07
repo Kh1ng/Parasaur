@@ -52,6 +52,9 @@ pub struct RoutingRuntimeState {
 pub struct RemoteInstanceAvailability {
     pub backend: String,
     pub models: Vec<String>,
+    /// Installed, but disabled or logged out on the worker: a condition that
+    /// clears without changing the work item, unlike a missing executable.
+    pub ready: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -235,6 +238,14 @@ impl RouteError {
                     .iter()
                     .any(|candidate| candidate.reason == "max_concurrent_reached")
         )
+    }
+
+    pub fn skipped(&self) -> &[SkippedBackend] {
+        match self {
+            Self::NoEligibleBackend { skipped, .. } | Self::ApprovalRequired { skipped, .. } => {
+                skipped
+            }
+        }
     }
 
     /// Only refusals tied to this item's history or explicit operator

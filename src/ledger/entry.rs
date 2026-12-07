@@ -972,7 +972,7 @@ impl LedgerEntry {
             if matches!(error, RouteError::NoEligibleBackend { .. }) && error.is_item_scoped() {
                 self.human_required = true;
                 self.human_required_reason_code = Some(
-                    crate::controller::HumanRequiredReason::NativeRouteUnavailable
+                    crate::controller::HumanRequiredReason::RouteUnavailable
                         .as_str()
                         .to_string(),
                 );

@@ -3,7 +3,7 @@
     "result": "no_automatic_remediation",
     "profile": "gah",
     "work_id": "#1723",
-    "reason_code": "native_route_unavailable",
+    "reason_code": "route_unavailable",
     "required_authority": "operator",
     "safe_actions": [
       {

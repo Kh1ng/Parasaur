@@ -8,6 +8,8 @@ pub(in crate::controller) const NATIVE_ROUTE_RETRY: &str = "native_route_retry";
 /// and escalated after `MAX_UNCONFIRMED_HANDOFFS` in a row.
 const NATIVE_HANDOFF_UNCONFIRMED: &str = "native_handoff_retry";
 const MAX_UNCONFIRMED_HANDOFFS: usize = 3;
+/// The central's skip reason when no registered worker declares the profile.
+const NO_REGISTERED_WORKER: &str = "no_registered_worker";
 
 pub(super) fn record_terminal_refusal(
     cfg: &crate::config::GahConfig,
@@ -43,6 +45,46 @@ pub(super) fn defer_route_refusal(
     work_id: Option<&str>,
     route: &crate::routing::RouteError,
 ) -> Result<Option<String>> {
+    if route
+        .skipped()
+        .iter()
+        .any(|skip| skip.reason == NO_REGISTERED_WORKER)
+    {
+        // Tell the operator once when the fleet empties, not per item or cycle.
+        let already_reported = crate::events::read_events(cfg)?
+            .iter()
+            .rev()
+            .find(|event| {
+                event.profile.as_deref() == Some(args.profile.as_str())
+                    && event.event_type == crate::events::EventType::DispatchFinished.as_str()
+            })
+            .is_some_and(|event| {
+                event
+                    .skipped
+                    .iter()
+                    .any(|skip| skip.reason == NO_REGISTERED_WORKER)
+            });
+        if !already_reported {
+            let reason = format!(
+                "No registered worker declares profile '{}'; queued work waits with bounded backoff and resumes when a worker registers",
+                args.profile
+            );
+            crate::notifications::notify_event(
+                cfg,
+                crate::config::get_profile(cfg, &args.profile)?,
+                crate::notifications::NotifyEvent::HumanRequired {
+                    reason: &reason,
+                    reference: None,
+                    reason_code: Some(NO_REGISTERED_WORKER),
+                    failure_class: "environment_error",
+                    failure_stage: Some("route"),
+                    error_summary: Some(&reason),
+                    attempt_count: None,
+                    mr_url: None,
+                },
+            );
+        }
+    }
     record_retry(
         cfg,
         args,

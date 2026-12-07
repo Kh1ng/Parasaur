@@ -16,9 +16,9 @@ interface Preparation {version:1;profile:string;work_id:string;run_id:string;nod
 /** A cancelled start is not re-offered under a new run before this delay,
  * however the cancellation was confirmed (offer reply or reconciliation). */
 const CANCELLED_RETRY_MS=5*60_000;
-// Reasons tied to the work item's own history or approval. Every other skip
-// (disabled, unready, logged out, quota, unreachable catalog) can clear by itself.
-const ITEM_REASONS=new Set(['already_attempted_after_capability_failure','operator_approval_required']);
+// Skips that do not clear by themselves: the item's own history, approval, or a
+// route the worker lacks. Others (disabled or logged out, quota, unreachable catalog) can.
+const LASTING_REASONS=new Set(['already_attempted_after_capability_failure','operator_approval_required','backend CLI not installed']);
 function mergeRouteRefusals(errors:NativeRouteRefusal[]):NativeRouteRefusal|undefined {
   const first=errors[0];
   if(!first) return;
@@ -27,7 +27,7 @@ function mergeRouteRefusals(errors:NativeRouteRefusal[]):NativeRouteRefusal|unde
     && (error.earliest_reset!==null || error.skipped.some(route=>route.reason==='max_concurrent_reached')));
   // A worker that may recover outranks an approval another worker asks for.
   const temporary=errors.find(error=>error.kind==='no_eligible_backend'
-    && (error.skipped.length===0 || error.skipped.some(route=>!ITEM_REASONS.has(route.reason))));
+    && (error.skipped.length===0 || error.skipped.some(route=>!LASTING_REASONS.has(route.reason))));
   const approval=errors.find(error=>error.kind==='approval_required');
   const selected=capacity??temporary??approval??first;
   if(selected.kind==='approval_required') return {...selected,skipped};
@@ -108,7 +108,7 @@ export class NativeDispatchProducer {
           const until=new Date(retryAt).toISOString();
           throw new NativeRouteRefusalError({kind:'no_eligible_backend',preferred_backend:old.binding.backend,preferred_model:old.binding.model,
             skipped:[{backend:old.binding.backend,backend_instance:old.binding.node_id,model:old.binding.model,reason:'native_start_cancelled',unavailable_until:until}],
-            earliest_reset:until});
+            earliest_reset:until},previous.run_id);
         }
       }
       if(!old || !['terminal','cancelled'].includes(old.phase) || previous.run_id===scope.run) {
@@ -126,7 +126,12 @@ export class NativeDispatchProducer {
     const load=(id:string)=>holds.filter(lease=>lease.native_handoff?.node_id===id).length;
     const workers=this.deps.workers().filter(worker=>worker.node_id!==this.deps.coordinatorId && worker.profiles?.includes(scope.profile))
       .sort((left,right)=>load(left.node_id)-load(right.node_id) || left.node_id.localeCompare(right.node_id));
-    if(workers.length===0) throw Error(`No registered worker declares profile '${scope.profile}'`);
+    if(workers.length===0) {
+      // A fleet-wide condition that clears when a worker registers; never an item failure.
+      const backend=typeof request.args.backend==='string'?request.args.backend:'auto';
+      throw new NativeRouteRefusalError({kind:'no_eligible_backend',preferred_backend:backend,preferred_model:null,
+        skipped:[{backend,backend_instance:null,model:null,reason:'no_registered_worker',unavailable_until:null}],earliest_reset:null});
+    }
     let selected:{node:RegisteredNode;request:NativeJobRequest}|undefined;
     const refused:string[]=[];
     const routeRefusals:NativeRouteRefusal[]=[];

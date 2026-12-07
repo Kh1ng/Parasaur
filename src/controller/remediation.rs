@@ -481,7 +481,7 @@ pub fn plan_remediation(context: RemediationContext<'_>) -> RemediationPlan {
             "The dispatch reached a terminal harness refusal and declined to retry (e.g. descendant cleanup failed); inspect the work item and the backend/harness state before explicitly releasing its gate",
             retry_budget_actions(profile_name, work_id),
         ),
-        HumanRequiredReason::NativeRouteUnavailable => no_auto(
+        HumanRequiredReason::RouteUnavailable => no_auto(
             profile_name,
             work_id,
             reference,
@@ -681,7 +681,7 @@ mod tests {
     #[test]
     fn native_route_gate_release_preserves_attempt_history() {
         let plans: Vec<_> = [
-            HumanRequiredReason::NativeRouteUnavailable,
+            HumanRequiredReason::RouteUnavailable,
             HumanRequiredReason::NativeHandoffUnconfirmed,
         ]
         .into_iter()

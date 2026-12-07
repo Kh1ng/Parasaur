@@ -48,7 +48,7 @@ function fixture() {
             skipped:[{backend:'codex',backend_instance:'work',model:'fixture-model',reason:'paid_route_approval_required',unavailable_until:null}]}
           : {kind:'no_eligible_backend',preferred_backend:'codex',preferred_model:'fixture-model',
             skipped:[{backend:'codex',backend_instance:'work',model:'fixture-model',
-              reason:capacity?'max_concurrent_reached':unready?'backend CLI not installed':'already_attempted_after_capability_failure',unavailable_until:null}],
+              reason:capacity?'max_concurrent_reached':unready?'backend_not_ready':'already_attempted_after_capability_failure',unavailable_until:null}],
             earliest_reset:null});
       }
       return {args:{...request.args,backend:'codex',model:'fixture-model'}};
@@ -149,12 +149,21 @@ test('a worker whose catalog times out keeps the fleet refusal typed and retryab
   assert.equal(f.plans,1);
 });
 
+test('an empty worker registry is a typed fleet refusal, not an opaque error',async()=>{
+  const f=fixture();f.workers.length=0;
+  await assert.rejects(f.producer.reserve(f.request),error=>{
+    assert.ok(error instanceof NativeRouteRefusalError);
+    assert.deepEqual(error.routeError.skipped.map(route=>route.reason),['no_registered_worker']);
+    return true;
+  });
+});
+
 test('an unready free worker outranks an approval another worker asks for',async()=>{
   const f=fixture();f.refuseRoute('approval_and_unready');
   await assert.rejects(f.producer.reserve(f.request),error=>{
     assert.ok(error instanceof NativeRouteRefusalError);
     assert.equal(error.routeError.kind,'no_eligible_backend');
-    assert.ok(error.routeError.skipped.some(route=>route.reason==='backend CLI not installed'));
+    assert.ok(error.routeError.skipped.some(route=>route.reason==='backend_not_ready'));
     return true;
   });
 });
@@ -177,6 +186,7 @@ test('a cancelled start is not re-offered under a new run before its retry delay
       assert.equal(error.routeError.kind,'no_eligible_backend');
       assert.ok(error.routeError.kind==='no_eligible_backend'&&Date.parse(error.routeError.earliest_reset??'')>Date.now()+4*60_000);
       assert.equal(error.routeError.skipped[0]?.reason,'native_start_cancelled');
+      assert.equal(error.runId,reserved.binding.run_id);
       return true;
     });
     assert.equal(f.plans,1);assert.equal(f.preparations,1);
@@ -186,7 +196,7 @@ test('a cancelled start is not re-offered under a new run before its retry delay
 test('native gate reasons in the Rust remediation plans are in the shared contract',()=>{
   // Written by the Rust test native_route_gate_release_preserves_attempt_history.
   const plans=JSON.parse(readFileSync(new URL('../../../tests/fixtures/native-route-remediation.json',import.meta.url),'utf8')) as RemediationPlan[];
-  const expected:HumanRequiredReasonCode[]=['native_route_unavailable','native_handoff_unconfirmed'];
+  const expected:HumanRequiredReasonCode[]=['route_unavailable','native_handoff_unconfirmed'];
   assert.deepEqual(plans.map(plan=>plan.reason_code),expected);
   assert.ok(plans.every(plan=>plan.result==='no_automatic_remediation'&&plan.required_authority==='operator'
     && plan.safe_actions.some(action=>action.command?.startsWith('gah ledger release-route-gate '))));

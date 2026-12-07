@@ -61,12 +61,13 @@ impl WorkerCatalog {
                     && instance.supported_models.iter().all(|model| bounded(model)),
                 "Invalid worker catalog instance"
             );
-            if instance.enabled && instance.executable_ready && instance.auth_ready != Some(false) {
+            if instance.executable_ready {
                 available.insert(
                     instance.backend_instance.clone(),
                     crate::routing::RemoteInstanceAvailability {
                         backend: instance.logical_backend.clone(),
                         models: instance.supported_models.clone(),
+                        ready: instance.enabled && instance.auth_ready != Some(false),
                     },
                 );
             }
@@ -182,6 +183,76 @@ mod tests {
             assert_eq!(planned.args.model.as_deref(), Some("fixture-model"));
             assert_eq!(planned.args.run_id, request.args.run_id);
         }
+    }
+    #[test]
+    fn a_logged_out_included_route_defers_instead_of_asking_for_paid_approval() {
+        let _exec = crate::test_support::ExecGuard::new();
+        let (directory, mut cfg, _worker, mut request) = super::super::tests::fixture();
+        let _availability = crate::test_support::AvailabilityEnvGuard::set(
+            directory.path().join("availability.json"),
+        );
+        let profile = cfg.profiles.get_mut("test").unwrap();
+        let candidates = profile.routing.improve_candidates.as_mut().unwrap();
+        candidates[0].instance = Some("work".into());
+        candidates[0].included_in_quota = true;
+        candidates.push(crate::config::CandidateConfig {
+            backend: "opencode".into(),
+            instance: Some("paid".into()),
+            model: Some("paid-model".into()),
+            requires_approval: true,
+            priority: 10,
+            ..Default::default()
+        });
+        let paid: crate::config::BackendInstanceConfig = serde_json::from_value(
+            serde_json::json!({"runner_kind":"opencode","logical_backend":"opencode","supported_models":["paid-model"]}),
+        )
+        .unwrap();
+        profile
+            .routing
+            .backend_instances
+            .insert("paid".into(), paid);
+        request.args.backend = "auto".into();
+        request.args.backend_instance = None;
+        request.args.model = None;
+        let worker = |auth_ready: Option<bool>, executable_ready: bool| {
+            let mut worker = catalog(&cfg);
+            worker.instances[0].auth_ready = auth_ready;
+            worker.instances[0].executable_ready = executable_ready;
+            worker.instances.push(WorkerInstance {
+                backend_instance: "paid".into(),
+                logical_backend: "opencode".into(),
+                enabled: true,
+                executable_ready: true,
+                auth_ready: None,
+                supported_models: vec!["paid-model".into()],
+            });
+            worker
+        };
+        let refusal = |worker: WorkerCatalog| {
+            crate::dispatch::plan_native(&cfg, &request, &worker)
+                .err()
+                .unwrap()
+                .downcast::<crate::routing::RouteError>()
+                .unwrap()
+        };
+
+        // Logged out: retryable, no approval asked.
+        let logged_out = refusal(worker(Some(false), true));
+        assert!(
+            matches!(&logged_out, crate::routing::RouteError::NoEligibleBackend { skipped, .. }
+                if skipped.iter().any(|skip| skip.reason == crate::routing::BACKEND_NOT_READY)),
+            "{logged_out:?}"
+        );
+        assert!(!logged_out.is_item_scoped());
+        // Signed back in: the free route is planned without a grant.
+        let planned =
+            crate::dispatch::plan_native(&cfg, &request, &worker(Some(true), true)).unwrap();
+        assert_eq!(planned.args.backend_instance.as_deref(), Some("work"));
+        // Not installed (also what an older worker reports): approval, as before.
+        assert!(matches!(
+            refusal(worker(None, false)),
+            crate::routing::RouteError::ApprovalRequired { .. }
+        ));
     }
     /// A fix that finished and passed validation on the worker but never got
     /// central's permission to publish, and the publication retry planned
