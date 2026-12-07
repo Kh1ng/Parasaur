@@ -496,3 +496,50 @@ export interface ChatPrStartResult {
    * returned as-is (idempotent open). */
   existing: boolean;
 }
+
+/** When a scheduled chat prompt runs. Local times are `HH:MM` in the named
+ * IANA time zone; `weekday` is 0 (Sunday) to 6. */
+export type ScheduledChatSchedule =
+  | { kind: 'once'; at: string }
+  | { kind: 'interval'; every: number; unit: 'minutes' | 'hours' }
+  | { kind: 'daily'; time: string; timeZone: string }
+  | { kind: 'weekly'; time: string; timeZone: string; weekday: number };
+
+/** A new chat per run, or one existing chat that every run continues. */
+export type ScheduledChatTarget = { kind: 'new' } | { kind: 'session'; sessionId: string };
+
+/** The owner-editable fields of a scheduled chat prompt. `backend` and
+ * `model` choose the chat a `new` target opens; a `session` target keeps
+ * that chat's own backend and model. */
+export interface ScheduledChatTaskInput {
+  name: string;
+  prompt: string;
+  profile: string;
+  backend: string;
+  model: string | null;
+  nodeId: string | null;
+  schedule: ScheduledChatSchedule;
+  target: ScheduledChatTarget;
+  enabled: boolean;
+}
+
+export type ScheduledChatRunOutcome = 'running' | 'succeeded' | 'cancelled' | 'failed' | 'skipped';
+
+export interface ScheduledChatRun {
+  startedAt: string;
+  finishedAt: string | null;
+  outcome: ScheduledChatRunOutcome;
+  /** The chat this run wrote to, once known. */
+  sessionId: string | null;
+  error: string | null;
+}
+
+export interface ScheduledChatTask extends ScheduledChatTaskInput {
+  id: string;
+  createdAt: string;
+  updatedAt: string;
+  /** Null when paused or when a one-off run has already happened. */
+  nextRunAt: string | null;
+  /** Newest first, bounded. */
+  runs: ScheduledChatRun[];
+}

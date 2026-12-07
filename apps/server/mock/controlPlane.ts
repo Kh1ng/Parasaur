@@ -1839,6 +1839,9 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
   app.get('/api/factory-runs/:runId/output', (_req, res) => res.json({ found: false, attempt: null, log: null, next: 0, truncated: false, events: [] }));
   app.get('/api/device-agents', (_req, res) => res.json({ supported: true, generated_at: new Date(FIXED_NOW).toISOString(), agents: [], factory_agents: [] }));
   app.get('/api/route-approvals', (_req, res) => res.json([]));
+  // Scheduled prompts start real chat turns, so sample data lists none and refuses changes.
+  app.get('/api/scheduled-chat-tasks', (_req, res) => res.json({ tasks: [], limits: { maxTasks: 50, minIntervalMinutes: 5, backends: ['claude', 'codex', 'vibe', 'agy'] } }));
+  app.all(['/api/scheduled-chat-tasks', '/api/scheduled-chat-tasks/:id', '/api/scheduled-chat-tasks/:id/:action'], (_req, res) => res.status(409).json({ error: 'sample_data', message: 'Scheduled prompts do not run against sample data.' }));
 
   app.get('/api/work/:workId', (req, res) => {
     res.json([{ ...MOCK_LEDGER_ENTRY, work_id: req.params.workId }] satisfies LedgerEntry[]);

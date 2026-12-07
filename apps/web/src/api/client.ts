@@ -1039,6 +1039,18 @@ export const backendInstancesApi = {
   setLabel: (profile: string, instance: string, accountLabel: string) => postJson<{ profile: string; backend_instances: import('@git-agent-harness/contracts').BackendInstanceSummary[] }, { profile: string; instance: string; accountLabel: string }>('/api/backend-instances/label', { profile, instance, accountLabel })
 };
 
+type ScheduledChatTask = import('@git-agent-harness/contracts').ScheduledChatTask;
+type ScheduledChatTaskInput = import('@git-agent-harness/contracts').ScheduledChatTaskInput;
+const scheduledTaskPath = (id: string, action = '') => `/api/scheduled-chat-tasks/${encodeURIComponent(id)}${action}`;
+export const scheduledChatTasksApi = {
+  list: () => getJson<{ tasks: ScheduledChatTask[]; limits: { maxTasks: number; minIntervalMinutes: number; backends: string[] } }>('/api/scheduled-chat-tasks'),
+  create: (input: ScheduledChatTaskInput) => postJson<ScheduledChatTask, ScheduledChatTaskInput>('/api/scheduled-chat-tasks', input),
+  update: (id: string, input: ScheduledChatTaskInput) => putJson<ScheduledChatTask, ScheduledChatTaskInput>(scheduledTaskPath(id), input),
+  remove: (id: string) => deleteJson<object>(scheduledTaskPath(id)),
+  setEnabled: (id: string, enabled: boolean) => postJson<ScheduledChatTask, object>(scheduledTaskPath(id, enabled ? '/resume' : '/pause'), {}),
+  runNow: (id: string) => postJson<object, object>(scheduledTaskPath(id, '/run'), {})
+};
+
 export const paidRouteApi = {
   list: (profile: string) => getJson<import('@git-agent-harness/contracts').PaidRouteApproval[]>('/api/route-approvals', { profile }),
   change: (action: 'grant' | 'revoke', scope: import('@git-agent-harness/contracts').PaidRouteScope) => postJson<import('@git-agent-harness/contracts').PaidRouteApproval[], import('@git-agent-harness/contracts').PaidRouteScope & { confirm: true }>(`/api/route-approvals/${action}`, { ...scope, confirm: true })

@@ -56,7 +56,7 @@ import {
 import { previewProxy, detectDevPort, loopbackHttpReady } from './previewProxy.js';
 import { runProfileList, runSubscriptionRoutes, runQuotaFailure, type SubscriptionRoute, type QuotaFailure } from '../gahCli.js';
 import { randomUUID } from 'node:crypto';
-import type { ChatSessionEvent, ChatTranscriptTurn, ChatUsage, Skill } from '@git-agent-harness/contracts';
+import type { ChatSessionEvent, ChatTranscriptTurn, ChatUsage, ScheduledChatTask, Skill } from '@git-agent-harness/contracts';
 import type { ProfileSummary } from '@git-agent-harness/contracts';
 import { resolveSkillBindings } from '../skillBank.js';
 import { chatRoute, localChatNodeId, rememberWorkspace, type ChatRoute } from '../chatRouting.js';
@@ -1012,6 +1012,20 @@ export function enqueueManagerWake(profile: string, backend: string, message: st
   void managerWakes.enqueue(JSON.stringify([profile, backend]), retryCount =>
     sendManagerChatMessage(profile, message, requestId, undefined, backend, undefined, { wakeRetry: retryCount > 0 })
       .finally(() => updatedPublisher?.({ type: 'manager.chat.updated', requestId, profile })));
+}
+
+/** One scheduled prompt (scheduledChatTasks.ts) as the owner's own turn:
+ * same session creation, permission mode, quota handoff and node routing. */
+export async function runScheduledChatTask(task: ScheduledChatTask, onSession: (sessionId: string) => void): Promise<{ cancelled: boolean }> {
+  const nodeId = task.nodeId ?? undefined;
+  const sessionId = task.target.kind === 'session'
+    ? task.target.sessionId
+    : (await createChatSession(task.profile, task.backend, task.model, task.name, undefined, nodeId)).id;
+  onSession(sessionId);
+  const requestId = `scheduled-${randomUUID()}`;
+  const { cancelled } = await sendManagerChatMessage(task.profile, task.prompt, requestId, sessionId, undefined, nodeId)
+    .finally(() => updatedPublisher?.({ type: 'manager.chat.updated', requestId, profile: task.profile, sessionId }));
+  return { cancelled };
 }
 
 export function sendManagerChatMessage(
