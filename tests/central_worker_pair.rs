@@ -11,7 +11,7 @@ const TICKET: &str = "docs/tickets/TICKET-1516-central-worker.md";
 fn resolution() -> Value {
     json!({
         "profile":"test", "backend":"codex", "instance":"worker-codex", "source":"profile",
-        "skills":[{"id":"central-skill", "version":"1.2.3", "backends":[], "content":"Follow the central worker sentinel instructions."}]
+        "skills":[{"id":"central-skill", "version":"1.2.3", "backends":[], "audience":"both", "content":"Follow the central worker sentinel instructions."}]
     })
 }
 

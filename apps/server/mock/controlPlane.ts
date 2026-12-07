@@ -283,6 +283,9 @@ const MOCK_SKILLS = [{
   displayName: 'GAH manager',
   description: 'Coordinates mock GAH work without touching a provider.',
   backends: ['hermes', 'codex', 'claude', 'opencode'],
+  // #1730: the built-in manager skill is manager-only, so worker resolutions
+  // filter it out by audience.
+  audience: 'manager',
   source: 'mock/in-memory',
   content: '# GAH manager\n\nCoordinate mock GAH work without touching a provider.',
   createdAt: FIXED_NOW,
@@ -1930,6 +1933,21 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
     const index = state.skills.findIndex(skill => skill.id === id && skill.version === version);
     const existing = state.skills[index];
     const now = Date.now();
+    // Mirrors apps/server: an omitted audience keeps the stored value on
+    // update, 'both' defaults new records, and the built-in id stays
+    // manager-only (#1730).
+    let audience: 'manager' | 'worker' | 'both';
+    if (id === 'gah-manager') {
+      audience = 'manager';
+    } else if (req.body?.audience !== undefined) {
+      const posted = req.body.audience;
+      if (posted !== 'manager' && posted !== 'worker' && posted !== 'both') {
+        return jsonError(res, 400, 'Invalid skill', "audience must be 'manager', 'worker', or 'both'");
+      }
+      audience = posted;
+    } else {
+      audience = existing?.audience ?? 'both';
+    }
     const skill: MockSkill = {
       id,
       version,
@@ -1937,6 +1955,7 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
       description: bodyString(req.body?.description) ?? '',
       content,
       backends: Array.isArray(req.body?.backends) ? req.body.backends.filter((value: unknown): value is string => typeof value === 'string') : [],
+      audience,
       source: bodyString(req.body?.source) ?? 'api',
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,

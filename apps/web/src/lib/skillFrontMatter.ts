@@ -92,6 +92,7 @@ export function skillFromFrontMatter(fileName: string, content: string): SkillCr
   const displayName = unquote(fields.displayName ?? fields.name ?? '');
   const description = unquote(fields.description ?? '');
   const source = unquote(fields.source ?? '') || fileName;
+  const audience = unquote(fields.audience ?? '');
   return {
     id,
     version,
@@ -99,6 +100,9 @@ export function skillFromFrontMatter(fileName: string, content: string): SkillCr
     ...(displayName ? { displayName } : {}),
     ...(description ? { description } : {}),
     ...(fields.backends ? { backends: parseList(fields.backends) } : {}),
+    // #1730: optional; the server validates it and preserves the stored
+    // audience when an edit omits it.
+    ...(audience === 'manager' || audience === 'worker' || audience === 'both' ? { audience } : {}),
     source
   };
 }
