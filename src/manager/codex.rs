@@ -642,6 +642,7 @@ fn detect_stable_methods(
     let dir = std::env::temp_dir().join(format!(
         "gah-codex-schema-{}-{}",
         std::process::id(),
+        // host-clock: keeps temporary output paths unique when a test clock is frozen.
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())

@@ -156,10 +156,10 @@ fn wait_with_deadline_inner(
             let _ = crate::runner::kill_process_group(&mut child);
             let _ = child.wait();
             let _ = collect_pipes(stdout, stderr, context);
-            let elapsed = original_timeout
-                .unwrap_or_else(|| deadline.remaining())
-                .as_secs();
-            anyhow::bail!("{context} timed out after {elapsed}s");
+            if let Some(timeout) = original_timeout {
+                anyhow::bail!("{context} timed out after {}s", timeout.as_secs());
+            }
+            anyhow::bail!("{context} timed out at its deadline");
         }
         thread::sleep(Duration::from_millis(100));
     }

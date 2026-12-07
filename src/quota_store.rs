@@ -689,7 +689,11 @@ fn maybe_refresh_source(
     let backend = backend.to_string();
     let instance = instance.map(str::to_string);
     let credential_id = credential_id.map(str::to_string);
+    #[cfg(test)]
+    let test_clock = crate::clock::test_clock_handle();
     Some(std::thread::spawn(move || {
+        #[cfg(test)]
+        let _test_clock = test_clock.map(|clock| clock.install());
         // `refresh_*_and_store` already appends a real record when it
         // finds data (Ok(Some(_))); on Ok(None)/Err, append a data-free
         // marker purely so the next tick's `last_checked` sees a fresh

@@ -19,14 +19,16 @@ pub(super) fn filter_attempt_env_vars(
     // declared as an external credential.
     let allowed_external_env_vars = work_id
         .and_then(|work_id| {
-            ledger::read_entries(cfg).ok().map(|entries| {
-                ledger::active_external_approval_env_vars_from_entries(
-                    &entries,
-                    profile_name,
-                    &profile.repo_id,
-                    work_id,
-                )
-            })
+            ledger::read_external_approval_entries(cfg)
+                .ok()
+                .map(|entries| {
+                    ledger::active_external_approval_env_vars_from_entries(
+                        &entries,
+                        profile_name,
+                        &profile.repo_id,
+                        work_id,
+                    )
+                })
         })
         .unwrap_or_default();
     attempt_env_vars.retain(|(key, _)| {
@@ -70,5 +72,35 @@ mod tests {
             filtered,
             vec![("PUBLIC_SETTING".to_string(), "keep".to_string())]
         );
+    }
+
+    /// Reviews filter scoped credentials on every attempt; that must read
+    /// only approval records, not a full copy of the ledger (#1681).
+    #[test]
+    fn scoped_review_filter_reads_only_approval_records() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut prof = profile(tmp.path());
+        prof.external_credential_scopes.insert(
+            "odds".to_string(),
+            ExternalCredentialScope {
+                env_vars: vec!["ODDS_API_KEY".to_string()],
+                ..Default::default()
+            },
+        );
+        let cfg = gah_config_with_ledger(tmp.path(), RoutingPolicy::default());
+        let entry = crate::ledger::LedgerEntry::new("s", &prof, "codex", "fix", "t", None, None);
+        crate::ledger::append(&cfg, &entry).unwrap();
+
+        let before = crate::ledger::full_read_count(&cfg);
+        let filtered = filter_attempt_env_vars(
+            &cfg,
+            &prof,
+            "test",
+            Some("#653"),
+            vec![("ODDS_API_KEY".to_string(), "secret".to_string())],
+        );
+
+        assert!(filtered.is_empty());
+        assert_eq!(crate::ledger::full_read_count(&cfg), before);
     }
 }

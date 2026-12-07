@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import fs, { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import fs, { utimesSync, chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { preserveCorruptFile, writeFileAtomic, writeScratchFile } from './atomicFile.js';
+import type { FileHandle } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
+import { commitFileAtomic, drainDurableWork, durableWork, preserveCorruptFile, sweepTemporaryFiles, writeFileAtomic, writeScratchFile } from './atomicFile.js';
+import { ClaimsService } from './claimsService.js';
 
 const modeOf = (path: string) => (statSync(path).mode & 0o777).toString(8);
 
@@ -104,6 +107,82 @@ test('a corrupt file is moved aside under a timestamped name', () => {
     assert.equal(existsSync(path), false);
     assert.equal(readFileSync(preserved!, 'utf8'), '{torn');
     assert.equal(preserveCorruptFile(path), null, 'a missing file reports that nothing was moved');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('commits to one file land in call order even when an earlier flush is slower', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'gah-atomic-'));
+  try {
+    const path = join(dir, 'state.json');
+    const probe = await fs.promises.open(join(dir, 'probe'), 'w');
+    const handle = Object.getPrototypeOf(probe) as FileHandle; await probe.close();
+    const sync = handle.sync;
+    // The first flush is the slowest: unordered writers would let it rename last.
+    let flushes = 0;
+    t.mock.method(handle, 'sync', async function (this: FileHandle) {
+      if ((await this.stat()).isFile()) await delay(Math.max(0, 60 - 20 * flushes++));
+      return sync.call(this);
+    });
+    const settled: number[] = [];
+    const writes = [1, 2, 3].map(value => commitFileAtomic(path, `{"a":${value}}`).then(() => {
+      settled.push(value);
+      assert.equal(readFileSync(path, 'utf8'), `{"a":${value}}`, 'each commit is the newest state when it settles');
+    }));
+    await Promise.all(writes);
+    assert.equal(readFileSync(path, 'utf8'), '{"a":3}');
+    assert.deepEqual(settled, [1, 2, 3]);
+    assert.deepEqual(readdirSync(dir).sort(), ['probe', 'state.json']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the startup sweep removes only old temporary files with the given prefix', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gah-sweep-'));
+  try {
+    const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    for (const name of ['state.json.1.abc.tmp', 'other.json.1.abc.tmp', 'state.json']) { writeFileSync(join(dir, name), '{}'); utimesSync(join(dir, name), old, old); }
+    writeFileSync(join(dir, 'state.json.2.def.tmp'), '{}');
+    sweepTemporaryFiles(dir, 'state.json.');
+    assert.deepEqual(readdirSync(dir).sort(), ['other.json.1.abc.tmp', 'state.json', 'state.json.2.def.tmp']);
+    sweepTemporaryFiles(join(dir, 'missing'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Draining closes this module to new work for the rest of the process, so this test runs last.
+test('a shutdown drain finishes every queued state change, refuses new ones, and is bounded', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'gah-atomic-'));
+  try {
+    const probe = await fs.promises.open(join(dir, 'probe'), 'w');
+    const handle = Object.getPrototypeOf(probe) as FileHandle; await probe.close();
+    const sync = handle.sync; let stuck = false; let unstick!: () => void;
+    const unstuck = new Promise<void>(resolve => { unstick = resolve; });
+    t.mock.method(handle, 'sync', async function (this: FileHandle) {
+      if ((await this.stat()).isFile()) await (stuck ? unstuck : delay(50));
+      return sync.call(this);
+    });
+    // Three mutations queued behind slow flushes: only the first has reached its commit.
+    const path = join(dir, 'claims.json');
+    const claims = new ClaimsService(path);
+    const acquired = ['#1', '#2', '#3'].map(work => claims.acquire('node-a', 'gah', work));
+    assert.equal(await drainDurableWork(5000), true);
+    assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')).leases.map((lease: { work_id: string }) => lease.work_id), ['#1', '#2', '#3']);
+    await Promise.all(acquired);
+    await assert.rejects(claims.acquire('node-a', 'gah', '#4'), /accepts no new state changes/);
+    await assert.rejects(durableWork(async () => undefined), /accepts no new state changes/);
+
+    // A commit already accepted still runs, and a stalled disk cannot hold the stop past its limit.
+    stuck = true;
+    const pending = commitFileAtomic(join(dir, 'late.json'), '{}');
+    const started = performance.now();
+    assert.equal(await drainDurableWork(100), false);
+    assert.ok(performance.now() - started < 1000);
+    unstick(); await pending;
+    assert.equal(readFileSync(join(dir, 'late.json'), 'utf8'), '{}');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -1277,7 +1277,7 @@ test('fleet snapshot reuses liveness observations and exposes metadata and curre
     assert.deepEqual(initial.body.nodes[0].profiles, ['other']);
     assert.equal(JSON.stringify(initial.body).includes('PRIVATE_CANARY'), false);
     assert.equal(polls, 0);
-    claims.acquire('fleet-worker', 'other', '#946');
+    await claims.acquire('fleet-worker', 'other', '#946');
     await registry.runLivenessCheck();
     const observed = await read();
     assert.equal(observed.body.observations[0].state, 'healthy');
@@ -1290,7 +1290,7 @@ test('fleet snapshot reuses liveness observations and exposes metadata and curre
     assert.equal(failed.body.error.kind, 'AUTH');
     assert.equal((await read()).body.observations[0].state, 'auth_failed');
     assert.equal(changes, 3);
-    claims.release('fleet-worker', 'other', '#946');
+    await claims.release('fleet-worker', 'other', '#946');
     assert.deepEqual((await read()).body.leases, []);
     registry.revokeNode('fleet-worker');
     assert.deepEqual((await read()).body.observations, []);
