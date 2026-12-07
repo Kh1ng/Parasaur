@@ -47,10 +47,21 @@ test('auto-accept edits runs in-worktree reads and edits and asks for commands',
 }));
 
 test('auto runs allow-listed commands inside the worktree', () => withWorktree((worktree) => {
-  for (const command of ['ls src/', 'cat src/main.ts', 'rg needle src', ['bash', '-lc', 'ls src'], ['grep', '-n', 'x', 'src/main.ts']]) {
+  for (const command of ['ls src/', 'cat src/main.ts', 'rg needle src', ['bash', '-lc', 'ls src'], ['/bin/sh', '-c', 'ls src'], ['grep', '-n', 'x', 'src/main.ts']]) {
     assert.equal(autoApprovedOption('auto', ask({ kind: 'execute', rawInput: { command } }), worktree), 'allow-once', String(command));
   }
 }));
+
+for (const [description, command] of [
+  ['a relative shell path', ['./bash', '-c', 'ls']],
+  ['an unlisted absolute shell path', ['/tmp/attacker/sh', '-lc', 'ls']],
+  ['shell metacharacters in the executable', ['$(touch /tmp/pwn)/bash', '-c', 'ls']],
+  ['a symlink-following grep flag', ['grep', '-Rn', 'needle', 'src']]
+] as const) {
+  test(`auto asks for ${description}`, () => withWorktree((worktree) => {
+    assert.equal(autoApprovedOption('auto', ask({ kind: 'execute', rawInput: { command } }), worktree), null, JSON.stringify(command));
+  }));
+}
 
 test('auto treats evasions and anything off the allow-list as unsafe', () => withWorktree((worktree) => {
   for (const command of [

@@ -2036,7 +2036,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
         />
       )}
 
-      <div className={`relative grid min-h-0 min-w-0 flex-1 gap-4 narrow:overflow-y-auto ${previewOpen && activeSession && !remoteSession ? 'wide:grid-cols-[15rem_minmax(0,1fr)_minmax(0,26rem)]' : 'wide:grid-cols-[15rem_minmax(0,1fr)]'}`}>
+      <div className={`relative grid min-h-0 min-w-0 flex-1 grid-rows-[minmax(0,1fr)] gap-4 narrow:overflow-y-auto ${previewOpen && activeSession && !remoteSession ? 'wide:grid-cols-[15rem_minmax(0,1fr)_minmax(0,26rem)]' : 'wide:grid-cols-[15rem_minmax(0,1fr)]'}`}>
         {/* Below xl the rail floats over the conversation so opening it never reflows the chat. */}
         <div id="chat-navigation" className={`narrow:[&_button]:!min-h-11 narrow:[&_summary]:min-h-11 min-h-0 ${navigationOpen ? 'narrow:absolute narrow:inset-x-0 narrow:top-0 narrow:z-20 narrow:max-h-full narrow:flex narrow:flex-col narrow:shadow-2xl' : 'narrow:hidden'}`}>
           {navigationOpen && (

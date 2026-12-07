@@ -873,7 +873,7 @@ export function ManagerChatSettingsSection({ configuredProfiles }: { configuredP
       </select>
       <p id={`${permissionModeId}-help`} className="text-xs text-muted mb-3">
         Supervised asks before every edit, command, and network request. Auto-accept edits runs file edits inside the
-        chat's worktree. Auto also runs read-only commands such as ls, cat, grep, and git status there. Full access never
+        chat's worktree. Auto also runs read-only commands such as ls, cat, and grep there. Full access never
         asks. A chat can choose its own mode in the composer; only the owner can raise it. Chats on another machine, and
         turns started from a paired device or a Telegram chat operator, run Supervised. Owner only. For Codex chats
         below Full access, including those Supervised turns: {CODEX_MODE_NOTE}

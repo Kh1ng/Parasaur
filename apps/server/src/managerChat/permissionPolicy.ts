@@ -126,11 +126,17 @@ const SAFE_COMMANDS: Record<string, CommandRule> = {
   wc: { short: 'lwcm' },
   pwd: {},
   echo: { short: 'n' },
-  grep: { short: 'rRnilvwcHhIEFsoqxL', valued: { '-m': COUNT, '-A': COUNT, '-B': COUNT, '-C': COUNT } },
+  grep: { short: 'rnilvwcHhIEFsoqxL', valued: { '-m': COUNT, '-A': COUNT, '-B': COUNT, '-C': COUNT } },
   rg: { short: 'nliIwvcFSsH', long: ['--files', '--hidden', '--fixed-strings', '--ignore-case', '--line-number', '--count', '--files-with-matches', '--no-heading'], valued: { '-m': COUNT, '-A': COUNT, '-B': COUNT, '-C': COUNT } },
   diff: { short: 'uqrNwbB' }
 };
 const SHELLS = new Set(['sh', 'bash', 'zsh']);
+const SYSTEM_SHELLS = new Set([
+  '/bin/sh', '/bin/bash', '/bin/zsh',
+  '/usr/bin/sh', '/usr/bin/bash', '/usr/bin/zsh',
+  '/usr/local/bin/bash', '/usr/local/bin/zsh',
+  '/opt/homebrew/bin/bash', '/opt/homebrew/bin/zsh'
+]);
 /** Characters a shell treats specially outside quotes. */
 const SHELL_SPECIAL = /[;&|<>()$`\\*?[\]{}~!#\n\r\t ]/;
 const MAX_COMMAND_CHARS = 4096;
@@ -208,17 +214,15 @@ export function autoApprovedOption(mode: ManagerChatPermissionMode, request: Per
 function commandArgv(command: unknown): string[] | null {
   if (typeof command === 'string') return splitCommand(command);
   if (!Array.isArray(command) || command.length === 0 || !command.every((part) => typeof part === 'string')) return null;
-  // A backend may join the words and hand them to a shell: the same
-  // characters a shell treats specially ask in either form.
-  if ((command as string[]).some((part) => SHELL_SPECIAL.test(part))) {
-    const [program, flag] = command as string[];
-    if (!(SHELLS.has(path.basename(program)) && (flag === '-c' || flag === '-lc') && command.length === 3)) return null;
-  }
-  const [program, flag, script, ...rest] = command as string[];
-  if (SHELLS.has(path.basename(program)) && (flag === '-c' || flag === '-lc') && script !== undefined && rest.length === 0) {
+  const argv = command as string[];
+  const [program, flag, script] = argv;
+  if (argv.length === 3 && script !== undefined && (SHELLS.has(program) || SYSTEM_SHELLS.has(program))
+      && (flag === '-c' || flag === '-lc') && !SHELL_SPECIAL.test(program) && !SHELL_SPECIAL.test(flag)) {
     return splitCommand(script);
   }
-  return command as string[];
+  // A backend may join the words and hand them to a shell: the same
+  // characters a shell treats specially ask in either form.
+  return argv.some((part) => SHELL_SPECIAL.test(part)) ? null : argv;
 }
 
 /** Splits one simple command on blanks, with plain single or double quotes.
