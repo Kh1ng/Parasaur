@@ -10,6 +10,7 @@ import { FRONTEND_BUILD } from '../components/Navbar.js';
 import { PageHeader } from '../components/ui/PageHeader.js';
 import { EmptyState } from '../components/ui/EmptyState.js';
 import { SkillBankSettingsSection } from '../components/SkillBankSettingsSection.js';
+import { ShortcutsSettingsSection } from '../components/ShortcutsSettingsSection.js';
 import { StatusBadge } from '../components/ui/StatusBadge.js';
 import { ExternalAnchor } from '../components/ExternalAnchor.js';
 import { ThemePicker } from '../components/ThemePicker.js';
@@ -36,6 +37,7 @@ const SETTINGS_INDEX: { heading: string; section: SettingsSectionId | null; keyw
   { heading: 'Machine capacity', section: 'general', keywords: 'node capacity memory cpu cores ceiling reservation floor admission workers' },
   { heading: 'Telegram and Discord notifications', section: 'general', keywords: 'notifications alerts telegram discord channel' },
   { heading: 'Chat', section: 'general', keywords: 'manager chat backend model helper routing' },
+  { heading: 'Keyboard shortcuts', section: 'general', keywords: 'keybindings hotkeys shortcuts remap bindings keys palette commands' },
   { heading: 'Update Parasaur', section: 'general', keywords: 'version upgrade release' },
   { heading: 'Diagnostics', section: 'general', keywords: 'debug ram memory usage export bundle report bug' },
   { heading: 'Agent backends', section: 'general', keywords: 'providers eligibility availability quota' },
@@ -195,6 +197,8 @@ export function SettingsPage() {
           </span>
         </label>
       </section>
+
+      <ShortcutsSettingsSection />
 
       <GlobalManagerSection
         config={config}

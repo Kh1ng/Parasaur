@@ -16,8 +16,20 @@ import { create } from 'zustand';
 import { readNavigation, updateNavigation } from '../lib/navigationState.js';
 import { applyThemeSelection, DEFAULT_THEME, isTheme, type CustomTheme, type Theme } from '../lib/themes.js';
 import { contrastFloorViolations, readCustomThemes, sanitizeCustomThemes, writeCustomThemes } from '../lib/customThemes.js';
+import { loadShortcutRemaps, SHORTCUTS_STORAGE_KEY, type ChatCommandKind } from '../lib/commands.js';
 
 export type { Theme } from '../lib/themes.js';
+
+/** Per-user shortcut remaps, persisted like the other `gah-*` localStorage
+ * settings; loaded through the registry's validating loader. */
+function persistShortcutRemaps(remaps: Record<string, string | null>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(SHORTCUTS_STORAGE_KEY, JSON.stringify(remaps));
+  } catch {
+    // Storage unavailable: remaps simply do not survive reload.
+  }
+}
 
 /** A theme selection: a built-in theme id or a custom theme's id. Validated
  * at runtime (`setTheme`), because custom ids are user data, not literals. */
@@ -77,7 +89,6 @@ export function storedThemeSelection(stored: string | null, customThemes: readon
   if (custom && contrastFloorViolations(custom.tokens).length === 0) return stored;
   return DEFAULT_THEME;
 }
-
 interface UiStoreState {
   theme: ThemeSelection;
   /** User-defined themes, persisted in localStorage like the theme choice. */
@@ -108,6 +119,30 @@ interface UiStoreState {
   /** Switch to `profile` and show `sessionId` in the chat; the caller then navigates to it. */
   openChatSession: (profile: string, sessionId: string, message?: string) => void;
   clearChatRequest: () => void;
+  /** Shortcut remaps keyed by command id (see lib/commands.ts); null unassigns. */
+  shortcutRemaps: Record<string, string | null>;
+  setShortcutBinding: (id: string, combo: string | null) => void;
+  /** Apply several remaps in one update and one persist (an Overwrite assigns
+   * the new owner and clears the conflicting ones together). */
+  setShortcutBindings: (updates: Record<string, string | null>) => void;
+  /** Drop one remap so the command falls back to its default binding. */
+  clearShortcutBinding: (id: string) => void;
+  resetShortcuts: () => void;
+  /** The shortcuts help view (opened from the `shortcuts.help` command or Settings). */
+  shortcutsHelpOpen: boolean;
+  setShortcutsHelpOpen: (open: boolean) => void;
+  /** A command the app shell forwards into the mounted chat page. Exactly one
+   * chat page may claim it (`claimChatCommand`), so a second mounted chat
+   * (the GitLab embed view) cannot run the same command twice. */
+  chatCommand: { kind: ChatCommandKind; claimed: boolean; /** The project the command was issued for; a chat page on another profile drops it. */ profile: string } | null;
+  issueChatCommand: (kind: ChatCommandKind, profile: string) => void;
+  /** Atomically mark the pending command claimed; true for the first caller only. */
+  claimChatCommand: () => boolean;
+  clearChatCommand: () => void;
+  /** Whether the chat page currently has a turn in flight; feeds the
+   * `chat.stop` command's `when` condition. */
+  chatTurnRunning: boolean;
+  setChatTurnRunning: (running: boolean) => void;
 }
 
 /** Read the persisted preferences once, before the store exists. */
@@ -204,7 +239,42 @@ export const useUiStore = create<UiStoreState>((set, get) => {
       // One update, so the chat sees the new profile and the session in the same render.
       set({ profileOverride: profile, chatRequest: { profile, sessionId, ...(message ? { message } : {}) } });
     },
-    clearChatRequest: () => set({ chatRequest: null })
+    clearChatRequest: () => set({ chatRequest: null }),
+    shortcutRemaps: loadShortcutRemaps(startingStorage === null ? null : (key) => safeGetItem(startingStorage, key)),
+    setShortcutBinding: (id, combo) => set((state) => {
+      const shortcutRemaps = { ...state.shortcutRemaps, [id]: combo };
+      persistShortcutRemaps(shortcutRemaps);
+      return { shortcutRemaps };
+    }),
+    setShortcutBindings: (updates) => set((state) => {
+      const shortcutRemaps = { ...state.shortcutRemaps, ...updates };
+      persistShortcutRemaps(shortcutRemaps);
+      return { shortcutRemaps };
+    }),
+    clearShortcutBinding: (id) => set((state) => {
+      if (!Object.prototype.hasOwnProperty.call(state.shortcutRemaps, id)) return state;
+      const shortcutRemaps = { ...state.shortcutRemaps };
+      delete shortcutRemaps[id];
+      persistShortcutRemaps(shortcutRemaps);
+      return { shortcutRemaps };
+    }),
+    resetShortcuts: () => {
+      persistShortcutRemaps({});
+      set({ shortcutRemaps: {} });
+    },
+    shortcutsHelpOpen: false,
+    setShortcutsHelpOpen: (shortcutsHelpOpen) => set({ shortcutsHelpOpen }),
+    chatCommand: null,
+    issueChatCommand: (kind, profile) => set({ chatCommand: { kind, claimed: false, profile } }),
+    claimChatCommand: () => {
+      const current = get().chatCommand;
+      if (!current || current.claimed) return false;
+      set({ chatCommand: { ...current, claimed: true } });
+      return true;
+    },
+    clearChatCommand: () => set({ chatCommand: null }),
+    chatTurnRunning: false,
+    setChatTurnRunning: (chatTurnRunning) => set({ chatTurnRunning })
   };
 });
 
