@@ -17,9 +17,12 @@ import {
   readFileSync,
   appendFileSync,
   existsSync,
-  createWriteStream
+  createWriteStream,
+  renameSync,
+  rmSync,
+  writeFileSync
 } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import type {
   ChatSessionEvent,
   ChatSessionView,
@@ -85,6 +88,49 @@ export function appendEvents(profile: string, events: ChatSessionEvent[], opts: 
   mkdirSync(dirname(path), { recursive: true });
   const payload = events.map((e) => `${JSON.stringify(e)}\n`).join('');
   appendFileSync(path, payload, 'utf8');
+}
+
+function replaceFile(path: string, text: string): void {
+  mkdirSync(dirname(path), { recursive: true });
+  const temporary = `${path}.${process.pid}.tmp`;
+  writeFileSync(temporary, text, 'utf8');
+  renameSync(temporary, path);
+}
+
+/** What one rewind removed: the full log before it and, for a files rewind,
+ * the checkpoint ref holding the files it replaced. */
+export interface RewindUndo {
+  log: string;
+  filesRef: string | null;
+}
+
+function rewindUndoPath(profile: string, opts: SessionLogOptions): string {
+  return join(dirname(chatLogPath(profile, opts)), 'rewind-undo.json');
+}
+
+/** Drops every event of turn `turn` and later, keeping the previous log as
+ * the undo record. Turn numbers continue from the kept events. */
+export function rewindLog(profile: string, turn: number, filesRef: string | null, opts: SessionLogOptions): void {
+  const path = chatLogPath(profile, opts);
+  const undo: RewindUndo = { log: existsSync(path) ? readFileSync(path, 'utf8') : '', filesRef };
+  replaceFile(rewindUndoPath(profile, opts), JSON.stringify(undo));
+  replaceFile(path, readLog(profile, opts).filter((event) => event.turn < turn).map((event) => `${JSON.stringify(event)}\n`).join(''));
+}
+
+export function readRewindUndo(profile: string, opts: SessionLogOptions): RewindUndo | null {
+  const path = rewindUndoPath(profile, opts);
+  return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) as RewindUndo : null;
+}
+
+/** Puts the log back as it was before the last rewind. */
+export function restoreRewoundLog(profile: string, undo: RewindUndo, opts: SessionLogOptions): void {
+  replaceFile(chatLogPath(profile, opts), undo.log);
+  discardRewindUndo(profile, opts);
+}
+
+/** A new turn makes the previous log unrestorable without losing that turn. */
+export function discardRewindUndo(profile: string, opts: SessionLogOptions): void {
+  rmSync(rewindUndoPath(profile, opts), { force: true });
 }
 
 /** Opens a new session's log with `text` as its first, already-answered user
@@ -344,7 +390,7 @@ export function foldSession(
         break;
       case 'user/message':
         if (e.source === 'prompt' || e.source === 'steer') {
-          turns.push({ role: 'user', text: e.text, timestamp: e.timestamp });
+          turns.push({ role: 'user', text: e.text, timestamp: e.timestamp, ...(e.source === 'prompt' ? { turn: e.turn } : {}) });
         }
         break;
       case 'assistant/chunk':

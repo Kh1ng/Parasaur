@@ -280,6 +280,9 @@ export interface ChatTranscriptTurn {
   role: 'user' | 'assistant' | 'system' | 'tool';
   text: string;
   timestamp: number;
+  /** Present on a turn's opening user prompt: the log turn it starts, which
+   * names the point a rewind returns to. */
+  turn?: number;
   nodeId?: string;
   nodeName?: string;
   /** Present on assistant turns: which backend + model produced this reply. */
@@ -495,4 +498,23 @@ export interface ChatPrStartResult {
   /** True when a live session for this PR already existed and was
    * returned as-is (idempotent open). */
   existing: boolean;
+}
+
+/** What rewinding a chat session to the start of user turn `turn` discards. */
+export interface ChatRewindPreview {
+  turn: number;
+  /** Transcript entries from this message on that the rewind removes. */
+  laterMessages: number;
+  /** `<status>\t<path>` lines a files rewind would change. Null when the
+   * files cannot be rewound; `filesUnavailable` says why. */
+  fileChanges: string[] | null;
+  filesUnavailable: string | null;
+}
+
+export interface ChatRewindResult {
+  /** The rewound user message, returned to the composer for editing. */
+  text: string;
+  /** What happened to the backend's context, in words for the user. */
+  notice: string;
+  filesRestored: boolean;
 }

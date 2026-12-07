@@ -15,6 +15,7 @@ import { ProviderPicker, type ProviderSelection, type ProviderPickerProps } from
 import { ProjectRail } from '../components/ProjectRail.js';
 import { CommitPrDialog } from '../components/CommitPrDialog.js';
 import { ChatSessionDetailDrawer } from '../components/ChatSessionDetailDrawer.js';
+import { ChatRewindDialog } from '../components/ChatRewindDialog.js';
 import { OpenLocalCheckout } from '../components/OpenLocalCheckout.js';
 import { gahApi } from '../api/client.js';
 import { useAutoRefresh } from '../hooks/useAutoRefresh.js';
@@ -45,6 +46,8 @@ interface ChatTurn {
   nodeId?: string;
   nodeName?: string;
   usage?: ChatUsage | null;
+  /** The log turn a user prompt opened; a rewind returns to it. */
+  turn?: number;
   /** Optimistic mid-turn steer, removed again if the backend rejects it. */
   steeringRequestId?: string;
   /** Present on tool turns (slice 3): structured info for the activity card. */
@@ -100,7 +103,8 @@ function fromServerTurn(turn: ManagerChatTurn): ChatTurn {
     nodeId: turn.nodeId,
     nodeName: turn.nodeName,
     usage: turn.usage,
-    tool: turn.tool
+    tool: turn.tool,
+    turn: turn.turn
   };
 }
 
@@ -488,6 +492,8 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
 
   const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [draft, setDraft] = useState('');
+  const [rewindTurn, setRewindTurn] = useState<number | null>(null);
+  const [rewindNotice, setRewindNotice] = useState<string | null>(null);
   const [pendingRequest, setPendingRequest] = useState<PendingRequest | null>(null);
   const [remoteTurnBusy, setRemoteTurnBusy] = useState(false);
   /** Live assistant turn (#959): a tee of the session log's chunks. The log
@@ -586,7 +592,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
     () => sessions.find((s) => s.id === sessionId) ?? null,
     [sessions, sessionId]
   );
-  useEffect(() => { setNodeChoice(null); }, [profile, sessionId]);
+  useEffect(() => { setNodeChoice(null); setRewindTurn(null); setRewindNotice(null); }, [profile, sessionId]);
   const skillBackend = activeSession?.backend ?? activeBackendId;
   const skillSessionId = sessionId && sessionId !== 'default' ? sessionId : undefined;
   const nodeSnapshot = useChatNodes(profile, skillBackend, isConnected, nodesRefreshKey);
@@ -1157,6 +1163,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   }, [messages, pendingRequest, profile, sessionId]);
 
   const turnBusy = pendingRequest !== null || remoteTurnBusy || streaming !== null;
+  const canRewind = !!activeSession && activeSession.archivedAt === null && !activeSession.remoteWorkspace;
   const sendBlocked = !historyLoaded || (!turnBusy && !nodeReady);
 
   // The stashed first turn goes out only when the requested conversation is
@@ -1358,6 +1365,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
       ...(turnBusy ? { steeringRequestId: requestId } : {})
     }]);
     setDraft('');
+    setRewindNotice(null);
     setPaletteOpen(false);
     if (turnBusy) {
       steeringRequestIds.current.add(requestId);
@@ -1991,6 +1999,12 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
                   <MarkdownMessage text={turn.text} />
                 </div>
               )}
+              {turn.role === 'user' && turn.turn !== undefined && canRewind && (
+                <button type="button" onClick={() => setRewindTurn(turn.turn!)} disabled={turnBusy}
+                  className="mt-1 text-[11px] text-muted hover:text-primary disabled:opacity-50">
+                  Rewind to here
+                </button>
+              )}
               {turn.role === 'assistant' && (turn.backend || turn.nodeId) && (
                 <span className="mt-1 text-[10px] text-muted">
                   {turn.backend}
@@ -2053,6 +2067,25 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
         </div>
         </div>
 
+        {rewindTurn !== null && activeSession && (
+          <ChatRewindDialog profile={profile} sessionId={activeSession.id} turn={rewindTurn} onClose={() => setRewindTurn(null)}
+            onRewound={(result) => {
+              setRewindTurn(null);
+              setDraft(result.text);
+              setRewindNotice(`${result.filesRestored ? 'Rewound the conversation and files.' : 'Rewound the conversation.'} ${result.notice}`);
+              inputRef.current?.focus();
+            }} />
+        )}
+        {rewindNotice && activeSession && (
+          <div role="status" className="mx-auto mt-2 flex w-full max-w-3xl flex-wrap items-start gap-2 rounded-lg border border-subtle bg-raised px-3 py-2 text-xs text-secondary">
+            <p className="min-w-0 flex-1">{rewindNotice}</p>
+            <button type="button" className="text-accent hover:underline disabled:opacity-50" disabled={turnBusy} onClick={() => {
+              gahApi.undoChatRewind(profile, activeSession.id)
+                .then(() => setRewindNotice(null), (cause) => setRewindNotice(`Undo failed: ${cause instanceof Error ? cause.message : String(cause)}`));
+            }}>Undo rewind</button>
+            <button type="button" className="text-muted hover:text-primary" onClick={() => setRewindNotice(null)} aria-label="Dismiss rewind notice"><X size={12} aria-hidden="true" /></button>
+          </div>
+        )}
         <div className="chat-composer relative mx-auto mt-2 w-full max-w-3xl shrink-0 rounded-xl border border-subtle bg-raised focus-within:border-accent/60">
           {paletteOpen && (
             <div className="absolute bottom-full left-0 mb-1 w-full max-w-sm bg-card border border-subtle rounded-md shadow-lg overflow-hidden z-10">

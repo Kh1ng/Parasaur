@@ -23,6 +23,7 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import type { ChatProfileStorage, ChatSessionSummary, ProfileSummary } from '@git-agent-harness/contracts';
 import { appendEvents, readLog } from './sessionLog.js';
+import { dropCheckpoints } from './chatCheckpoints.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -405,6 +406,11 @@ export async function archiveSession(
       await saveArchivePatch(session.worktreePath, session.branch, dir, sessionId);
     }
     await git(profileInfo.local_path, 'worktree', 'remove', '--force', session.worktreePath);
+  }
+  // Reclaiming the session's storage takes its rewind checkpoints with it.
+  if (existsSync(profileInfo.local_path)) {
+    await dropCheckpoints(profileInfo.local_path, sessionId)
+      .catch((error) => console.error(`[chat] dropping checkpoints of ${sessionId} failed: ${error instanceof Error ? error.message : String(error)}`));
   }
 
   const completedAt = settlement?.at ?? Date.now();

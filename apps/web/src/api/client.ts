@@ -421,6 +421,10 @@ export interface GahDataSource {
   updateChatSession(profile: string, sessionId: string, patch: { backend?: string; backendInstance?: string | null; model?: string | null; reasoningEffort?: string | null; title?: string }): Promise<ChatSessionSummary>;
   archiveChatSession(profile: string, sessionId: string): Promise<ChatSessionSummary>;
   restoreChatSession(profile: string, sessionId: string): Promise<ChatSessionSummary>;
+  /** What rewinding to the start of user turn `turn` would discard. */
+  previewChatRewind(profile: string, sessionId: string, turn: number): Promise<import('@git-agent-harness/contracts').ChatRewindPreview>;
+  rewindChatSession(profile: string, sessionId: string, turn: number, files: boolean): Promise<import('@git-agent-harness/contracts').ChatRewindResult>;
+  undoChatRewind(profile: string, sessionId: string): Promise<{ filesRestored: boolean }>;
   bulkArchiveChatSessions(profile: string, sessionIds: string[]): Promise<{ sessions: ChatSessionSummary[] }>;
   getChatStorage(profile: string): Promise<ChatReclaimResult>;
   reclaimChatSessions(profile: string, dryRun: boolean): Promise<ChatReclaimResult>;
@@ -879,6 +883,15 @@ export const gahApi: GahDataSource = {
   },
   restoreChatSession(profile, sessionId) {
     return postJson<ChatSessionSummary, { profile: string; sessionId: string }>('/api/manager-chat/sessions/restore', { profile, sessionId });
+  },
+  previewChatRewind(profile, sessionId, turn) {
+    return getJson('/api/manager-chat/sessions/rewind', { profile, sessionId, turn: String(turn) });
+  },
+  rewindChatSession(profile, sessionId, turn, files) {
+    return postJson('/api/manager-chat/sessions/rewind', { profile, sessionId, turn, files });
+  },
+  undoChatRewind(profile, sessionId) {
+    return postJson('/api/manager-chat/sessions/rewind/undo', { profile, sessionId });
   },
   bulkArchiveChatSessions(profile, sessionIds) {
     return postJson<{ sessions: ChatSessionSummary[] }, { profile: string; sessionIds: string[] }>('/api/manager-chat/sessions/archive', { profile, sessionIds });

@@ -124,6 +124,10 @@ import {
   createChatSession,
   archiveChatSession,
   restoreChatSession,
+  previewChatRewind,
+  rewindChatSession,
+  undoChatRewind,
+  ChatRewindBusyError,
   updateChatSession,
   getChatPreview as getManagerChatPreview,
   setChatPreview as setManagerChatPreview,
@@ -787,6 +791,7 @@ export function createServer(
   app.post([
     '/api/dispatch', '/api/git/suggest', '/api/git/pr', '/api/loop/start',
     '/api/manager-chat/sessions', '/api/manager-chat/sessions/archive', '/api/manager-chat/sessions/restore',
+    '/api/manager-chat/sessions/rewind', '/api/manager-chat/sessions/rewind/undo',
     '/api/manager-chat/issues/start', '/api/manager-chat/prs/start'
   ], processLimiter);
   // Preview, skill-binding and session metadata edits (rename, backend or
@@ -2512,6 +2517,35 @@ export function createServer(
         message: error instanceof Error ? error.message : String(error)
       });
     }
+  });
+
+  // Rewind (checkpoints): preview what a rewind discards, rewind, undo it.
+  const rewindTarget = (source: Record<string, unknown> | undefined) => {
+    const profile = typeof source?.profile === 'string' ? source.profile : defaultProfile();
+    const sessionId = typeof source?.sessionId === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(source.sessionId) ? source.sessionId : null;
+    const turn = Number(source?.turn);
+    return { profile, sessionId, turn: Number.isInteger(turn) && turn > 0 ? turn : null };
+  };
+  const rewindFailure = (res: import('express').Response, error: unknown) => res.status(error instanceof ChatRewindBusyError ? 409 : 502).json({
+    error: error instanceof ChatRewindBusyError ? error.code : 'Failed to rewind chat session',
+    message: error instanceof Error ? error.message : String(error)
+  });
+  app.get('/api/manager-chat/sessions/rewind', async (req, res) => {
+    const { profile, sessionId, turn } = rewindTarget(req.query as Record<string, unknown>);
+    if (!sessionId || turn === null) return void res.status(400).json({ error: 'Missing or invalid required field: sessionId or turn' });
+    try { res.json(await previewChatRewind(profile, sessionId, turn)); } catch (error) { rewindFailure(res, error); }
+  });
+  app.post('/api/manager-chat/sessions/rewind', async (req, res) => {
+    const { profile, sessionId, turn } = rewindTarget(req.body);
+    if (!sessionId || turn === null || typeof req.body?.files !== 'boolean') {
+      return void res.status(400).json({ error: 'Missing or invalid required field: sessionId, turn or files' });
+    }
+    try { res.json(await rewindChatSession(profile, sessionId, turn, req.body.files)); } catch (error) { rewindFailure(res, error); }
+  });
+  app.post('/api/manager-chat/sessions/rewind/undo', async (req, res) => {
+    const { profile, sessionId } = rewindTarget(req.body);
+    if (!sessionId) return void res.status(400).json({ error: 'Missing or invalid required field: sessionId' });
+    try { res.json(await undoChatRewind(profile, sessionId)); } catch (error) { rewindFailure(res, error); }
   });
 
   // Issue → chat (issue-to-workflow): open issues for the project's repo,

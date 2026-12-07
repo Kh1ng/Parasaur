@@ -36,7 +36,8 @@ import {
 } from './settingsStore.js';
 import { autoApprovedOption } from './permissionPolicy.js';
 import { effectiveContextPolicy, buildMemoryPrompt } from '../gatewaySettingsStore.js';
-import { appendEvents, createEventWriter, deriveModelHistory, foldSession, loadLog, nextSeqAndTurn, seedOpeningMessage, type SessionLogOptions } from './sessionLog.js';
+import { appendEvents, createEventWriter, deriveModelHistory, discardRewindUndo, foldSession, loadLog, nextSeqAndTurn, readRewindUndo, restoreRewoundLog, rewindLog, seedOpeningMessage, type SessionLogOptions } from './sessionLog.js';
+import { changesSince, recordTurnCheckpoint, restoreCheckpoint, turnCheckpoint } from './chatCheckpoints.js';
 import {
   archiveSession,
   chatTitleFromText,
@@ -56,7 +57,7 @@ import {
 import { previewProxy, detectDevPort, loopbackHttpReady } from './previewProxy.js';
 import { runProfileList, runSubscriptionRoutes, runQuotaFailure, type SubscriptionRoute, type QuotaFailure } from '../gahCli.js';
 import { randomUUID } from 'node:crypto';
-import type { ChatSessionEvent, ChatTranscriptTurn, ChatUsage, Skill } from '@git-agent-harness/contracts';
+import type { ChatRewindPreview, ChatRewindResult, ChatSessionEvent, ChatTranscriptTurn, ChatUsage, Skill } from '@git-agent-harness/contracts';
 import type { ProfileSummary } from '@git-agent-harness/contracts';
 import { resolveSkillBindings } from '../skillBank.js';
 import { chatRoute, localChatNodeId, rememberWorkspace, type ChatRoute } from '../chatRouting.js';
@@ -414,6 +415,103 @@ export async function restoreChatSession(profile: string, sessionId: string) {
   const profileInfo = await findProfileInfo(route.profileName);
   if (!profileInfo) throw new Error(`Profile '${profile}' not found`);
   return storeSession(rememberWorkspace(await restoreSession(profile, sessionId, profileInfo, chatSessionStoreOptions), route), chatSessionStoreOptions);
+}
+
+/** Refused because a turn or another workspace operation is running. */
+export class ChatRewindBusyError extends Error {
+  readonly code = 'chat_rewind_busy';
+}
+
+/** Claims the conversation for a rewind (a turn cannot start meanwhile) and
+ * resolves its own worktree, or null when it runs in the project checkout. */
+async function claimRewind<T>(
+  profile: string,
+  sessionId: string,
+  use: (target: { backend: string; worktree: string | null; logOpts: SessionLogOptions }) => Promise<T>
+): Promise<T> {
+  const key = chatKey(profile, sessionId);
+  if (activeProfiles.has(key)) throw new ChatRewindBusyError('Stop the running turn before rewinding.');
+  activeProfiles.add(key);
+  try {
+    const session = getSession(profile, sessionId, chatSessionStoreOptions);
+    if (!session || session.archivedAt !== null) throw new Error('Chat session is unavailable or archived.');
+    if (session.remoteWorkspace) throw new Error('Rewind is not available for conversations served by another node.');
+    let worktree: string | null = null;
+    if (session.worktreePath) {
+      const profileInfo = await findProfileInfo((await chatRoute(profile, localChatNodeId(), undefined, false)).profileName);
+      if (!profileInfo) throw new Error(`Profile '${profile}' not found`);
+      worktree = (await resolveSessionCwd(profile, sessionId, profileInfo, chatSessionStoreOptions))?.session.worktreePath ?? null;
+    }
+    return await use({ backend: session.backend, worktree, logOpts: { ...logOptions, sessionId } });
+  } finally {
+    activeProfiles.delete(key);
+  }
+}
+
+/** Says what rewinding to the start of user turn `turn` would discard. */
+export function previewChatRewind(profile: string, sessionId: string, turn: number): Promise<ChatRewindPreview> {
+  return claimRewind(profile, sessionId, async ({ worktree, logOpts }) => {
+    const turns = foldSession(profile, logOpts).turns;
+    const index = turns.findIndex((entry) => entry.role === 'user' && entry.turn === turn);
+    if (index < 0) throw new Error('That message is not in this conversation.');
+    const checkpoint = worktree ? await turnCheckpoint(worktree, sessionId, turn) : null;
+    return {
+      turn,
+      laterMessages: turns.length - index,
+      fileChanges: worktree && checkpoint ? await changesSince(worktree, checkpoint) : null,
+      filesUnavailable: !worktree
+        ? 'This conversation works in the project checkout, not its own worktree, so its files have no checkpoints.'
+        : checkpoint ? null : 'No file checkpoint was recorded before this message.'
+    };
+  });
+}
+
+function rewindNotice(backend: string): string {
+  let adapter: ManagerAdapter | null = null;
+  try { adapter = resolveAdapter(backend); } catch { /* unknown backend: generic text */ }
+  const name = adapter?.displayName ?? backend;
+  // An adapter that holds a live session can release it; the others replay
+  // the transcript into a fresh process on every turn.
+  const context = adapter?.releaseConversation
+    ? `${name} cannot resume from an earlier point, so its session was closed. Your next message starts a new ${name} session seeded with the conversation up to here.`
+    : `${name} rebuilds its context from the transcript on every turn, so its next turn sees only the conversation up to here.`;
+  return `${context} Project memory already captured from the removed messages is kept.`;
+}
+
+/** Rewinds a session to the start of user turn `turn`: the conversation
+ * always, the worktree files too when `files` is set. Both can be undone
+ * until the next message is sent. */
+export function rewindChatSession(profile: string, sessionId: string, turn: number, files: boolean): Promise<ChatRewindResult> {
+  return claimRewind(profile, sessionId, async ({ backend, worktree, logOpts }) => {
+    const prompt = loadLog(profile, logOpts).find((event) => event.type === 'user/message' && event.source === 'prompt' && event.turn === turn);
+    if (prompt?.type !== 'user/message') throw new Error('That message is not in this conversation.');
+    let filesRef: string | null = null;
+    if (files) {
+      const checkpoint = worktree ? await turnCheckpoint(worktree, sessionId, turn) : null;
+      if (!worktree || !checkpoint) throw new Error('The files cannot be rewound to this message; no checkpoint was recorded.');
+      filesRef = await restoreCheckpoint(worktree, sessionId, checkpoint);
+    }
+    rewindLog(profile, turn, filesRef, logOpts);
+    await releaseManagerConversation(chatKey(profile, sessionId));
+    updatedPublisher?.({ type: 'manager.chat.updated', requestId: `rewind-${sessionId}`, profile, sessionId });
+    return { text: prompt.text, notice: rewindNotice(backend), filesRestored: files };
+  });
+}
+
+/** Undoes the last rewind: the removed messages, and the files it replaced. */
+export function undoChatRewind(profile: string, sessionId: string): Promise<{ filesRestored: boolean }> {
+  return claimRewind(profile, sessionId, async ({ worktree, logOpts }) => {
+    const undo = readRewindUndo(profile, logOpts);
+    if (!undo) throw new Error('There is no rewind to undo. A message was sent after it.');
+    if (undo.filesRef) {
+      if (!worktree) throw new Error('The session worktree is unavailable, so the files cannot be restored.');
+      await restoreCheckpoint(worktree, sessionId, undo.filesRef);
+    }
+    restoreRewoundLog(profile, undo, logOpts);
+    await releaseManagerConversation(chatKey(profile, sessionId));
+    updatedPublisher?.({ type: 'manager.chat.updated', requestId: `rewind-undo-${sessionId}`, profile, sessionId });
+    return { filesRestored: undo.filesRef !== null };
+  });
 }
 
 /** WP3 preview state for one session (null when none). */
@@ -1141,6 +1239,10 @@ export function sendManagerChatMessage(
     const existing = loadLog(profile, sessionOpts);
     const history = deriveModelHistory(existing);
     const turnNo = existing.reduce((highest, event) => Math.max(highest, event.turn), 0) + 1;
+    if (sessionId && sessionId !== 'default') discardRewindUndo(profile, sessionOpts);
+    // A failed checkpoint only disables files rewind to this turn.
+    if (sessionContext.worktree) await recordTurnCheckpoint(sessionContext.worktree, sessionId!, turnNo)
+      .catch((error) => console.error(`[managerChat] checkpoint before turn ${turnNo} failed for ${key}: ${errorMessage(error)}`));
     const now = Date.now();
     const compaction = isCompactionCommand(message);
     let resolveCancel!: () => void;
