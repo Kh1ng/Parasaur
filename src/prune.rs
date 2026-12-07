@@ -227,7 +227,8 @@ fn prune_profile(
 ) -> Result<()> {
     // CLI --older-than overrides the per-profile retention window.
     let retention = older_than_days.unwrap_or_else(|| profile.effective_prune_older_than_days());
-    let cutoff = SystemTime::from(crate::clock::now_utc())
+    // host-clock: the cutoff is compared with real filesystem modification times.
+    let cutoff = SystemTime::now()
         .checked_sub(Duration::from_secs(retention.saturating_mul(86_400)))
         .unwrap_or(SystemTime::UNIX_EPOCH);
     if announce {

@@ -92,12 +92,14 @@ fn token_from_file(directory: &Path, now: OffsetDateTime) -> Result<String> {
 }
 
 pub fn refresh() -> Result<Vec<QuotaObservationRecord>> {
-    let token = native_access_token(crate::clock::now_utc())?;
+    // host-clock: Claude OAuth expiry is issued in real time by the credential provider.
+    let token = native_access_token(OffsetDateTime::now_utc())?;
     refresh_token(&token)
 }
 
 pub(crate) fn refresh_directory(directory: &Path) -> Result<Vec<QuotaObservationRecord>> {
-    let token = token_from_directory(Some(directory), crate::clock::now_utc())?;
+    // host-clock: Claude OAuth expiry is issued in real time by the credential provider.
+    let token = token_from_directory(Some(directory), OffsetDateTime::now_utc())?;
     refresh_token(&token)
 }
 

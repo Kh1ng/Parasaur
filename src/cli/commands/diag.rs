@@ -48,7 +48,7 @@ pub fn run(args: DiagArgs) -> Result<()> {
     let out = out.unwrap_or_else(|| {
         format!(
             "parasaur-diagnostics-{}.json.gz",
-            // Diagnostic filenames identify collection time, independent of test-clock overrides.
+            // host-clock: diagnostic filenames identify collection time, independent of test overrides.
             chrono::Utc::now().format("%Y-%m-%dT%H-%M-%SZ")
         )
     });

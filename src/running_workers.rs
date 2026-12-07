@@ -83,7 +83,7 @@ fn owner_is_gone(pid: u32) -> bool {
 pub(crate) fn heartbeat(session: &Path) {
     let path = session.join("running-worker.json");
     if let Ok(file) = fs::OpenOptions::new().write(true).open(&path) {
-        // Host filesystem mtime is the heartbeat consumed by other processes.
+        // host-clock: other processes read this heartbeat from the filesystem mtime.
         let _ = file.set_modified(std::time::SystemTime::now());
     }
     let Ok(bytes) = fs::read(&path) else { return };
@@ -98,7 +98,7 @@ pub(crate) fn heartbeat(session: &Path) {
     if let Ok(bytes) = serde_json::to_vec(&record) {
         if fs::write(&temporary, bytes).is_ok() && fs::rename(temporary, &path).is_ok() {
             if let Ok(file) = fs::OpenOptions::new().write(true).open(path) {
-                // Host filesystem mtime is the heartbeat consumed by other processes.
+                // host-clock: other processes read this heartbeat from the filesystem mtime.
                 let _ = file.set_modified(std::time::SystemTime::now());
             }
         }

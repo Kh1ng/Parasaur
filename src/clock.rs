@@ -3,20 +3,6 @@
 //! `PARASAUR_TEST_NOW` is process-local. Child processes receive it only when a
 //! harness explicitly adds it to their command environment.
 //!
-//! Remaining direct host-clock reads, excluding test fixtures, are intentional
-//! and annotated at their call sites:
-//! - `src/candidates.rs:77`
-//! - `src/cli/commands/diag.rs:52`
-//! - `src/ledger/jsonl.rs:409`
-//! - `src/manager/codex.rs:646`
-//! - `src/runner/backends/opencode.rs:61`
-//! - `src/runner/backends/vibe.rs:33`
-//! - `src/runner/review_usage.rs:82`
-//! - `src/runner/review_usage.rs:87`
-//! - `src/running_workers.rs:87`
-//! - `src/running_workers.rs:102`
-//! - `src/server.rs:92`
-
 use std::sync::OnceLock;
 #[cfg(test)]
 use std::sync::{Arc, Condvar, Mutex};
@@ -54,7 +40,10 @@ pub fn init() {
 
 /// Return the configured test instant, or the current UTC time in production.
 pub fn now_utc() -> OffsetDateTime {
-    override_now().unwrap_or_else(OffsetDateTime::now_utc)
+    override_now().unwrap_or_else(|| {
+        // host-clock: production fallback when no test clock override is configured.
+        OffsetDateTime::now_utc()
+    })
 }
 
 /// Return the same instant as a Chrono UTC value for legacy claim metadata.
