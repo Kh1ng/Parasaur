@@ -12,10 +12,9 @@ import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import express from 'express';
-import rateLimit from 'express-rate-limit';
 import { authMiddleware } from '../authMiddleware.js';
 import { DeviceAccess, DEVICE_COOKIE } from '../deviceAccess.js';
-import { attachmentPrincipal, createChatAttachmentRouter } from './chatAttachmentRoutes.js';
+import { attachmentPrincipal, chatAttachmentRateLimit, createChatAttachmentRouter } from './chatAttachmentRoutes.js';
 import { CHAT_ATTACHMENT_LIMITS, listChatAttachments, loadChatAttachments } from './chatAttachments.js';
 import { createSession, setChatSessionStoreOptions } from './chatSessions.js';
 import { appendEvents } from './sessionLog.js';
@@ -43,7 +42,7 @@ async function withLimits(overrides: Partial<typeof CHAT_ATTACHMENT_LIMITS>, run
   }
 }
 
-async function withServer(handler: (server: TestServer) => Promise<void>, options: { limiter?: express.RequestHandler; defaultBackend?: string } = {}): Promise<void> {
+async function withServer(handler: (server: TestServer) => Promise<void>, options: { rateLimit?: number; defaultBackend?: string } = {}): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), 'gah-attachment-routes-'));
   setChatSessionStoreOptions({ stateDir: dir });
   const access = new DeviceAccess(join(dir, 'devices.json'));
@@ -55,12 +54,13 @@ async function withServer(handler: (server: TestServer) => Promise<void>, option
     defaultProfile: () => 'gah',
     nodeRole: 'central',
     profileExists: async (profile: string) => profile === 'gah',
-    defaultBackend: () => options.defaultBackend ?? 'claude',
-    ...(options.limiter ? { limiter: options.limiter } : {})
+    defaultBackend: () => options.defaultBackend ?? 'claude'
   });
-  // Same composition as server.ts: global auth, then the router (which
-  // mounts its own rate limiter unless the test injects one), at the same path.
-  app.use('/api/manager-chat/attachments', authMiddleware, router);
+  // Same composition as server.ts: the attachment rate limiter, the global
+  // /api auth middleware, then the router, at the same paths.
+  app.use('/api/manager-chat/attachments', chatAttachmentRateLimit(options.rateLimit));
+  app.use('/api', authMiddleware);
+  app.use('/api/manager-chat/attachments', router);
   await createSession({ profile: 'gah', profileInfo: { repo_id: 'r', local_path: dir, worktree_base: '' }, backend: 'agy', sessionId: 'agy-chat', worktree: false }, { stateDir: dir });
   const server = app.listen(0);
   await new Promise<void>((resolve) => server.once('listening', resolve));
@@ -212,15 +212,16 @@ test('DELETE discards an unsent upload; the access matrix binds it to the upload
   });
 });
 
-test('the router mounts its own rate limiter', async () => {
+test('every attachment route, DELETE included, is rate-limited ahead of auth', async () => {
   await withServer(async ({ base }) => {
     const send = () => post(base, '?profile=gah&sessionId=default&name=a.txt', 'x');
     assert.equal((await send()).status, 201);
-    assert.equal((await send()).status, 201);
+    assert.equal((await del(base, '/0000000000000000', '?profile=gah&sessionId=default')).status, 404);
     assert.equal((await send()).status, 429);
-  }, {
-    limiter: rateLimit({ windowMs: 60_000, limit: 2, validate: false, message: { error: 'rate_limited', message: 'Too many attachment uploads. Retry in a minute.' } })
-  });
+    assert.equal((await del(base, '/0000000000000000', '?profile=gah&sessionId=default')).status, 429);
+    // The limiter runs before auth: a bad credential gets 429, not 401.
+    assert.equal((await post(base, '?profile=gah&sessionId=default&name=a.txt', 'x', { Cookie: `${DEVICE_COOKIE}=bogus` })).status, 429);
+  }, { rateLimit: 2 });
 });
 
 test('attachmentPrincipal maps the middleware principal and fails closed on anything else', () => {

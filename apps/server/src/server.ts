@@ -165,7 +165,7 @@ import {
   skillBindingSummary
 } from './skillBank.js';
 import { readLog as readManagerChatLog } from './managerChat/sessionLog.js';
-import { createChatAttachmentRouter } from './managerChat/chatAttachmentRoutes.js';
+import { chatAttachmentRateLimit, createChatAttachmentRouter } from './managerChat/chatAttachmentRoutes.js';
 import {
   getPendingCommits,
   readAdminUpdateState,
@@ -464,6 +464,9 @@ export function createServer(
     };
     if (configDeps.activityFeed?.record(event)) sessionStore.broadcast({ type: 'activity.event', event });
   }));
+  // Attachment uploads and discards write files: rate-limited per client
+  // before auth, so a flood is refused before it costs an auth check.
+  app.use('/api/manager-chat/attachments', chatAttachmentRateLimit());
   // All API reads and mutations share one boundary, including future routes.
   // Direct same-origin loopback access remains local; /health stays public.
   app.use('/api', authMiddleware);
@@ -2382,9 +2385,9 @@ export function createServer(
   });
 
   // Chat attachment uploads (manager chat): one file per request, raw
-  // octet-stream body (see chatAttachmentRoutes.ts). The router mounts its
-  // own rate limiter and its own worker-role refusal; this sits behind the
-  // global /api auth middleware like every other manager-chat route.
+  // octet-stream body (see chatAttachmentRoutes.ts). Rate-limited by the
+  // chatAttachmentRateLimit mount above, then the global /api auth
+  // middleware; the router adds its own worker-role refusal.
   app.use('/api/manager-chat/attachments', createChatAttachmentRouter({
     defaultProfile,
     nodeRole: node.role === 'worker' ? 'worker' : 'central',

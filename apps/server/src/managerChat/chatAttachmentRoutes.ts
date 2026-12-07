@@ -5,8 +5,8 @@
  * request body (no multipart parsing, no new dependency), the file name and
  * session arrive as query parameters, and the response is the stored public
  * descriptor (never a node-local path) the client echoes back in
- * manager.chat.send. The factory mounts its own rate limiter and the mount
- * in server.ts sits behind the global /api auth middleware.
+ * manager.chat.send. server.ts mounts chatAttachmentRateLimit() on this
+ * path before the global /api auth middleware, and this router after it.
  *
  * Order of checks: destination first (node role, profile, session, name),
  * then the body is streamed to a temporary file under a byte cut-off and a
@@ -56,8 +56,19 @@ interface ChatAttachmentRouterDeps {
   profileExists: (profile: string) => Promise<boolean>;
   /** The backend serving a profile's default conversation. */
   defaultBackend: (profile: string) => string;
-  /** Overridable limiter for tests; the default buckets uploads per client. */
-  limiter?: RequestHandler;
+}
+
+/** The attachment routes' rate limiter, per client. server.ts mounts it on
+ * the attachment path ahead of the global /api auth middleware, so every
+ * attachment request (POST and DELETE) is limited before auth runs. */
+export function chatAttachmentRateLimit(limit = 120): RequestHandler {
+  return rateLimit({
+    windowMs: 60_000,
+    limit,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'rate_limited', message: 'Too many attachment uploads. Retry in a minute.' }
+  });
 }
 
 /** Streams the request body to a file, enforcing the byte cut-off and the
@@ -91,13 +102,6 @@ async function streamBodyToFile(req: express.Request, path: string, maxBytes: nu
 
 export function createChatAttachmentRouter(deps: ChatAttachmentRouterDeps): express.Router {
   const router = express.Router();
-  router.use(deps.limiter ?? rateLimit({
-    windowMs: 60_000,
-    limit: 120,
-    standardHeaders: true,
-    legacyHeaders: false,
-    message: { error: 'rate_limited', message: 'Too many attachment uploads. Retry in a minute.' }
-  }));
   router.use((_req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); });
 
   const respondWithAttachmentError = (res: express.Response, error: unknown): void => {
