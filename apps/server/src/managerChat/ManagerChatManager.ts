@@ -66,7 +66,7 @@ import { resolveChatProject } from '../projectCatalog.js';
 import { createWorkspace, getSession, sessionBranchName, storeSession } from './chatSessions.js';
 import type { ManagerAdapter } from './registry.js';
 import { resolveMcpServers } from './mcpServers.js';
-import { redactManagedSecrets, redactPermission, redactTurnStreams } from './redactText.js';
+import { redactTurnStreams } from './redactText.js';
 import { chatTitleInput, helperFallback, recordHelperUsage, runHelperTask, type HelperTaskResult } from './helperTasks.js';
 
 // Serializes turns per profile -- without this, two concurrent messages for
@@ -219,8 +219,20 @@ interface ActiveTurn {
   /** In-flight previewProxy.set promises (WP3), awaited before the turn
    * resolves so a clear() racing a pending set can't leak a listener. */
   previewSets: Promise<unknown>[];
+  /** The running attempt was given managed MCP servers: only the owner may
+   * steer it or answer its permission requests. */
+  managedMcp?: boolean;
 }
 const activeTurns = new Map<string, ActiveTurn>();
+
+/** A turn given managed MCP servers runs with the owner's tool credentials:
+ * only the owner may steer it or approve its permission requests. Anyone
+ * who may answer can still decline, which never uses a tool. */
+export function assertManagedTurnCaller(turn: { managedMcp?: boolean }, caller: { owner: boolean }, optionId?: string): void {
+  if (turn.managedMcp && !caller.owner && optionId !== 'cancelled') {
+    throw new Error('Only the owner can steer or answer a turn that uses managed MCP servers.');
+  }
+}
 
 const CANCEL_SETTLE_TIMEOUT_MS = 8_000;
 /** Nobody answers a permission prompt within this window -> cancel the
@@ -802,6 +814,7 @@ export async function runTurn(
         // Agent output is scrubbed of managed MCP secrets here, before it is
         // streamed, journaled or stored, whether the agent ran locally or on a worker.
         const redacted = redactTurnStreams({ onChunk, onToolResult, onToolCall });
+        active.managedMcp = mcp.servers.length > 0;
         const r = await adapter.runTurn({ key: context.key, profile }, {
           prompt: attemptPrompt,
           history,
@@ -813,7 +826,7 @@ export async function runTurn(
           mcpServers: mcp.servers,
           mcpSecrets: mcp.secrets,
           requestPermission: (unredacted) => new Promise<string>((resolve, reject) => {
-            const request = redactPermission(unredacted);
+            const request = redacted.permission(unredacted);
             // One live permission at a time per turn: the backend blocks
             // until the human answers, the turn is cancelled, or the
             // timeout cancels fail-closed.
@@ -885,10 +898,7 @@ export async function runTurn(
               }
             });
           })
-        }).catch((error: unknown) => {
-          if (error instanceof Error) error.message = redactManagedSecrets(error.message);
-          throw error;
-        });
+        }).catch((error: unknown) => redacted.fail(error));
         return redacted.finish(r);
       };
       const nodeId = context.route?.nodeId ?? localChatNodeId();
@@ -978,11 +988,13 @@ export async function cancelManagerChatTurn(profile: string, sessionId?: string)
 export async function steerManagerChatTurn(
   profile: string,
   message: string,
-  sessionId?: string
+  sessionId?: string,
+  caller: { owner: boolean } = { owner: false }
 ): Promise<{ outcome: 'injected' }> {
   const key = chatKey(profile, sessionId);
   const active = activeTurns.get(key);
   if (!active) throw new Error('No turn is in flight for this conversation.');
+  assertManagedTurnCaller(active, caller);
 
   const result = await (active.adapter ?? resolveAdapter(active.backend)).steerTurn(key, message);
   const sessionOpts = sessionId && sessionId !== 'default' ? { ...logOptions, sessionId } : logOptions;
@@ -1004,10 +1016,12 @@ export async function respondManagerChatPermission(
   profile: string,
   sessionId: string | undefined,
   permissionId: string,
-  optionId: string
+  optionId: string,
+  caller: { owner: boolean } = { owner: false }
 ): Promise<boolean> {
   const active = activeTurns.get(chatKey(profile, sessionId));
   if (!active || active.pendingPermission?.permissionId !== permissionId) return false;
+  assertManagedTurnCaller(active, caller, optionId);
   const logOpts = sessionId && sessionId !== 'default' ? { ...logOptions, sessionId } : logOptions;
   appendEvents(profile, [{
     type: 'permission/decision',

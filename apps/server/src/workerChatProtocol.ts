@@ -74,7 +74,8 @@ type WorkerChatReply = import('./gahCli.js').SubscriptionRoute[] | import('./gah
   | { branch: string; commit: string }
   | { success: true }
   | { accounts: import('@git-agent-harness/contracts').ChatAccountInfo[] }
-  | { version: string | null };
+  | { version: string | null }
+  | { mcp: number };
 const timestamp = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 const optionalString = (value: unknown): value is string | undefined => value === undefined || typeof value === 'string';
 
@@ -82,6 +83,10 @@ const optionalString = (value: unknown): value is string | undefined => value ==
  * Project only the action's response fields before central stores or renders them. */
 export function parseWorkerChatReply(value: unknown, request: Record<string, unknown>): WorkerChatReply {
   const invalid = () => new Error('Worker returned an invalid chat response.');
+  if (request.action === 'capabilities') {
+    if (!object(value) || !(value.mcp === undefined || (typeof value.mcp === 'number' && Number.isSafeInteger(value.mcp)))) throw invalid();
+    return { mcp: typeof value.mcp === 'number' ? value.mcp : 0 };
+  }
   if (request.action === 'accounts') {
     if (!object(value) || !Array.isArray(value.accounts) || value.accounts.length > 128) throw invalid();
     const seen = new Set<string>();

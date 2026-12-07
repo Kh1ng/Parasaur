@@ -313,7 +313,7 @@ export function McpServersSettingsSection({ configuredProfiles }: { configuredPr
       )}
 
       <h4 className="mb-1 mt-4 text-xs font-semibold text-primary">Detected in your agents</h4>
-      <p className="mb-2 text-xs text-muted">Read-only. Servers in each agent&rsquo;s own configuration on central&rsquo;s machine. Import copies the definition you see here, saved disabled, without changing the agent&rsquo;s file.</p>
+      <p className="mb-2 text-xs text-muted">Read-only. Servers in each agent&rsquo;s default configuration on central&rsquo;s machine (not per-account instance folders). Import copies the definition you see here, saved disabled, without changing the agent&rsquo;s file. Arguments of 8 or more characters, header values, URL query values and credential-like variables import as secret (shown as •••).</p>
       {detected === null ? (
         <p className="text-xs text-muted">Detection is unavailable.</p>
       ) : (
@@ -326,6 +326,7 @@ export function McpServersSettingsSection({ configuredProfiles }: { configuredPr
                   <div className="min-w-0">
                     <span className="font-medium text-primary">{server.name}</span> <span className="text-muted">· {BACKEND_LABELS[server.agent]}{server.enabled ? '' : ' · disabled there'}</span>
                     <code className="mt-1 block break-all font-mono text-muted">{summary(server.transport)}</code>
+                    {server.transport.type === 'stdio' && server.transport.cwd && <p className="mt-1 break-all text-muted">Working directory: {server.transport.cwd}</p>}
                     {valueNames(server.transport).length > 0 && <p className="mt-1 break-all text-muted">{valueNames(server.transport).join(' · ')}</p>}
                     {server.notes.map(note => <p key={note} className="mt-1 text-serious">{note}</p>)}
                   </div>

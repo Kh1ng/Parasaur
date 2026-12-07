@@ -24,7 +24,7 @@ import type { ChatTranscriptTurn, ChatUsage } from '@git-agent-harness/contracts
 import type { PermissionAsk } from './permissionPolicy.js';
 import { agentChildEnv } from './childEnv.js';
 import { terminateProcessTree } from '../gahCli.js';
-import { createSecretStreamRedactor, redactManagedSecrets } from './redactText.js';
+import { createSecretStreamRedactor, leaseManagedSecrets, redactManagedSecrets } from './redactText.js';
 
 export interface ManagerCommandInfo {
   name: string;
@@ -128,7 +128,7 @@ class AcpClient implements acp.Client {
       kind: tool.kind ?? null,
       rawInput: tool.rawInput
     });
-    console.log(`[managerChat] ${this.label} permission "${title}" -> ${chosen}`);
+    console.log(`[managerChat] ${this.label} permission "${redactManagedSecrets(title)}" -> ${chosen}`);
     if (chosen === 'cancelled') {
       return { outcome: { outcome: 'cancelled' } };
     }
@@ -262,6 +262,10 @@ interface ProfileConnection {
   bundledRuntime: boolean | undefined;
   /** Managed MCP servers for this conversation's sessions (see mcpServers.ts). */
   mcpServers: acp.McpServer[];
+  /** The GAH profile, so a worker can retire only that project's idle agents. */
+  profile: string;
+  /** Set when the store changed during a prompt: retire once it settles. */
+  retireAfterPrompt: boolean;
   /** The agent's initialize response advertised HTTP MCP transport. */
   mcpHttp: boolean;
   models: ManagerModelInfo[];
@@ -290,8 +294,10 @@ export function historyDelta(
   known: ChatTranscriptTurn[],
   current: ChatTranscriptTurn[]
 ): ChatTranscriptTurn[] | null {
+  // Central stores replies with managed secrets redacted; compare that form.
   const matches = known.every(
-    (turn, index) => turn.role === current[index]?.role && turn.text === current[index]?.text
+    (turn, index) => turn.role === current[index]?.role
+      && current[index] !== undefined && redactManagedSecrets(turn.text) === redactManagedSecrets(current[index].text)
   );
   return matches ? current.slice(known.length) : null;
 }
@@ -505,12 +511,13 @@ export function createAcpBackend(
     state.client.sessionCostUsd = 0;
     state.client.usageUpdate = null;
     state.client.cumulativeUsage = null;
-    const mcpServers = state.mcpServers.filter((server) => !('type' in server) || (server.type === 'http' && state.mcpHttp));
-    if (mcpServers.length < state.mcpServers.length) {
-      const skipped = state.mcpServers.filter((server) => !mcpServers.includes(server)).map((server) => server.name);
-      console.warn(`[mcp] ${label} does not advertise HTTP MCP; this session did not receive ${skipped.join(', ')}.`);
+    // Never run without a server the owner configured: a worker acknowledges
+    // the list only after this session accepted all of it.
+    const unsupported = state.mcpServers.filter((server) => 'type' in server && !(server.type === 'http' && state.mcpHttp));
+    if (unsupported.length) {
+      throw new Error(`${label} does not accept HTTP MCP servers; this chat needs ${unsupported.map((server) => server.name).join(', ')}. Disable them for this backend's projects or use another backend.`);
     }
-    const session = await state.connection.newSession({ cwd: state.cwd, mcpServers });
+    const session = await state.connection.newSession({ cwd: state.cwd, mcpServers: state.mcpServers });
     state.sessionId = session.sessionId;
     state.client.configOptions = session.configOptions ?? [];
     updateSessionConfig(state, state.client.configOptions);
@@ -526,7 +533,7 @@ export function createAcpBackend(
     }
   }
 
-  async function connect(conversation: ManagerConversation, cwd?: string, mcpServers?: acp.McpServer[]): Promise<ProfileConnection> {
+  async function connect(conversation: ManagerConversation, cwd?: string, mcpServers?: acp.McpServer[], mcpSecrets: string[] = []): Promise<ProfileConnection> {
     const { key: gahProfile } = conversation;
     const pending = starting.get(gahProfile);
     if (pending) return pending.promise;
@@ -536,13 +543,13 @@ export function createAcpBackend(
       return existing;
     }
     const controller = new AbortController();
-    const promise = startConnection(conversation, cwd, mcpServers, controller.signal);
+    const promise = startConnection(conversation, cwd, mcpServers, mcpSecrets, controller.signal);
     starting.set(gahProfile, { controller, promise });
     try { return await promise; }
     finally { if (starting.get(gahProfile)?.promise === promise) starting.delete(gahProfile); }
   }
 
-  async function startConnection(conversation: ManagerConversation, cwd: string | undefined, mcpServers: acp.McpServer[] | undefined, signal: AbortSignal): Promise<ProfileConnection> {
+  async function startConnection(conversation: ManagerConversation, cwd: string | undefined, mcpServers: acp.McpServer[] | undefined, mcpSecrets: string[], signal: AbortSignal): Promise<ProfileConnection> {
     const { key: gahProfile } = conversation;
     const workspaceEnv = await options.environment?.(conversation, signal);
     signal.throwIfAborted();
@@ -568,6 +575,8 @@ export function createAcpBackend(
       cwd: cwd ?? process.cwd(),
       bundledRuntime: spec.bundledRuntime,
       mcpServers: mcpServers ?? [],
+      profile: conversation.profile,
+      retireAfterPrompt: false,
       mcpHttp: false,
       models: [],
       currentModelId: null,
@@ -583,12 +592,16 @@ export function createAcpBackend(
       ready: Promise.resolve(),
       activePrompt: null
     };
-    const stderrLog = createSecretStreamRedactor();
+    // This process can print its servers' credentials for as long as it runs,
+    // even after the owner rotates them: keep them registered until it exits.
+    const lease = leaseManagedSecrets(mcpSecrets);
+    child.once('close', () => lease.release());
+    const stderrLog = createSecretStreamRedactor((text) => process.stderr.write(text));
     child.stderr.on('data', (chunk: Buffer | string) => {
       state.stderrTail = appendStderrTail(state.stderrTail, chunk);
-      process.stderr.write(stderrLog.push(chunk.toString()));
+      stderrLog.push(chunk.toString());
     });
-    child.stderr.on('end', () => process.stderr.write(stderrLog.flush()));
+    child.stderr.on('end', () => stderrLog.boundary());
     // A command that cannot be started (not installed, not executable) is
     // reported as an 'error' event with no 'exit'. Without a listener Node
     // rethrows it and takes the whole server down, so turn it into a failed
@@ -683,21 +696,25 @@ export function createAcpBackend(
        * thought_level control and the value differs from current. */
       reasoningEffort?: string | null;
       /** Managed MCP servers, resolved on central for this project and
-       * backend. Undefined keeps the session's current list. */
+       * backend. Absent means none: a run never inherits an earlier list. */
       mcpServers?: acp.McpServer[];
+      /** Secret values among them, registered for this agent's lifetime. */
+      mcpSecrets?: string[];
     }
   ): Promise<{ reply: string; model: string | null; usage: ChatUsage | null }> {
     const { key: gahProfile } = conversation;
-    let state = await connect(conversation, input.cwd, input.mcpServers);
+    const mcpServers = input.mcpServers ?? [];
+    const mcpSecrets = input.mcpSecrets ?? [];
+    let state = await connect(conversation, input.cwd, mcpServers, mcpSecrets);
     // ACP fixes MCP servers at session/new, and an old session's stdio servers
     // keep their credentials for as long as its agent runs. A changed list (or
     // a connection a model listing opened without one) therefore retires the
     // whole agent process tree and connects again with the new list, which is
     // recorded only by a connection whose session started. The history replay
     // below restores the conversation.
-    if (input.mcpServers && JSON.stringify(input.mcpServers) !== JSON.stringify(state.mcpServers)) {
+    if (JSON.stringify(mcpServers) !== JSON.stringify(state.mcpServers)) {
       await releaseConversation(gahProfile);
-      state = await connect(conversation, input.cwd, input.mcpServers);
+      state = await connect(conversation, input.cwd, mcpServers, mcpSecrets);
     }
     if (input.model && input.model !== state.currentModelId && state.models.some((m) => m.id === input.model)) {
       await selectModel(state, input.model);
@@ -713,7 +730,14 @@ export function createAcpBackend(
     state.client.toolCalls.clear();
     let missingHistory = historyDelta(state.knownHistory, input.history);
     if (missingHistory === null) {
-      await startSession(state, true);
+      if (state.mcpServers.length) {
+        // A second session inside the same agent would start its MCP servers
+        // again beside the first; retire the agent instead.
+        await releaseConversation(gahProfile);
+        state = await connect(conversation, input.cwd, mcpServers, mcpSecrets);
+      } else {
+        await startSession(state, true);
+      }
       state.knownHistory = [];
       missingHistory = input.history;
     }
@@ -780,7 +804,7 @@ export function createAcpBackend(
       state.knownHistory = [
         ...input.history,
         { role: 'user', text: input.prompt, timestamp: Date.now() },
-        { role: 'assistant', text: reply, timestamp: Date.now() }
+        { role: 'assistant', text: redactManagedSecrets(reply), timestamp: Date.now() }
       ];
     }
     const usage = toChatUsage(
@@ -905,10 +929,18 @@ export function createAcpBackend(
 
   /** Retire idle agents that hold managed MCP servers, e.g. after the owner
    * changes or removes one; their next turn reconnects with the new list. */
-  function releaseIdleMcpSessions(): void {
+  function releaseIdleMcpSessions(only?: { profile: string; mcpServers: acp.McpServer[]; exceptKey?: string }): void {
+    const retire = (key: string) => void releaseConversation(key)
+      .catch((error) => console.error(`[mcp] ${label} could not retire an agent: ${error instanceof Error ? error.message : String(error)}`));
     for (const [key, state] of connections) {
-      if (state.mcpServers.length === 0 || state.activePrompt) continue;
-      void releaseConversation(key).catch((error) => console.error(`[mcp] ${label} could not retire an idle agent: ${error instanceof Error ? error.message : String(error)}`));
+      if (state.mcpServers.length === 0) continue;
+      if (only && (key === only.exceptKey || state.profile !== only.profile || JSON.stringify(state.mcpServers) === JSON.stringify(only.mcpServers))) continue;
+      if (!state.activePrompt) { retire(key); continue; }
+      // A running prompt finishes, then its agent goes with the old credentials.
+      if (state.retireAfterPrompt) continue;
+      state.retireAfterPrompt = true;
+      const settled = () => setImmediate(() => { if (connections.get(key) === state && !state.activePrompt) retire(key); });
+      void state.activePrompt.then(settled, settled);
     }
   }
 

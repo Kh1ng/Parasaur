@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import express from 'express';
@@ -11,7 +11,7 @@ import type { McpDetectedServer, McpServersSummary } from '@git-agent-harness/co
 import { authMiddleware } from './authMiddleware.js';
 import { DeviceAccess, DEVICE_COOKIE } from './deviceAccess.js';
 import { mutationSafety } from './mutationSafety.js';
-import { mcpServersRouter, type Detection } from './mcpServerRoutes.js';
+import { detectAgentMcpServers, detectedView, mcpServersRouter, type Detection } from './mcpServerRoutes.js';
 import { deleteMcpServer, listMcpServers } from './managerChat/mcpServers.js';
 
 test('MCP server routes are owner-only, audited, bound to the reviewed import, and never return or log secret values', async () => {
@@ -95,4 +95,22 @@ test('MCP server routes are owner-only, audited, bound to the reviewed import, a
     if (previous === undefined) delete process.env.PARASAUR_MCP_SERVERS_PATH; else process.env.PARASAUR_MCP_SERVERS_PATH = previous;
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test('detection treats long arguments and URL query values as secret, and shows the working directory it would import', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'gah-mcp-detect-'));
+  try {
+    writeFileSync(join(home, '.claude.json'), JSON.stringify({ mcpServers: {
+      gh: { command: 'npx', args: ['-y', '--api-key=detected-arg-secret'], env: { GITHUB_TOKEN: 'detected-env-secret', DEBUG: '1' }, cwd: '/srv/gh' },
+      web: { type: 'http', url: 'https://mcp.example/mcp?key=detected-query-secret' }
+    } }));
+    const detection = await detectAgentMcpServers(home, { CLAUDE_CONFIG_DIR: home });
+    const claude = detection.servers.filter(server => server.agent === 'claude');
+    const gh = claude.find(server => server.name === 'gh')!;
+    assert.deepEqual(gh.transport.type === 'stdio' && gh.transport.args, [{ value: '-y', secret: false }, { value: '--api-key=detected-arg-secret', secret: true }]);
+    assert.deepEqual(gh.transport.type === 'stdio' && gh.transport.env.map(entry => [entry.name, entry.secret]), [['GITHUB_TOKEN', true], ['DEBUG', false]]);
+    const card = JSON.stringify(claude.map(server => detectedView(server)));
+    for (const secret of ['detected-arg-secret', 'detected-env-secret', 'detected-query-secret']) assert.ok(!card.includes(secret), secret);
+    assert.match(card, /"cwd":"\/srv\/gh"/);
+  } finally { rmSync(home, { recursive: true, force: true }); }
 });

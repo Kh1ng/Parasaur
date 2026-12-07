@@ -17,6 +17,7 @@ import { RegistryService } from './registryService.js';
 import { COORDINATOR_SCHEMA_DIGEST } from './coordinatorIdentity.js';
 import { DEVICE_COOKIE } from './deviceAccess.js';
 import type { ManagerAdapter } from './managerChat/registry.js';
+import { redactTextSecrets } from './managerChat/redactText.js';
 
 const fixture: ProfileSummary = JSON.parse(readFileSync(new URL('../tests/fixtures/gah/responses/profile-list.json', import.meta.url), 'utf8'))[0];
 const servers: McpServer[] = [{ name: 'files', command: 'mcp-files', args: ['--root', '/w'], env: [{ name: 'FILES_TOKEN', value: 'worker-fixture-secret' }] }];
@@ -41,7 +42,12 @@ test('a worker takes managed MCP servers only from central\'s credential, for it
   const received: (McpServer[] | undefined)[] = [];
   const adapter = {
     id: 'claude', displayName: 'Claude', implemented: true,
-    async runTurn(_conversation, input) { received.push(input.mcpServers); return { reply: 'ok', model: null, usage: null }; },
+    async runTurn(_conversation, input) {
+      received.push(input.mcpServers);
+      // Echo the managed secret split across chunks, as an agent's tool output might.
+      if (input.mcpServers?.length) { input.onChunk('token worker-fix'); input.onChunk('ture-secret here'); input.onToolResult('shell', 'FILES_TOKEN=worker-fixture-secret'); }
+      return { reply: input.mcpServers?.length ? 'reply worker-fixture-secret' : 'ok', model: null, usage: null };
+    },
     listCommands: async () => [], setModel: async () => {}, setReasoningEffort: async () => {}, cancelTurn: async () => {},
     steerTurn: async () => ({ outcome: 'injected' as const }),
     listModels: async () => ({ models: [], currentModelId: null, reasoningEfforts: [], currentReasoningEffortId: null, contextUsage: null })
@@ -49,7 +55,8 @@ test('a worker takes managed MCP servers only from central\'s credential, for it
   const node = { role: 'worker' as const, central_url: 'https://central.test' };
   const app = express();
   app.use(express.json({ limit: '2mb' }), rateLimit({ windowMs: 60_000, limit: 500, validate: false }), authMiddleware, workerRouteGuard(node));
-  app.use('/api/worker-chat', createWorkerChatRouter({ node, nodeId: 'worker', profiles: async () => [{ ...fixture, name: 'demo', local_path: root }], adapter: () => adapter, sessions: { stateDir: join(root, 'state') } }));
+  const retired: unknown[] = [];
+  app.use('/api/worker-chat', createWorkerChatRouter({ node, nodeId: 'worker', profiles: async () => [{ ...fixture, name: 'demo', local_path: root }], adapter: () => adapter, sessions: { stateDir: join(root, 'state') }, retireStaleMcp: only => retired.push(only) }));
   const url = await listen(app, opened);
   const turn = (extra: Record<string, unknown>, headers: Record<string, string> = {}) => fetch(`${url}/api/worker-chat`, {
     method: 'POST', headers: { 'Content-Type': 'application/json', ...headers },
@@ -58,23 +65,35 @@ test('a worker takes managed MCP servers only from central\'s credential, for it
   });
   const central = { Authorization: 'Bearer worker-mcp-test-token' };
 
-  // A local process (no credential) cannot hand this worker a command to run.
+  // A local process (no credential) cannot hand this worker a command to run,
+  // nor change what it redacts: the credential is checked before parsing.
   assert.equal((await turn({ mcpServers: servers, mcpSecrets: [] })).status, 403);
-  // It may still run an ordinary turn, which carries an empty list.
-  const plain = await turn({ mcpServers: [], mcpSecrets: [] });
-  assert.equal(plain.status, 200);
-  await plain.text();
+  assert.equal((await turn({ mcpServers: [], mcpSecrets: ['local-registered-value'] })).status, 403);
+  assert.equal(redactTextSecrets('local-registered-value'), 'local-registered-value');
+  // It may still run an ordinary turn; the adapter is told explicitly that there are no servers.
+  for (const extra of [{ mcpServers: [], mcpSecrets: [] }, {}]) {
+    const plain = await turn(extra);
+    assert.equal(plain.status, 200);
+    await plain.text();
+    assert.deepEqual(received.at(-1), []);
+  }
   // Wrong credential, a paired-device cookie (no device access on a worker), another node.
   assert.equal((await turn({ mcpServers: servers, mcpSecrets: [] }, { Authorization: 'Bearer wrong' })).status, 401);
   assert.equal((await turn({ mcpServers: servers, mcpSecrets: [] }, { Cookie: `${DEVICE_COOKIE}=device-token`, Origin: url })).status, 401);
   assert.equal((await turn({ nodeId: 'other', mcpServers: servers, mcpSecrets: [] }, central)).status, 409);
   // Arguments central would refuse are refused here too.
   assert.equal((await turn({ mcpServers: [{ ...servers[0], args: ['line\nbreak'] }], mcpSecrets: [] }, central)).status, 400);
+  assert.equal((await turn({ mcpServers: [servers[0], servers[0]], mcpSecrets: [] }, central)).status, 400);
   // Central's credential: applied, and acknowledged before any output.
   const accepted = await turn({ mcpServers: servers, mcpSecrets: ['worker-fixture-secret'] }, central);
   assert.equal(accepted.status, 200);
-  const events = (await accepted.text()).trim().split('\n').map(line => JSON.parse(line));
+  const raw = await accepted.text();
+  const events = raw.trim().split('\n').map(line => JSON.parse(line));
   assert.deepEqual(events[0], { type: 'mcp', count: 1 });
+  // Redacted on the worker, before anything leaves it.
+  assert.ok(!raw.includes('worker-fixture-secret'), raw);
+  assert.equal(events.filter(event => event.type === 'chunk').map(event => event.text).join(''), 'token [REDACTED:MCP_SECRET] here');
+  assert.deepEqual(retired.at(-1), { profile: 'demo', mcpServers: servers, exceptKey: 'demo' });
   assert.deepEqual(received.at(-1), servers);
   assert.deepEqual(received.filter(list => list?.length), [servers], 'only the authenticated turn reached the adapter with servers');
 });
@@ -86,10 +105,14 @@ test('central stops a turn whose worker predates managed MCP servers instead of 
     for (const server of opened) { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
     rmSync(root, { recursive: true, force: true });
   });
-  // An older worker: streams a reply and never acknowledges the list.
+  // An older worker: rejects the capability query as an unknown action,
+  // and would run any turn without the servers.
   const old = express();
   old.use(express.json());
-  old.post('/api/worker-chat', (_req, res) => {
+  let runs = 0;
+  old.post('/api/worker-chat', (req, res) => {
+    if (req.body.action !== 'run') return void res.status(400).json({ error: 'Unknown worker chat action.' });
+    runs++;
     res.status(200).set({ 'Content-Type': 'application/x-ndjson' });
     res.end(`${JSON.stringify({ type: 'result', result: { reply: 'ran without tools', model: null, usage: null } })}\n`);
   });
@@ -98,6 +121,7 @@ test('central stops a turn whose worker predates managed MCP servers instead of 
   registry.registerNode({ node_id: 'old', display_name: 'Old worker', advertised_url: url, version: '0.1.0', schema_digest: COORDINATOR_SCHEMA_DIGEST, transport_mode: 'loopback', secret_ref: 'env:UNUSED', profiles: ['demo'] });
   const remote = workerChatConnection(registry, 'old', 'demo', { ...fixture, web_url: fixture.web_url }).adapter('claude');
   const input = { prompt: 'go', history: [], onChunk() {}, onToolResult() {} };
-  await assert.rejects(remote.runTurn({ key: 'k', profile: 'demo' }, { ...input, mcpServers: servers }), /Old worker did not apply this chat's MCP servers/);
+  await assert.rejects(remote.runTurn({ key: 'k', profile: 'demo' }, { ...input, mcpServers: servers }), /Old worker predates managed MCP servers/);
+  assert.equal(runs, 0, 'refused before the turn was sent');
   assert.equal((await remote.runTurn({ key: 'k', profile: 'demo' }, { ...input, mcpServers: [] })).reply, 'ran without tools');
 });

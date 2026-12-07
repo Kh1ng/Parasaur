@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -285,10 +285,11 @@ test('a managed MCP secret echoed by an agent is redacted from the stream, the r
   createWebSocketHandler(wss);
   await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
   const profile = `mcp-redaction-${Date.now()}`;
+  let ws: WebSocket | undefined;
   try {
-    const ws = await connect(`ws://127.0.0.1:${(server.address() as AddressInfo).port}`, profile);
-    const streamed: string[] = [];
-    ws.on('message', raw => { const message = JSON.parse(raw.toString()); if (message.type !== 'manager.chat.reply' && message.type !== 'manager.chat.history') streamed.push(raw.toString()); });
+    ws = await connect(`ws://127.0.0.1:${(server.address() as AddressInfo).port}`, profile);
+    const chunks: string[] = [];
+    ws.on('message', raw => { const message = JSON.parse(raw.toString()); if (message.type === 'manager.chat.chunk') chunks.push(message.text); });
     const reply = await sendChat(ws, profile, `say ${secret}`, 'echo');
     assert.equal(reply.reply, '[REDACTED:MCP_SECRET]');
     const historyPromise = nextMessage(ws, 'manager.chat.history', 'history');
@@ -297,10 +298,19 @@ test('a managed MCP secret echoed by an agent is redacted from the stream, the r
     const assistant = history.turns.filter(turn => turn.role === 'assistant').map(turn => turn.text).join('\n');
     assert.match(assistant, /\[REDACTED:MCP_SECRET\]/);
     assert.doesNotMatch(assistant, /HUSH|4242/);
-    for (const message of streamed.filter(raw => raw.includes('assistant') || raw.includes('chunk'))) assert.doesNotMatch(message, /SECRET-4242/);
-    ws.close();
-    await once(ws, 'close');
+    // The live stream, joined: a split value must not reassemble.
+    assert.ok(chunks.length > 0);
+    assert.doesNotMatch(chunks.join(''), /HUSH|4242/);
+    // The raw journal on disk, every event except the owner's own message
+    // (logged as typed and again with bound skills prepended).
+    const journal = readdirSync(join(stateDir, 'chat'), { recursive: true, encoding: 'utf8' }).filter(path => path.endsWith('.jsonl'))
+      .flatMap(path => readFileSync(join(stateDir, 'chat', path), 'utf8').trim().split('\n')).map(line => JSON.parse(line));
+    const agentEvents = journal.filter(event => event.type !== 'user/message');
+    assert.ok(agentEvents.some(event => event.type === 'assistant/chunk'), 'the journal recorded the streamed chunks');
+    assert.doesNotMatch(JSON.stringify(agentEvents), /HUSH|4242/);
   } finally {
+    // Close the socket even when an assertion failed, so a failure is reported instead of hanging.
+    ws?.terminate();
     deleteMcpServer('vault');
     wss.close();
     await new Promise<void>((done) => server.close(() => done()));

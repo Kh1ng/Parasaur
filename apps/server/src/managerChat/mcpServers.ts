@@ -16,7 +16,7 @@ import type {
 } from '@git-agent-harness/contracts';
 import { MCP_BACKENDS } from '@git-agent-harness/contracts';
 import { writeFileAtomic } from '../atomicFile.js';
-import { addManagedSecrets, MIN_MANAGED_SECRET_LENGTH, setManagedSecrets } from './redactText.js';
+import { MIN_MANAGED_SECRET_LENGTH, setManagedSecrets } from './redactText.js';
 
 interface Value { value: string; secret: boolean }
 interface NamedValue extends Value { name: string }
@@ -265,6 +265,10 @@ function acceptTransport(input: unknown, previous: Transport | undefined): Trans
     if (input.url === null) url = before?.url ?? invalid('Enter an http or https URL.');
     else if (httpUrl(input.url)) url = input.url;
     else return invalid('Enter an http or https URL without a username or password.');
+    // Query values are secrets, so each must be long enough to redact.
+    if (input.url !== null && queryValues(url).some(value => value.length < MIN_MANAGED_SECRET_LENGTH)) {
+      return invalid(`URL query values are treated as secrets and need at least ${MIN_MANAGED_SECRET_LENGTH} characters. Move a short parameter into a header.`);
+    }
     return { type: 'http', url, headers: acceptNamed(input.headers, before?.headers ?? [], before?.url === url, HEADER_NAME, 'header') };
   }
   return invalid('Choose a stdio command or an HTTP URL.');
@@ -334,7 +338,7 @@ export function resolveMcpServers(profile: string, backend: string, turn: { owne
   const none = { servers: [], secrets: [] };
   if (!turn.ownerInitiated) return none;
   if (!(MCP_BACKENDS as string[]).includes(backend)) {
-    warnOnce(`${backend} chats do not receive managed MCP servers; only Claude, Codex, Vibe and AGY do.`);
+    warnOnce(`${backend} chats do not receive managed MCP servers; only Claude, Codex and Vibe do.`);
     return none;
   }
   if (turn.link === 'unauthenticated') {
@@ -364,22 +368,27 @@ export function resolveMcpServers(profile: string, backend: string, turn: { owne
   return result;
 }
 
-/** Validate a list a worker received from central, with the same rules as
- * central's own input, and register its secret values for the worker's logs. */
-export function parseResolvedMcpServers(value: unknown, secrets: unknown): McpServer[] | undefined {
+/** Validate a list a worker received from central with the same rules as
+ * central's own input. Pure: the caller registers the secrets for the turn
+ * only after it has checked central's credential. */
+export function parseResolvedMcpServers(value: unknown, secrets: unknown): { servers: McpServer[]; secrets: string[] } | undefined {
   if (value === undefined) return undefined;
   const bad = () => new Error('Invalid MCP server list.');
   if (!Array.isArray(value) || value.length > 256) throw bad();
   if (!Array.isArray(secrets) || secrets.length > 4096 || !secrets.every(valueText)) throw bad();
   const pairs = (entries: unknown, pattern: RegExp) => {
     if (!Array.isArray(entries) || entries.length > 64) throw bad();
+    const names = new Set<string>();
     return entries.map(entry => {
-      if (!object(entry) || !entryName(entry.name, pattern) || !valueText(entry.value)) throw bad();
+      if (!object(entry) || !entryName(entry.name, pattern) || !valueText(entry.value) || names.has(entry.name)) throw bad();
+      names.add(entry.name);
       return { name: entry.name, value: entry.value };
     });
   };
+  const names = new Set<string>();
   const servers = value.map((server): McpServer => {
-    if (!object(server) || !serverName(server.name)) throw bad();
+    if (!object(server) || !serverName(server.name) || names.has(server.name)) throw bad();
+    names.add(server.name);
     if (server.type === 'http') {
       if (!httpUrl(server.url)) throw bad();
       return { type: 'http', name: server.name, url: server.url, headers: pairs(server.headers, HEADER_NAME) };
@@ -389,8 +398,7 @@ export function parseResolvedMcpServers(value: unknown, secrets: unknown): McpSe
       || !server.args.every(argument) || (cwd !== undefined && !text(cwd, 1024))) throw bad();
     return { name: server.name, command: server.command, args: server.args as string[], env: pairs(server.env, ENV_NAME), ...(cwd ? { _meta: { cwd } } : {}) };
   });
-  addManagedSecrets(secrets as string[]);
-  return servers;
+  return { servers, secrets: secrets as string[] };
 }
 
 /** Vibe's config layer reads `VIBE_MCP_SERVERS` as its mcp_servers list and

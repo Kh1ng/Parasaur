@@ -555,7 +555,7 @@ async function handleManagerChatCancel(ws: WebSocket, message: Extract<ClientMes
 
 async function handleManagerChatSteer(ws: WebSocket, message: Extract<ClientMessage, { type: 'manager.chat.steer' }>, requestId: string) {
   try {
-    const result = await steerManagerChatTurn(message.profile, message.message, message.sessionId);
+    const result = await steerManagerChatTurn(message.profile, message.message, message.sessionId, { owner: webSocketIsOwner(ws) });
     ws.send(JSON.stringify({
       type: 'manager.chat.steered',
       requestId,
@@ -591,7 +591,7 @@ async function handleManagerChatHistoryRequest(ws: WebSocket, message: Extract<C
 
 async function handleManagerChatPermissionRespond(ws: WebSocket, message: Extract<ClientMessage, { type: 'manager.chat.permission.respond' }>, requestId: string) {
   try {
-    const answered = await respondManagerChatPermission(message.profile, message.sessionId, message.permissionId, message.optionId);
+    const answered = await respondManagerChatPermission(message.profile, message.sessionId, message.permissionId, message.optionId, { owner: webSocketIsOwner(ws) });
     if (!answered) {
       ws.send(JSON.stringify(createErrorResponse(requestId, new Error('No pending permission request for this conversation.'))));
     }

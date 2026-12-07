@@ -13,6 +13,7 @@ import type { McpBackendId, McpDetectedServer, McpTransportInput, McpTransportVi
 import { requireOwner } from './authMiddleware.js';
 import type { mutationSafety } from './mutationSafety.js';
 import { agentChildEnv } from './managerChat/childEnv.js';
+import { MIN_MANAGED_SECRET_LENGTH } from './managerChat/redactText.js';
 import { CREDENTIAL_NAME, deleteMcpServer, listMcpServers, McpServerInputError, refreshMcpRedactions, saveMcpServer } from './managerChat/mcpServers.js';
 
 const run = promisify(execFile);
@@ -52,8 +53,10 @@ function normalize(agent: McpBackendId, name: string, raw: Record<string, unknow
   }
   const [command, ...prefix] = Array.isArray(entry.command) ? entry.command : [entry.command];
   if (typeof command !== 'string') return null;
+  // Arguments often carry tokens (`--api-key …`): secret by default whenever
+  // they are long enough to redact. The owner can unmark them after import.
   const args = [...prefix, ...(Array.isArray(entry.args) ? entry.args : [])].filter((arg): arg is string => typeof arg === 'string')
-    .map(value => ({ value, secret: false }));
+    .map(value => ({ value, secret: value.length >= MIN_MANAGED_SECRET_LENGTH }));
   const env = strings(entry.env).map(([key, value]) => ({ name: key, value, secret: CREDENTIAL_NAME.test(key) }));
   return { agent, name, enabled, notes, transport: { type: 'stdio', command, args, env, cwd: typeof entry.cwd === 'string' ? entry.cwd : null } };
 }
@@ -116,11 +119,12 @@ function maskedUrl(url: string): string {
   } catch { return '(not a valid URL)'; }
 }
 
-function publicView(server: DetectedWithValues): McpDetectedServer {
+/** The review card: secret values removed, query values masked. */
+export function detectedView(server: DetectedWithValues): McpDetectedServer {
   const { transport } = server;
   const named = (entries: { name: string; value: string | null; secret: boolean }[]) => entries.map(entry => ({ name: entry.name, value: entry.secret ? null : entry.value, secret: entry.secret }));
   const view: McpTransportView = transport.type === 'stdio'
-    ? { type: 'stdio', command: transport.command, args: transport.args.map(arg => ({ value: arg.value, secret: false })), env: named(transport.env), cwd: transport.cwd ?? null }
+    ? { type: 'stdio', command: transport.command, args: transport.args.map(arg => ({ value: arg.secret ? null : arg.value, secret: arg.secret })), env: named(transport.env), cwd: transport.cwd ?? null }
     : { type: 'http', url: maskedUrl(transport.url ?? ''), headers: named(transport.headers) };
   return { agent: server.agent, name: server.name, enabled: server.enabled, transport: view, notes: server.notes, digest: digestOf(server) };
 }
@@ -141,7 +145,7 @@ export function mcpServersRouter(mutation: ReturnType<typeof mutationSafety>, de
   });
   router.get('/detected', requireOwner, async (_req, res) => {
     const { servers, unavailable } = await detect();
-    return res.json({ servers: servers.map(publicView), unavailable });
+    return res.json({ servers: servers.map(detectedView), unavailable });
   });
   router.post('/', mutation('mcp_server.configure'), requireOwner, (req, res) => {
     try { saveMcpServer(req.body); return listed(res, 201); } catch (error) { return fail(res, error); }

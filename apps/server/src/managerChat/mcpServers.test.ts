@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import type { McpServerInput } from '@git-agent-harness/contracts';
 import { deleteMcpServer, listMcpServers, mcpStorePath, parseResolvedMcpServers, resolveMcpServers, saveMcpServer } from './mcpServers.js';
 import { vibeBackendSpec } from './headlessAdapter.js';
-import { createSecretStreamRedactor, redactTextSecrets, redactTurnStreams } from './redactText.js';
+import { redactTextSecrets, redactTurnStreams } from './redactText.js';
 
 function withStore(run: (dir: string) => void) {
   const dir = mkdtempSync(join(tmpdir(), 'gah-mcp-'));
@@ -15,6 +15,16 @@ function withStore(run: (dir: string) => void) {
   process.env.PARASAUR_MCP_SERVERS_PATH = join(dir, 'mcp-servers.json');
   try { run(dir); } finally {
     process.env.PARASAUR_MCP_SERVERS_PATH = join(dir, 'mcp-servers.json');
+    deleteAll();
+    if (previous === undefined) delete process.env.PARASAUR_MCP_SERVERS_PATH; else process.env.PARASAUR_MCP_SERVERS_PATH = previous;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+async function withStoreAsync(run: () => Promise<void>) {
+  const dir = mkdtempSync(join(tmpdir(), 'gah-mcp-'));
+  const previous = process.env.PARASAUR_MCP_SERVERS_PATH;
+  process.env.PARASAUR_MCP_SERVERS_PATH = join(dir, 'mcp-servers.json');
+  try { await run(); } finally {
     deleteAll();
     if (previous === undefined) delete process.env.PARASAUR_MCP_SERVERS_PATH; else process.env.PARASAUR_MCP_SERVERS_PATH = previous;
     rmSync(dir, { recursive: true, force: true });
@@ -81,6 +91,7 @@ test('per-backend mapping: AGY and unmanaged backends get nothing (one warning),
     }
   } finally { console.warn = warn; }
   assert.equal(warnings.filter(line => line.includes('hermes')).length, 1);
+  assert.ok(warnings.some(line => line.includes('only Claude, Codex and Vibe do')), 'AGY is not listed as supported');
   assert.equal(warnings.filter(line => line.includes('agy did not receive MCP server files')).length, 1);
 
   assert.deepEqual(resolveMcpServers('p', 'claude', owner).servers.map(s => s.name), ['files', 'docs']);
@@ -145,6 +156,7 @@ test('edits: null keeps a secret only for the same command or URL; URLs are http
   assert.throws(() => saveMcpServer({ name: 'workspace', enabled: true, transport: { ...keep, command: 'other-mcp' } as McpServerInput['transport'], projectOverrides: [] }, 'workspace'), /command or URL changed/);
   assert.throws(() => saveMcpServer({ name: 'n', enabled: true, transport: { ...keep, env: [{ name: 'MISSING', value: null, secret: true }] } as McpServerInput['transport'], projectOverrides: [] }), /Enter a value for MISSING/);
   assert.throws(() => saveMcpServer({ name: 'n', enabled: true, transport: files('short'), projectOverrides: [] }), /at least 8 characters/);
+  assert.throws(() => saveMcpServer({ name: 'web', enabled: true, transport: { type: 'http', url: 'https://host.example/mcp?v=1', headers: [] }, projectOverrides: [] }), /query values are treated as secrets/);
   for (const url of ['https://user:pass@host.example/mcp', 'file:///etc/passwd', 'ftp://host.example/mcp']) {
     assert.throws(() => saveMcpServer({ name: 'web', enabled: true, transport: { type: 'http', url, headers: [] }, projectOverrides: [] }), /http or https URL/);
   }
@@ -166,26 +178,62 @@ test('redaction: only marked secrets and URL query values, rebuilt on every chan
   assert.equal(redactTextSecrets('files-secret-1'), 'files-secret-1', 'a removed secret is no longer in the set');
 }));
 
-test('chat streams: secrets are replaced in chunks (even split across chunks), tool output, tool calls and the reply', () => withStore(() => {
+const tool = (text: string) => ({ toolCallId: 'call-1', name: text, title: text, kind: text, summary: text, locations: [text] });
+
+test('chat streams: secrets are replaced in chunks (even split), tool output, every tool and permission display field, and the reply', () => withStore(() => {
   saveMcpServer({ name: 'files', enabled: true, transport: files(), projectOverrides: [] });
   const emitted: string[] = [];
   const tools: string[] = [];
   const turn = redactTurnStreams({
     onChunk: text => emitted.push(text),
     onToolResult: (name, text) => tools.push(`${name}:${text}`),
-    onToolCall: tool => tools.push(`${tool.title}|${tool.summary}|${tool.locations.join(',')}`)
+    onToolCall: (call: ReturnType<typeof tool>) => tools.push(JSON.stringify(call))
   });
   for (const chunk of ['token is fil', 'es-sec', 'ret-1 and ', 'short abc ', 'end files-secret-1']) turn.streams.onChunk(chunk);
-  turn.streams.onToolResult('shell', 'FILES_TOKEN=files-secret-1');
-  turn.streams.onToolCall?.({ title: 'echo files-secret-1', summary: 'files-secret-1', locations: ['/tmp/files-secret-1'] });
+  turn.streams.onToolResult('files-secret-1', 'FILES_TOKEN=files-secret-1');
+  turn.streams.onToolCall?.(tool('echo files-secret-1'));
+  const permission = turn.permission({ title: 'run files-secret-1?', locations: ['/tmp/files-secret-1'], options: [{ optionId: 'allow', name: 'Allow files-secret-1', kind: 'allow_once' }] });
   const result = turn.finish({ reply: 'reply files-secret-1', model: null });
-  const stream = emitted.join('');
-  assert.equal(stream, 'token is [REDACTED:MCP_SECRET] and short abc end [REDACTED:MCP_SECRET]');
+  assert.equal(emitted.join(''), 'token is [REDACTED:MCP_SECRET] and short abc end [REDACTED:MCP_SECRET]');
   assert.ok(emitted.every(chunk => !chunk.includes('files-secret')), 'no emitted chunk carries a prefix of the secret alone');
-  assert.ok(tools.every(line => !line.includes('files-secret-1')));
+  assert.ok(tools.every(line => !line.includes('files-secret-1')), tools.join('\n'));
+  assert.match(tools[1], /"toolCallId":"call-1"/, 'protocol ids are left alone');
+  assert.ok(!JSON.stringify(permission).includes('files-secret-1'));
+  assert.equal(permission.options[0].optionId, 'allow');
   assert.equal(result.reply, 'reply [REDACTED:MCP_SECRET]');
-  const stream2 = createSecretStreamRedactor();
-  assert.equal(stream2.push('no secret here'), 'no secret here');
+}));
+
+test('rotation: a turn keeps redacting the value it started with until it ends, even after the store drops it', () => withStore(() => {
+  saveMcpServer({ name: 'files', enabled: true, transport: files('old-secret-value'), projectOverrides: [] });
+  const emitted: string[] = [];
+  const turn = redactTurnStreams({ onChunk: text => emitted.push(text), onToolResult: () => {} });
+  turn.streams.onChunk('first ');
+  // The owner rotates the credential while the turn is still running.
+  saveMcpServer({ name: 'files', enabled: true, transport: files('new-secret-value'), projectOverrides: [] }, 'files');
+  turn.streams.onChunk('old-secret-value then ');
+  assert.equal(redactTextSecrets('old-secret-value'), '[REDACTED:MCP_SECRET]', 'still registered while a turn that knew it runs');
+  turn.finish({ reply: '' });
+  assert.equal(emitted.join(''), 'first [REDACTED:MCP_SECRET] then ');
+  assert.equal(redactTextSecrets('old-secret-value'), 'old-secret-value', 'released once no live turn could print it');
+  assert.equal(redactTextSecrets('new-secret-value'), '[REDACTED:MCP_SECRET]');
+}));
+
+test('held text keeps event order, is masked at a boundary or deadline, and the rest of that secret is still dropped', async () => withStoreAsync(async () => {
+  saveMcpServer({ name: 'files', enabled: true, transport: files(), projectOverrides: [] });
+  const events: string[] = [];
+  const turn = redactTurnStreams({ onChunk: text => events.push(`text:${text}`), onToolResult: (_name, text) => events.push(`tool:${text}`) });
+  turn.streams.onChunk('before files-sec');
+  turn.streams.onToolResult('shell', 'done');
+  turn.streams.onChunk('ret-1 after');
+  assert.deepEqual(events, ['text:before ', 'text:[REDACTED:MCP_SECRET]', 'tool:done', 'text: after']);
+  // A held tail with nothing after it is released (masked) within the deadline.
+  turn.streams.onChunk(' and file');
+  await new Promise(resolve => setTimeout(resolve, 400));
+  assert.equal(events.at(-1), 'text:[REDACTED:MCP_SECRET]');
+  // A failed turn settles its held tail too.
+  turn.streams.onChunk(' x files-');
+  assert.throws(() => turn.fail(new Error('boom files-secret-1')), /boom \[REDACTED:MCP_SECRET\]/);
+  assert.equal(events.at(-1), 'text:[REDACTED:MCP_SECRET]');
 }));
 
 test('a malformed store entry is skipped with one warning; the rest still resolve', () => withStore(dir => {
@@ -202,17 +250,29 @@ test('a malformed store entry is skipped with one warning; the rest still resolv
   assert.equal(warnings.filter(line => line.includes('malformed')).length, 1);
 }));
 
-test('a worker accepts only lists valid under central\'s own rules', () => {
+test('a worker accepts only lists valid under central\'s own rules, and parsing registers nothing', () => {
   assert.equal(parseResolvedMcpServers(undefined, []), undefined);
   assert.deepEqual(parseResolvedMcpServers([{ name: 'a', command: 'x', args: ['-v'], env: [{ name: 'K', value: 'worker-secret-1' }] }], ['worker-secret-1']),
-    [{ name: 'a', command: 'x', args: ['-v'], env: [{ name: 'K', value: 'worker-secret-1' }] }]);
-  assert.equal(redactTextSecrets('worker-secret-1'), '[REDACTED:MCP_SECRET]');
+    { servers: [{ name: 'a', command: 'x', args: ['-v'], env: [{ name: 'K', value: 'worker-secret-1' }] }], secrets: ['worker-secret-1'] });
+  assert.equal(redactTextSecrets('worker-secret-1'), 'worker-secret-1', 'validation alone never changes redaction state');
   for (const bad of [
     [{ type: 'http', name: 'a', url: 'file:///etc/passwd', headers: [] }],
     [{ type: 'http', name: 'a', url: 'https://u:p@h.example/', headers: [] }],
     [{ name: '../a', command: 'x', args: [], env: [] }],
     [{ name: '__proto__', command: 'x', args: [], env: [] }],
     [{ name: 'a', command: 'x', args: ['line\nbreak'], env: [] }],
-    [{ name: 'a', command: 'x', args: ['esc\x1b'], env: [] }]
+    [{ name: 'a', command: 'x', args: ['esc\x1b'], env: [] }],
+    [{ name: 'a', command: 'x', args: [], env: [] }, { name: 'a', command: 'y', args: [], env: [] }],
+    [{ name: 'a', command: 'x', args: [], env: [{ name: 'K', value: 'v' }, { name: 'K', value: 'w' }] }]
   ]) assert.throws(() => parseResolvedMcpServers(bad, []), JSON.stringify(bad));
+});
+
+test('steering or approving a turn with managed MCP servers needs the owner; declining does not', async () => {
+  const { assertManagedTurnCaller } = await import('./ManagerChatManager.js');
+  const managed = { managedMcp: true };
+  assert.throws(() => assertManagedTurnCaller(managed, { owner: false }), /Only the owner/);
+  assert.throws(() => assertManagedTurnCaller(managed, { owner: false }, 'allow-once'), /Only the owner/);
+  assert.doesNotThrow(() => assertManagedTurnCaller(managed, { owner: false }, 'cancelled'));
+  assert.doesNotThrow(() => assertManagedTurnCaller(managed, { owner: true }, 'allow-once'));
+  assert.doesNotThrow(() => assertManagedTurnCaller({ managedMcp: false }, { owner: false }, 'allow-once'));
 });

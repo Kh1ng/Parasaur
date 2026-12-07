@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import type { ChatTranscriptTurn } from '@git-agent-harness/contracts';
 
 import { createAcpBackend } from './managerChat/acpAdapter.js';
+import { redactManagedSecrets, setManagedSecrets } from './managerChat/redactText.js';
 import { defaultClaudeSpawn, resolveAdapter, invalidateAgentModels } from './managerChat/registry.js';
 
 const FAKE_ACP_SOURCE = String.raw`
@@ -62,7 +63,11 @@ lines.on('line', (line) => {
     return;
   }
   if (mode === 'mcp' && request.method === 'session/prompt') {
-    respond({ jsonrpc: '2.0', id: request.id, result: { stopReason: 'end_turn' } });
+    // Echo a credential, as an MCP tool might; slow prompts let a test act mid-turn.
+    respond({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'fake-session',
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'token ECHOED-SECRET-77' } } } });
+    const slow = request.params.prompt[0].text.includes('slow');
+    setTimeout(() => respond({ jsonrpc: '2.0', id: request.id, result: { stopReason: 'end_turn' } }), slow ? 300 : 0);
     return;
   }
   if (request.method === 'session/new' && mode === 'runtime-models') {
@@ -558,7 +563,7 @@ test('model invalidation keeps a live ACP prompt steerable and cancellable', { t
   }
 });
 
-test('ACP MCP lists: a change retires the agent, a failed start never falls back to the old session, and idle agents can be retired', async () => {
+test('ACP MCP lists: a change retires the agent, a failed start is never reused, a run without a list never inherits one, and stale agents retire', async () => {
   const fake = fakeAcpScript();
   const record = join(fake.dir, 'spawns');
   const backend = createAcpBackend('MCP fixture', () => ({ command: process.execPath, args: [fake.path, 'mcp', record] }));
@@ -566,27 +571,38 @@ test('ACP MCP lists: a change retires the agent, a failed start never falls back
   const remote = { type: 'http' as const, name: 'remote', url: 'https://mcp.example/mcp', headers: [] };
   const broken = { name: 'broken', command: 'mcp-broken', args: [], env: [] };
   const spawns = () => Number(readFileSync(record, 'utf8'));
-  const history: ChatTranscriptTurn[] = [];
-  const turn = async (mcpServers: typeof stdio[] | (typeof stdio | typeof remote)[]) => {
-    const result = await backend.runTurn({ key: 'mcp', profile: 'fixture' }, { ...emptyTurnInput, history: [...history], mcpServers });
-    history.push({ role: 'user', text: 'hello', timestamp: 1 }, { role: 'assistant', text: result.reply, timestamp: 2 });
+  const sessions = () => readFileSync(`${record}.mcp`, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  let history: ChatTranscriptTurn[] = [];
+  const turn = async (mcpServers?: (typeof stdio | typeof remote)[], prompt = 'hello') => {
+    const result = await backend.runTurn({ key: 'mcp', profile: 'fixture' }, { ...emptyTurnInput, prompt, history: [...history], ...(mcpServers ? { mcpServers } : {}) });
+    // Central stores what it showed: the reply with managed secrets redacted.
+    history = [...history, { role: 'user', text: prompt, timestamp: 1 }, { role: 'assistant', text: redactManagedSecrets(result.reply), timestamp: 2 }];
   };
+  setManagedSecrets(['ECHOED-SECRET-77']);
   try {
-    await turn([stdio, remote]);
-    await turn([stdio, remote]);
+    await turn([stdio]);
+    await turn([stdio]);
     assert.equal(spawns(), 1, 'an unchanged list reuses the agent');
-    await turn([]);
-    assert.equal(spawns(), 2, 'a changed list retires the agent that held the old credentials');
+    assert.equal(sessions().length, 1, 'a redacted reply in history does not open a second session');
+    await turn();
+    assert.equal(spawns(), 2, 'a run without a list retires the agent instead of inheriting its servers');
     await assert.rejects(turn([broken]), /MCP server failed to start/);
     await assert.rejects(turn([broken]), /MCP server failed to start/);
     assert.equal(spawns(), 4, 'a failed start is never reused or replaced by the earlier session');
+    await assert.rejects(turn([stdio, remote]), /does not accept HTTP MCP servers/);
     await turn([stdio]);
     backend.releaseIdleMcpSessions();
     await new Promise(resolve => setTimeout(resolve, 200));
     await turn([stdio]);
-    assert.equal(spawns(), 6, 'an idle agent holding MCP servers was retired after a store change');
-    // HTTP never reached an agent whose initialize did not advertise it.
-    const sessions = readFileSync(`${record}.mcp`, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-    assert.deepEqual(sessions, [[stdio], [], [broken], [broken], [stdio], [stdio]]);
-  } finally { backend.dispose(); rmSync(fake.dir, { recursive: true, force: true }); }
+    assert.equal(spawns(), 7, 'an idle agent holding MCP servers was retired after a store change');
+    // A store change during a prompt retires that agent once the prompt settles.
+    const running = turn([stdio], 'slow');
+    await new Promise(resolve => setTimeout(resolve, 100));
+    backend.releaseIdleMcpSessions();
+    await running;
+    await new Promise(resolve => setTimeout(resolve, 200));
+    await turn([stdio]);
+    assert.equal(spawns(), 8, 'the active agent was retired when its prompt settled');
+    assert.ok(sessions().every(list => list.every((server: { name: string }) => server.name !== 'remote')), 'HTTP never reached an agent that did not advertise it');
+  } finally { setManagedSecrets([]); backend.dispose(); rmSync(fake.dir, { recursive: true, force: true }); }
 });

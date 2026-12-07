@@ -43,6 +43,10 @@ export function workerChatConnection(registry: RegistryService, nodeId: string, 
       return result as T;
     },
     adapter(backend: string, sessionId?: string, backendInstance?: string | null): ManagerAdapter {
+      const supportsMcp = async () => {
+        try { return (await this.request<{ mcp: number }>({ action: 'capabilities' })).mcp >= 1; }
+        catch { return false; }
+      };
       let active: { requestId: string; abort: AbortController } | undefined;
       const command = <T>(action: string, extra: Record<string, unknown> = {}) => this.request<T>({ action, backend, backendInstance, sessionId, ...extra });
       return {
@@ -60,6 +64,10 @@ export function workerChatConnection(registry: RegistryService, nodeId: string, 
           let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
           let awaitingMcpAck = (input.mcpServers?.length ?? 0) > 0;
           try {
+            // Refuse up front: an older worker would run the turn without them.
+            if (awaitingMcpAck && !await supportsMcp()) {
+              throw new Error(`${node.display_name} predates managed MCP servers. Update the worker, or disable the servers for this project.`);
+            }
             const response = await post({ action: 'run', requestId, backend, backendInstance, sessionId, prompt: input.prompt, history: input.history, model: input.model, reasoningEffort: input.reasoningEffort, mcpServers: input.mcpServers, mcpSecrets: input.mcpSecrets }, abort.signal);
             if (!response.headers.get('content-type')?.startsWith('application/x-ndjson') || !response.body) throw new Error('Worker does not support chat streaming. Update the worker.');
             reader = response.body.getReader();
