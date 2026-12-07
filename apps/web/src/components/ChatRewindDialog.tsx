@@ -55,7 +55,7 @@ export function ChatRewindDialog({ profile, sessionId, turn, onRewound, onIncomp
     }
   };
   const changes = preview?.fileChanges ?? [];
-  const filesPossible = !!preview?.fileChanges && changes.length > 0 && preview.blocked.length === 0;
+  const filesPossible = !!preview?.fileChanges && !!preview.stateToken && changes.length > 0 && preview.blocked.length === 0;
 
   return (
     <dialog ref={dialog} aria-labelledby="chat-rewind-title" onCancel={onClose}
@@ -80,6 +80,9 @@ export function ChatRewindDialog({ profile, sessionId, turn, onRewound, onIncomp
                   The current files are saved first, so Undo rewind can put them back. Branch commits, the staging area and other ignored files stay as they are.
                 </p>
                 <PathList items={changes.map((change) => `${ACTION[change.action]} ${change.path}`)} />
+                {changes.some((change) => change.action === 'delete') && (
+                  <p className="mt-1 text-xs text-muted">A deleted path may be a file that existed before this message but was ignored then, so the checkpoint skipped it. Undo rewind brings it back.</p>
+                )}
               </div>
             )}
             {preview.notCovered.length > 0 && (

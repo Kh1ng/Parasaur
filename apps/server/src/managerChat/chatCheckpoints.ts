@@ -4,34 +4,38 @@
  *
  * Checkpoints live in a private bare repository under the session's own
  * state directory, used with --git-dir/--work-tree and its own persistent
- * index. Nothing is written to the user's repository: its branch, index,
- * stash and refs never change, nothing here can be pushed from it, and
- * deleting the directory frees the space. The store borrows the user's
- * objects through `objects/info/alternates`, so unchanged tracked files are
- * not stored twice.
+ * index. Nothing is written to the user's repository, nothing here can be
+ * pushed from it, and deleting the directory frees the space. The store is
+ * self-contained: it never borrows objects from the user's repository, so
+ * maintenance there cannot damage a checkpoint.
  *
  * A snapshot holds tracked and untracked files and honours .gitignore. Its
  * `info/attributes` turns off text conversion and filters, so raw bytes
- * round-trip, and the commit message records file modes git does not keep.
- * Nested repositories (including submodules) and files over
- * CHECKPOINT_MAX_FILE_BYTES are not covered; they are reported, never
- * silently half-restored. This is unrelated to src/dispatch/checkpoints.rs.
+ * round-trip. Each checkpoint commit records, in its message, the file modes
+ * git does not keep and the paths it left out: nested repositories
+ * (including submodules) and files over CHECKPOINT_MAX_FILE_BYTES. Those are
+ * reported, never silently half-restored. Unrelated to
+ * src/dispatch/checkpoints.rs.
  */
 
+import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { chmodSync, existsSync, lstatSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
-import { isAbsolute, join, resolve } from 'node:path';
-import { promisify } from 'node:util';
+import { chmodSync, existsSync, lstatSync, mkdirSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve, sep } from 'node:path';
 import type { ChatRewindFileChange } from '@git-agent-harness/contracts';
-
-const execFileAsync = promisify(execFile);
 
 /** Files larger than this are left out of checkpoints and reported. */
 export const CHECKPOINT_MAX_FILE_BYTES = 10 * 1024 * 1024;
 /** Most checkpoints kept per session and kind; the oldest go first. */
 export const CHECKPOINT_LIMITS = { turn: 50, rewind: 10 } as const;
+/** Most bytes one session's checkpoint store may hold; past it the oldest
+ * turn checkpoints are dropped. */
+export const CHECKPOINT_STORE_BUDGET_BYTES = 512 * 1024 * 1024;
 type CheckpointKind = keyof typeof CHECKPOINT_LIMITS;
 const GIT_TIMEOUT_MS = 120_000;
+/** Paths per `git add`: each batch saves the index, so an interrupted
+ * snapshot keeps its progress for the next one. */
+const ADD_BATCH = 1000;
 
 export interface CheckpointStore {
   /** The private bare repository. */
@@ -57,6 +61,9 @@ export class CheckpointBlockedError extends Error {
 /** The worktree changed after the preview the caller confirmed. */
 export class CheckpointStaleError extends Error {}
 
+/** A checkpoint lacks objects it needs, so it cannot be restored. */
+export class CheckpointDamagedError extends Error {}
+
 /** A restore failed. `rolledBack` says whether the files are as they were. */
 export class CheckpointRestoreError extends Error {
   constructor(readonly rolledBack: boolean, readonly safetyRef: string, cause: unknown) {
@@ -70,11 +77,11 @@ const locks = new Map<string, Promise<unknown>>();
  * previews, restores and the commit route. */
 export function withWorktreeLock<T>(worktree: string, use: () => Promise<T>): Promise<T> {
   const key = resolve(worktree);
-  const run = (locks.get(key) ?? Promise.resolve()).catch(() => undefined).then(use);
-  const tail = run.catch(() => undefined);
+  const result = (locks.get(key) ?? Promise.resolve()).catch(() => undefined).then(use);
+  const tail = result.catch(() => undefined);
   locks.set(key, tail);
   void tail.then(() => { if (locks.get(key) === tail) locks.delete(key); });
-  return run;
+  return result;
 }
 
 function cleanEnv(): NodeJS.ProcessEnv {
@@ -83,43 +90,86 @@ function cleanEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
-function git(store: CheckpointStore, args: string[], options: { input?: string; signal?: AbortSignal } = {}): Promise<string> {
+function run(args: string[], cwd: string, options: { input?: string; signal?: AbortSignal; name?: string } = {}): Promise<string> {
+  const name = options.name ?? args[0];
+  if (options.signal?.aborted) return Promise.reject(new CheckpointGitError(`git ${name} not started: aborted`));
   return new Promise((done, fail) => {
-    const child = execFile('git', ['--git-dir', store.dir, '--work-tree', store.worktree, ...args], {
-      cwd: store.worktree, env: cleanEnv(), timeout: GIT_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024, encoding: 'utf8',
+    const child = execFile('git', args, {
+      cwd, env: cleanEnv(), timeout: GIT_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024, encoding: 'utf8',
       ...(options.signal ? { signal: options.signal } : {})
     }, (error, stdout, stderr) => error
-      ? fail(new CheckpointGitError(`git ${args[0]} failed: ${String(stderr).trim() || error.message}`))
+      ? fail(new CheckpointGitError(`git ${name} failed: ${String(stderr).trim() || error.message}`))
       : done(stdout));
-    child.stdin?.end(options.input ?? '');
+    // A child that exits without reading stdin closes the pipe: the write
+    // then fails with EPIPE, which is the command's failure, not a crash.
+    child.stdin?.on('error', () => undefined);
+    if (options.input) child.stdin?.end(options.input);
+    else child.stdin?.end();
   });
 }
 
+function git(store: CheckpointStore, args: string[], options: { input?: string; signal?: AbortSignal } = {}): Promise<string> {
+  return run(['--git-dir', store.dir, '--work-tree', store.worktree, ...args], store.worktree, { ...options, name: args[0] });
+}
+
+/** Test seam for the git runner. */
+export const checkpointGit = git;
+
 const nul = (text: string) => text.split('\0').filter(Boolean);
+const literal = (path: string) => `:(literal)${path}`;
+
+function stat(store: CheckpointStore, path: string) {
+  try { return lstatSync(join(store.worktree, path)); } catch { return null; }
+}
+
+/** True when `path` sits inside the worktree by its real parent directory,
+ * so touching it cannot reach outside through a symlinked ancestor. */
+function insideWorktree(store: CheckpointStore, path: string): boolean {
+  try {
+    const root = realpathSync(store.worktree);
+    const parent = realpathSync(dirname(join(store.worktree, path)));
+    return parent === root || parent.startsWith(root + sep);
+  } catch {
+    return false;
+  }
+}
 
 async function ensureStore(store: CheckpointStore): Promise<void> {
   if (!existsSync(join(store.dir, 'HEAD'))) {
     mkdirSync(store.dir, { recursive: true, mode: 0o700 });
-    await execFileAsync('git', ['init', '--bare', '--quiet', store.dir], { env: cleanEnv() });
-    for (const [key, value] of [['core.autocrlf', 'false'], ['core.safecrlf', 'false'], ['core.fileMode', 'true'], ['gc.auto', '1000']]) {
-      await execFileAsync('git', ['--git-dir', store.dir, 'config', key, value], { env: cleanEnv() });
+    await run(['init', '--bare', '--quiet', store.dir], store.worktree);
+    for (const [key, value] of [['core.autocrlf', 'false'], ['core.safecrlf', 'false'], ['core.fileMode', 'true'], ['gc.auto', '0']]) {
+      await run(['--git-dir', store.dir, 'config', key, value], store.worktree);
     }
     mkdirSync(join(store.dir, 'info'), { recursive: true });
     // Highest-precedence attributes: no eol conversion, filters or encodings.
     writeFileSync(join(store.dir, 'info', 'attributes'), '* -text -eol -filter -ident -diff -merge !working-tree-encoding\n');
-    const common = (await execFileAsync('git', ['rev-parse', '--git-common-dir'], { cwd: store.worktree, env: cleanEnv() })).stdout.trim();
-    const objects = join(isAbsolute(common) ? common : resolve(store.worktree, common), 'objects');
-    if (existsSync(objects)) writeFileSync(join(store.dir, 'objects', 'info', 'alternates'), `${objects}\n`);
+  }
+  const alternates = join(store.dir, 'objects', 'info', 'alternates');
+  if (existsSync(alternates)) {
+    // A store from before checkpoints were self-contained: copy what it
+    // borrows, then stop borrowing.
+    await git(store, ['repack', '-a', '-d', '-q']);
+    rmSync(alternates, { force: true });
   }
   // Only this process writes the store, under the worktree lock, so a lock
   // file left by a killed git is stale.
   rmSync(join(store.dir, 'index.lock'), { force: true });
 }
 
-interface Snapshot {
-  tree: string;
+interface Manifest {
+  /** Modes git does not keep (anything but 0644 and 0755), by path. */
+  modes: Record<string, number>;
   /** Nested repositories (`path/`) and files over the size limit. */
   notCovered: string[];
+}
+
+interface Snapshot extends Manifest {
+  tree: string;
+}
+
+function abortable(signal: AbortSignal | undefined, index: number): void {
+  if (index % 500 === 0) signal?.throwIfAborted();
 }
 
 /** Brings the store's index up to the worktree and writes its tree. Only
@@ -127,49 +177,81 @@ interface Snapshot {
 async function snapshot(store: CheckpointStore, signal?: AbortSignal): Promise<Snapshot> {
   await ensureStore(store);
   const changed = [...new Set(nul(await git(store, ['ls-files', '-z', '-m', '-o', '--exclude-standard'], { signal })))];
-  const notCovered = changed.filter((path) => {
+  const notCovered = changed.filter((path, index) => {
+    abortable(signal, index);
     if (path.endsWith('/')) return true; // git lists a nested repository as a directory
-    try {
-      const stat = lstatSync(join(store.worktree, path));
-      return stat.isFile() && stat.size > CHECKPOINT_MAX_FILE_BYTES;
-    } catch {
-      return false;
-    }
+    const found = stat(store, path);
+    return !!found?.isFile() && found.size > CHECKPOINT_MAX_FILE_BYTES;
   });
-  const literal = notCovered.map((path) => path.replace(/\/$/, ''));
-  if (literal.length > 0) {
+  const excluded = new Set(notCovered);
+  const left = notCovered.map((path) => path.replace(/\/$/, ''));
+  if (left.length > 0) {
     await git(store, ['rm', '-r', '--cached', '-f', '-q', '--ignore-unmatch', '--pathspec-from-file=-', '--pathspec-file-nul'],
-      { input: literal.map((path) => `:(literal)${path}`).join('\0'), signal });
+      { input: left.map(literal).join('\0'), signal });
   }
-  // `add -A` skips ignored paths by itself, and naming one, even to exclude
-  // it, is an error.
-  const ignored = new Set(literal.length === 0 ? [] : nul(await git(store, ['check-ignore', '-z', '--stdin'], { input: literal.join('\0'), signal }).catch(() => '')));
-  await git(store, ['add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul'],
-    { input: ['.', ...literal.filter((path) => !ignored.has(path)).map((path) => `:(exclude,literal)${path}`)].join('\0'), signal });
-  return { tree: (await git(store, ['write-tree'], { signal })).trim(), notCovered };
+  // A path that is gone, or now behind a symlink, cannot be named in a
+  // pathspec; it is dropped from the index directly.
+  const gone = (path: string) => {
+    const parts = path.split('/');
+    for (let depth = 1; depth < parts.length; depth++) {
+      if (!stat(store, parts.slice(0, depth).join('/'))?.isDirectory()) return true;
+    }
+    return !stat(store, path);
+  };
+  const removed = changed.filter((path) => !excluded.has(path) && gone(path));
+  if (removed.length > 0) await git(store, ['update-index', '--force-remove', '-z', '--stdin'], { input: removed.join('\0'), signal });
+  const dropped = new Set(removed);
+  const toAdd = changed.filter((path) => !excluded.has(path) && !dropped.has(path));
+  for (let start = 0; start < toAdd.length; start += ADD_BATCH) {
+    await git(store, ['add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul'],
+      { input: toAdd.slice(start, start + ADD_BATCH).map(literal).join('\0'), signal });
+  }
+  const tree = (await git(store, ['write-tree'], { signal })).trim();
+  return { tree, notCovered: notCovered.sort(), modes: await unusualModes(store, signal) };
 }
 
-/** File modes git does not keep (anything but 0644 and 0755). */
 async function unusualModes(store: CheckpointStore, signal?: AbortSignal): Promise<Record<string, number>> {
   const modes: Record<string, number> = {};
-  for (const path of nul(await git(store, ['ls-files', '-z'], { signal }))) {
-    try {
-      const stat = lstatSync(join(store.worktree, path));
-      const mode = stat.mode & 0o7777;
-      if (stat.isFile() && mode !== 0o644 && mode !== 0o755) modes[path] = mode;
-    } catch { /* removed meanwhile */ }
+  nul(await git(store, ['ls-files', '-z'], { signal })).forEach((path, index) => {
+    abortable(signal, index);
+    const found = stat(store, path);
+    const mode = (found?.mode ?? 0) & 0o7777;
+    if (found?.isFile() && mode !== 0o644 && mode !== 0o755) modes[path] = mode;
+  });
+  return modes;
+}
+
+async function commit(store: CheckpointStore, tree: string, manifest: Manifest, title: string, signal?: AbortSignal): Promise<string> {
+  const message = `${title}\n\n${JSON.stringify(manifest)}\n`;
+  return (await git(store, ['commit-tree', tree, '-F', '-'], { input: message, signal })).trim();
+}
+
+async function readManifest(store: CheckpointStore, ref: string): Promise<Manifest> {
+  const body = await git(store, ['log', '-1', '--format=%b', ref]);
+  try {
+    const parsed = JSON.parse(body.trim()) as Partial<Manifest>;
+    return { modes: parsed.modes ?? {}, notCovered: parsed.notCovered ?? [] };
+  } catch {
+    return { modes: {}, notCovered: [] };
+  }
+}
+
+/** Regular-file paths of a tree with the mode each should have on disk. */
+async function fileModes(store: CheckpointStore, tree: string, manifest: Manifest): Promise<Map<string, number>> {
+  const modes = new Map<string, number>();
+  for (const entry of nul(await git(store, ['ls-tree', '-r', '-z', tree]))) {
+    const kind = entry.slice(0, 6);
+    if (kind !== '100644' && kind !== '100755') continue;
+    const path = entry.slice(entry.indexOf('\t') + 1);
+    modes.set(path, manifest.modes[path] ?? (kind === '100755' ? 0o755 : 0o644));
   }
   return modes;
 }
 
-async function commit(store: CheckpointStore, tree: string, title: string, signal?: AbortSignal): Promise<string> {
-  const message = `${title}\n\n${JSON.stringify({ modes: await unusualModes(store, signal) })}\n`;
-  return (await git(store, ['commit-tree', tree, '-F', '-'], { input: message, signal })).trim();
-}
-
-async function recordedModes(store: CheckpointStore, ref: string): Promise<Record<string, number>> {
-  const body = await git(store, ['log', '-1', '--format=%b', ref]);
-  try { return (JSON.parse(body.trim()) as { modes?: Record<string, number> }).modes ?? {}; } catch { return {}; }
+/** Fails unless every object `ref` needs is in the store. */
+async function assertComplete(store: CheckpointStore, ref: string): Promise<void> {
+  const listed = await git(store, ['rev-list', '--objects', '--missing=print', ref]).catch(() => '?');
+  if (listed.split('\n').some((line) => line.startsWith('?'))) throw new CheckpointDamagedError(`Checkpoint ${ref} is missing objects.`);
 }
 
 const refName = (kind: CheckpointKind, n: number) => `refs/checkpoints/${kind}-${n}`;
@@ -181,24 +263,48 @@ async function refs(store: CheckpointStore, kind: CheckpointKind): Promise<{ ref
     .sort((a, b) => b.n - a.n);
 }
 
-async function prune(store: CheckpointStore, kind: CheckpointKind): Promise<void> {
+async function storeBytes(store: CheckpointStore): Promise<number> {
+  const counts = Object.fromEntries((await git(store, ['count-objects', '-v'])).split('\n')
+    .map((line) => line.split(': ')).map(([key, value]) => [key, Number(value)]));
+  return ((counts.size ?? 0) + (counts['size-pack'] ?? 0)) * 1024;
+}
+
+/** Keeps the per-kind count cap and the store's byte budget. The newest
+ * turn checkpoint and the rewind checkpoints under their cap are kept. */
+async function retain(store: CheckpointStore, kind: CheckpointKind): Promise<void> {
   const stale = (await refs(store, kind)).slice(CHECKPOINT_LIMITS[kind]);
   for (const { ref } of stale) await git(store, ['update-ref', '-d', ref]);
-  if (stale.length > 0) await git(store, ['gc', '--auto', '--prune=now', '--quiet']).catch(() => undefined);
+  let collect = stale.length > 0;
+  for (let round = 0; round < 4 && await storeBytes(store) > CHECKPOINT_STORE_BUDGET_BYTES; round++) {
+    const turns = await refs(store, 'turn');
+    const oldest = turns.slice(Math.max(1, Math.ceil(turns.length / 2)));
+    for (const { ref } of oldest) await git(store, ['update-ref', '-d', ref]);
+    await git(store, ['gc', '--quiet', '--prune=now']);
+    collect = false;
+    if (oldest.length === 0) break;
+  }
+  if (collect) await git(store, ['gc', '--quiet', '--prune=now']).catch(() => undefined);
+}
+
+/** Brings the store's index and objects up to date while the session is
+ * idle, so the snapshot at the next turn start only has to look at what
+ * changed. Publishes nothing. Caller holds the worktree lock. */
+export async function warmCheckpointStore(store: CheckpointStore, signal?: AbortSignal): Promise<void> {
+  await snapshot(store, signal);
 }
 
 /** Records the worktree's state before user turn `turn`. Any checkpoint
  * for this turn number or a later one is removed first, so a turn whose
- * snapshot fails has none. Caller holds the worktree lock. */
+ * snapshot fails or is aborted has none. Caller holds the worktree lock. */
 export async function recordTurnCheckpoint(store: CheckpointStore, turn: number, signal?: AbortSignal): Promise<void> {
   if (existsSync(join(store.dir, 'HEAD'))) {
     for (const { ref, n } of await refs(store, 'turn')) if (n >= turn) await git(store, ['update-ref', '-d', ref]);
   }
-  const { tree } = await snapshot(store, signal);
-  const id = await commit(store, tree, `gah chat checkpoint: before turn ${turn}`, signal);
+  const { tree, ...manifest } = await snapshot(store, signal);
+  const id = await commit(store, tree, manifest, `gah chat checkpoint: before turn ${turn}`, signal);
   signal?.throwIfAborted();
   await git(store, ['update-ref', refName('turn', turn), id]);
-  await prune(store, 'turn');
+  await retain(store, 'turn');
 }
 
 /** The checkpoint ref recorded before `turn`, or null when none exists. */
@@ -209,66 +315,95 @@ export async function turnCheckpoint(store: CheckpointStore, turn: number): Prom
 }
 
 interface RestorePlan {
-  targetRef: string;
-  /** The worktree's tree before any path in the way was saved. */
-  stateToken: string;
-  safetyTree: string;
+  targetTree: string;
+  current: Snapshot;
+  /** Target file modes; applied to every path the plan changes. */
+  targetModes: Map<string, number>;
   changes: ChatRewindFileChange[];
   notCovered: string[];
   /** Paths in the way that will be saved first (ignored or not). */
   inTheWay: string[];
   blocked: string[];
+  stateToken: string;
 }
 
-/** Paths a restore to `targetTree` would overwrite or remove that the
- * current snapshot does not hold: an existing path where the target adds
- * one, and a file where the target needs a directory. */
+/** Paths a restore would overwrite or remove that the current snapshot does
+ * not hold: an existing path where the target adds one, and a file or
+ * symlink where the target needs a directory. */
 async function pathsInTheWay(store: CheckpointStore, created: string[]): Promise<{ inTheWay: string[]; blocked: string[] }> {
   const inTheWay = new Set<string>();
   const blocked = new Set<string>();
-  const exists = (path: string) => { try { return lstatSync(join(store.worktree, path)); } catch { return null; } };
   for (const path of created) {
     const parts = path.split('/');
     for (let depth = 1; depth <= parts.length; depth++) {
       const prefix = parts.slice(0, depth).join('/');
-      const stat = exists(prefix);
-      if (!stat) break;
-      if (depth < parts.length && stat.isDirectory()) continue;
+      const found = stat(store, prefix);
+      if (!found) break;
+      if (depth < parts.length && found.isDirectory()) continue;
       inTheWay.add(prefix);
       break;
     }
   }
   for (const path of inTheWay) {
-    const stat = exists(path)!;
-    const files = stat.isDirectory()
-      ? nul(await git(store, ['ls-files', '-z', '-o', '--', `:(literal)${path}`]))
-      : [path];
+    const files = stat(store, path)!.isDirectory() ? nul(await git(store, ['ls-files', '-z', '-o', '--', literal(path)])) : [path];
     for (const file of files) {
-      const fileStat = file.endsWith('/') ? null : exists(file);
-      if (file.endsWith('/') || (fileStat?.isFile() && fileStat.size > CHECKPOINT_MAX_FILE_BYTES)) blocked.add(path);
+      const found = file.endsWith('/') ? null : stat(store, file);
+      if (file.endsWith('/') || (found?.isFile() && found.size > CHECKPOINT_MAX_FILE_BYTES)) blocked.add(path);
     }
   }
-  return { inTheWay: [...inTheWay].filter((path) => !blocked.has(path)), blocked: [...blocked] };
+  return { inTheWay: [...inTheWay].filter((path) => !blocked.has(path)).sort(), blocked: [...blocked].sort() };
+}
+
+/** Everything a stale check must notice: the tree, modes, exclusions, and
+ * each path in the way with its size, mode and change time. */
+function fingerprint(store: CheckpointStore, current: Snapshot, inTheWay: string[], blocked: string[]): string {
+  const obstructions = [...inTheWay, ...blocked].map((path) => {
+    const found = stat(store, path);
+    return [path, found?.size ?? null, found?.mtimeMs ?? null, found?.mode ?? null];
+  });
+  return createHash('sha256').update(JSON.stringify([current.tree, current.modes, current.notCovered, obstructions])).digest('hex');
 }
 
 async function plan(store: CheckpointStore, targetRef: string): Promise<RestorePlan> {
+  await ensureStore(store);
+  await assertComplete(store, targetRef);
   const current = await snapshot(store);
   const targetTree = (await git(store, ['rev-parse', `${targetRef}^{tree}`])).trim();
+  const target = await readManifest(store, targetRef);
+  const targetModes = await fileModes(store, targetTree, target);
   const entries = nul(await git(store, ['diff', '-z', '--no-renames', '--name-status', current.tree, targetTree]));
   const changes: ChatRewindFileChange[] = [];
   for (let index = 0; index + 1 < entries.length; index += 2) {
     const status = entries[index][0];
     changes.push({ action: status === 'A' ? 'create' : status === 'D' ? 'delete' : 'replace', path: entries[index + 1] });
   }
+  const changed = new Set(changes.map((change) => change.path));
+  for (const [path, mode] of targetModes) {
+    const found = stat(store, path);
+    if (!changed.has(path) && found?.isFile() && (found.mode & 0o7777) !== mode) changes.push({ action: 'replace', path });
+  }
+  changes.sort((a, b) => a.path.localeCompare(b.path));
   const { inTheWay, blocked } = await pathsInTheWay(store, changes.filter((change) => change.action === 'create').map((change) => change.path));
-  return { targetRef, stateToken: current.tree, safetyTree: current.tree, changes, notCovered: current.notCovered, inTheWay, blocked };
+  return {
+    targetTree, current, targetModes, changes, inTheWay, blocked,
+    notCovered: [...new Set([...current.notCovered, ...target.notCovered])].sort(),
+    stateToken: fingerprint(store, current, inTheWay, blocked)
+  };
 }
 
 /** What restoring `targetRef` would do. Writes only to the private store.
  * Caller holds the worktree lock. */
-export async function previewRestore(store: CheckpointStore, targetRef: string): Promise<Omit<RestorePlan, 'safetyTree' | 'targetRef'>> {
-  const { targetRef: _target, safetyTree: _safety, ...preview } = await plan(store, targetRef);
-  return preview;
+export async function previewRestore(store: CheckpointStore, targetRef: string): Promise<Pick<RestorePlan, 'changes' | 'notCovered' | 'inTheWay' | 'blocked' | 'stateToken'>> {
+  const { changes, notCovered, inTheWay, blocked, stateToken } = await plan(store, targetRef);
+  return { changes, notCovered, inTheWay, blocked, stateToken };
+}
+
+function setModes(store: CheckpointStore, paths: Iterable<string>, modes: Map<string, number>): void {
+  for (const path of paths) {
+    const mode = modes.get(path);
+    if (mode === undefined || !insideWorktree(store, path) || !stat(store, path)?.isFile()) continue;
+    chmodSync(join(store.worktree, path), mode);
+  }
 }
 
 export interface PreparedRestore {
@@ -280,46 +415,54 @@ export interface PreparedRestore {
 /** Saves the worktree as a `rewind` checkpoint, including any path in the
  * way of the restore, ignored or not. Nothing in the worktree changes until
  * `apply`, so the caller can record the safety ref durably in between.
- * Refuses when the worktree no longer matches `expectedState` or when a path
- * in the way cannot be saved. Caller holds the worktree lock throughout. */
+ * Refuses when the worktree no longer matches `expectedState`, when a path
+ * in the way cannot be saved, or when either checkpoint lacks an object.
+ * Caller holds the worktree lock throughout. */
 export async function prepareRestore(store: CheckpointStore, targetRef: string, expectedState?: string | null): Promise<PreparedRestore> {
   const restore = await plan(store, targetRef);
   if (expectedState && restore.stateToken !== expectedState) throw new CheckpointStaleError('The files changed after the preview.');
   if (restore.blocked.length > 0) throw new CheckpointBlockedError(restore.blocked);
+  let safetyTree = restore.current.tree;
   if (restore.inTheWay.length > 0) {
-    await git(store, ['add', '-f', '--pathspec-from-file=-', '--pathspec-file-nul'], { input: restore.inTheWay.map((path) => `:(literal)${path}`).join('\0') });
-    restore.safetyTree = (await git(store, ['write-tree'])).trim();
+    await git(store, ['add', '-f', '--pathspec-from-file=-', '--pathspec-file-nul'], { input: restore.inTheWay.map(literal).join('\0') });
+    safetyTree = (await git(store, ['write-tree'])).trim();
   }
+  const safety: Manifest = { modes: await unusualModes(store), notCovered: restore.current.notCovered };
   const safetyRef = refName('rewind', Date.now());
-  await git(store, ['update-ref', safetyRef, await commit(store, restore.safetyTree, 'gah chat checkpoint: before rewind')]);
-  await prune(store, 'rewind');
-  const targetTree = (await git(store, ['rev-parse', `${targetRef}^{tree}`])).trim();
-  const setModes = async (ref: string, paths: string[]) => {
-    const modes = await recordedModes(store, ref);
-    for (const path of paths) if (modes[path] !== undefined) chmodSync(join(store.worktree, path), modes[path]);
-  };
+  await git(store, ['update-ref', safetyRef, await commit(store, safetyTree, safety, 'gah chat checkpoint: before rewind')]);
+  await assertComplete(store, safetyRef);
+  await retain(store, 'rewind');
+  const safetyModes = await fileModes(store, safetyTree, safety);
+  const touched = restore.changes.map((change) => change.path);
+  // Paths the restore creates that did not exist before (anything in the
+  // way was saved above). Rollback removes exactly these.
+  const saved = new Set(restore.inTheWay);
+  const created = restore.changes.filter((change) => change.action === 'create' && !saved.has(change.path)).map((change) => change.path);
   return {
     safetyRef,
     async apply() {
       try {
         // The index holds the safety tree and matches the worktree, so a
         // two-tree switch touches only the paths that differ.
-        await git(store, ['read-tree', '-m', '-u', restore.safetyTree, targetTree]);
-        await setModes(targetRef, restore.changes.filter((change) => change.action !== 'delete').map((change) => change.path));
+        await git(store, ['read-tree', '-m', '-u', safetyTree, restore.targetTree]);
+        setModes(store, touched, restore.targetModes);
       } catch (error) {
         let rolledBack = false;
         try {
-          // Put back only what differs from the safety tree; a path git
-          // could not touch is still as it was.
-          await git(store, ['read-tree', restore.safetyTree]);
+          // Remove what the restore created first, before any original
+          // symlink comes back, and never through a symlinked parent.
+          for (const path of created) {
+            if (!insideWorktree(store, path)) continue;
+            const found = stat(store, path);
+            if (found && !found.isDirectory()) unlinkSync(join(store.worktree, path));
+          }
+          // Then put back only what differs from the safety tree; git does
+          // not write through symlinked leading paths.
+          await git(store, ['read-tree', safetyTree]);
           await git(store, ['update-index', '-q', '--refresh']).catch(() => undefined);
           const differ = nul(await git(store, ['diff-files', '--name-only', '-z']));
           if (differ.length > 0) await git(store, ['checkout-index', '-f', '-z', '--stdin'], { input: differ.join('\0') });
-          const saved = new Set(restore.inTheWay);
-          for (const change of restore.changes) {
-            if (change.action === 'create' && !saved.has(change.path)) rmSync(join(store.worktree, change.path), { force: true, recursive: true });
-          }
-          await setModes(safetyRef, differ);
+          setModes(store, new Set([...differ, ...touched]), safetyModes);
           rolledBack = true;
         } catch { /* the safety ref still holds everything */ }
         throw new CheckpointRestoreError(rolledBack, safetyRef, error);

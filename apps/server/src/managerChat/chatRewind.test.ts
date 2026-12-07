@@ -23,7 +23,8 @@ import {
 } from './ManagerChatManager.js';
 import { ChatRewindError, previewChatRewind, rewindChatSession, undoChatRewind } from './chatRewind.js';
 import { checkpointDir } from './chatSessions.js';
-import { foldSession, readLog, seedOpeningMessage } from './sessionLog.js';
+import { appendEvents, foldSession, readLog, seedOpeningMessage } from './sessionLog.js';
+import { withWorktreeLock } from './chatCheckpoints.js';
 import { createServer } from '../server.js';
 
 const fixtures = resolve(dirname(fileURLToPath(import.meta.url)), '../../tests/fixtures');
@@ -108,11 +109,14 @@ function withSession(run: (env: Env) => Promise<void>): () => Promise<void> {
 
 const code = (expected: string) => (error: unknown) => error instanceof ChatRewindError && error.code === expected;
 const kept = (env: Env) => readFileSync(join(env.worktree, 'kept.txt'), 'utf8');
+/** A files rewind as the dialog does it: preview, then confirm its token. */
+const rewindFiles = async (env: Env, turn: number) =>
+  rewindChatSession(profile, env.session.id, turn, true, (await previewChatRewind(profile, env.session.id, turn)).stateToken);
 
 test('a rewind and its undo are refused while a turn runs', { timeout: 30_000 }, withSession(async (env) => {
   await env.turn('first');
   const running = await env.startTurn('second');
-  await assert.rejects(rewindChatSession(profile, env.session.id, 1, true), code('chat_rewind_busy'));
+  await assert.rejects(rewindChatSession(profile, env.session.id, 1, true, 'a'.repeat(64)), code('chat_rewind_busy'));
   await assert.rejects(previewChatRewind(profile, env.session.id, 1), code('chat_rewind_busy'));
   await assert.rejects(undoChatRewind(profile, env.session.id), code('chat_rewind_busy'));
   await running.finish();
@@ -147,7 +151,7 @@ test('sending a message after a rewind ends the undo, and turn and sequence numb
   await env.turn('first');
   await env.turn('second');
   const highest = Math.max(...readLog(profile, { stateDir: env.stateDir, sessionId: env.session.id }).map((event) => event.seq));
-  await rewindChatSession(profile, env.session.id, 2, false);
+  await rewindChatSession(profile, env.session.id, 2, false, null);
   await env.turn('second, edited');
   await assert.rejects(undoChatRewind(profile, env.session.id), code('chat_rewind_nothing_to_undo'));
   assert.deepEqual(env.userTexts(), ['first', 'second, edited']);
@@ -157,9 +161,9 @@ test('sending a message after a rewind ends the undo, and turn and sequence numb
   assert.ok(replacement.seq > highest);
   // Its own checkpoint (files as they were before it: the conversation-only
   // rewind left 'second'), not the discarded turn 2's ('first').
-  await rewindChatSession(profile, env.session.id, 3, true);
+  await rewindFiles(env, 3);
   assert.equal(kept(env), 'second\n');
-  await assert.rejects(rewindChatSession(profile, env.session.id, 2, false), code('chat_rewind_not_found'), 'a hidden message cannot be targeted');
+  await assert.rejects(rewindChatSession(profile, env.session.id, 2, false, null), code('chat_rewind_not_found'), 'a hidden message cannot be targeted');
 }));
 
 test('a turn whose checkpoint fails still runs, and its files cannot be rewound', { timeout: 30_000 }, withSession(async (env) => {
@@ -171,7 +175,7 @@ test('a turn whose checkpoint fails still runs, and its files cannot be rewound'
   const preview = await previewChatRewind(profile, env.session.id, 1);
   assert.equal(preview.fileChanges, null);
   assert.match(preview.filesUnavailable!, /No file checkpoint/);
-  await assert.rejects(rewindChatSession(profile, env.session.id, 1, true), code('chat_rewind_no_checkpoint'));
+  await assert.rejects(rewindChatSession(profile, env.session.id, 1, true, 'a'.repeat(64)), code('chat_rewind_no_checkpoint'));
   assert.equal(kept(env), 'first\n');
 }));
 
@@ -180,7 +184,7 @@ test('a file ignored after the checkpoint survives a files rewind and its undo',
   await env.turn('first');
   writeFileSync(join(env.worktree, '.gitignore'), '*.log\n.env.local\n');
   writeFileSync(join(env.worktree, '.env.local'), 'NEW=real-secret\n');
-  await rewindChatSession(profile, env.session.id, 1, true);
+  await rewindFiles(env, 1);
   assert.equal(readFileSync(join(env.worktree, '.env.local'), 'utf8'), 'OLD=1\n');
   await undoChatRewind(profile, env.session.id);
   assert.equal(readFileSync(join(env.worktree, '.env.local'), 'utf8'), 'NEW=real-secret\n');
@@ -193,7 +197,7 @@ test('a files rewind that fails part way changes neither the files nor the conve
   writeFileSync(join(env.worktree, 'zz', 'locked.txt'), 'z2\n');
   chmodSync(join(env.worktree, 'zz'), 0o555);
   try {
-    await assert.rejects(rewindChatSession(profile, env.session.id, 1, true), code('chat_rewind_failed'));
+    await assert.rejects(rewindFiles(env, 1), code('chat_rewind_failed'));
   } finally {
     chmodSync(join(env.worktree, 'zz'), 0o755);
   }
@@ -206,7 +210,7 @@ test('a files rewind that fails part way changes neither the files nor the conve
 test('the opening message of a seeded chat cannot be rewound to', { timeout: 30_000 }, withSession(async (env) => {
   seedOpeningMessage(profile, 'Review pull request #7', { stateDir: env.stateDir, sessionId: env.session.id });
   await env.turn('first');
-  await assert.rejects(rewindChatSession(profile, env.session.id, 1, false), code('chat_rewind_seed'));
+  await assert.rejects(rewindChatSession(profile, env.session.id, 1, false, null), code('chat_rewind_seed'));
   assert.equal(foldSession(profile, { stateDir: env.stateDir, sessionId: env.session.id }).turns[0].turn, undefined);
 }));
 
@@ -235,18 +239,86 @@ test('the rewind routes validate input and return stable codes', { timeout: 30_0
     const preview = await fetch(`${base}?profile=${profile}&sessionId=${sessionId}&turn=1`);
     assert.equal(preview.status, 200);
     const running = await env.startTurn('second');
-    const busy = await post('', { profile, sessionId, turn: 1, files: true });
+    assert.equal((await post('', { profile, sessionId, turn: 1, files: true })).status, 400, 'a files rewind needs the preview token');
+    const busy = await post('', { profile, sessionId, turn: 1, files: true, stateToken: 'a'.repeat(64) });
     assert.equal(busy.status, 409);
     const body = await busy.json() as { error: string; message: string };
     assert.equal(body.error, 'chat_rewind_busy');
     assert.ok(!body.message.includes(env.root), 'no absolute paths in responses');
     await running.finish();
-    const rewound = await post('', { profile, sessionId, turn: 2, files: true });
+    const { stateToken } = await (await fetch(`${base}?profile=${profile}&sessionId=${sessionId}&turn=2`)).json() as { stateToken: string };
+    const rewound = await post('', { profile, sessionId, turn: 2, files: true, stateToken });
     assert.equal(rewound.status, 200);
     assert.equal((await post('/undo', { profile, sessionId })).status, 200);
     const again = await post('/undo', { profile, sessionId });
     assert.equal(again.status, 409);
     assert.equal((await again.json() as { error: string }).error, 'chat_rewind_nothing_to_undo');
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((done) => server.close(() => done()));
+  }
+}));
+
+test('an undo whose log write fails leaves files and transcript consistent', { timeout: 30_000, skip: process.getuid?.() === 0 && 'root ignores file permissions' }, withSession(async (env) => {
+  await env.turn('first');
+  await env.turn('second');
+  await rewindFiles(env, 2);
+  const log = join(env.stateDir, `project-${profile}`, `session-${env.session.id}`, 'session.jsonl');
+  chmodSync(log, 0o444);
+  try {
+    await assert.rejects(undoChatRewind(profile, env.session.id));
+  } finally {
+    chmodSync(log, 0o644);
+  }
+  assert.equal(kept(env), 'first\n', 'files stay rewound because the transcript does');
+  assert.deepEqual(env.userTexts(), ['first']);
+  await undoChatRewind(profile, env.session.id);
+  assert.equal(kept(env), 'second\n');
+  assert.deepEqual(env.userTexts(), ['first', 'second']);
+}));
+
+test('a planning chat seeded before the seed flag cannot be rewound to its opening message', { timeout: 30_000 }, withSession(async (env) => {
+  const opts = { stateDir: env.stateDir, sessionId: env.session.id };
+  appendEvents(profile, [
+    { type: 'turn/start', seq: 1, turn: 1, timestamp: 1000 },
+    { type: 'user/message', seq: 2, turn: 1, text: 'Plan the release', source: 'prompt', timestamp: 1000 },
+    { type: 'turn/end', seq: 3, turn: 1, reason: { kind: 'complete' }, timestamp: 1000 }
+  ], opts);
+  await env.turn('first');
+  await assert.rejects(rewindChatSession(profile, env.session.id, 1, false, null), code('chat_rewind_seed'));
+}));
+
+test('a slow checkpoint delays the turn only briefly and that turn has no files rewind', { timeout: 30_000 }, withSession(async (env) => {
+  process.env.PARASAUR_CHAT_CHECKPOINT_WAIT_MS = '300';
+  let unblock!: () => void;
+  const held = withWorktreeLock(env.worktree, () => new Promise<void>((done) => { unblock = done; }));
+  const started = Date.now();
+  await env.turn('first');
+  assert.ok(Date.now() - started < 5_000, 'the turn did not wait for the checkpoint');
+  unblock();
+  await held;
+  const turns = foldSession(profile, { stateDir: env.stateDir, sessionId: env.session.id }).turns;
+  assert.ok(turns.some((turn) => turn.role === 'system' && /cannot be rewound/.test(turn.text)), 'the transcript says so');
+  await assert.rejects(rewindChatSession(profile, env.session.id, 1, true, 'a'.repeat(64)), code('chat_rewind_no_checkpoint'));
+}));
+
+test('observed skills ignore turns hidden by a rewind', { timeout: 30_000 }, withSession(async (env) => {
+  await env.turn('first');
+  await env.turn('second');
+  const opts = { stateDir: env.stateDir, sessionId: env.session.id };
+  const events = readLog(profile, opts);
+  const seq = Math.max(...events.map((event) => event.seq));
+  appendEvents(profile, [
+    { type: 'skills/applied', seq: seq + 1, turn: 1, backend: 'hermes', source: 'session', skills: [{ id: 'kept', version: '1' }], timestamp: 1 },
+    { type: 'skills/applied', seq: seq + 2, turn: 2, backend: 'hermes', source: 'session', skills: [{ id: 'hidden', version: '1' }], timestamp: 2 }
+  ], opts);
+  await rewindChatSession(profile, env.session.id, 2, false, null);
+  const server = http.createServer(createServer({}));
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+  try {
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/skills/bindings?profile=${profile}&backend=hermes&sessionId=${env.session.id}`;
+    const body = await (await fetch(url)).json() as { observedSkills: { id: string }[] | null };
+    assert.deepEqual(body.observedSkills?.map((skill) => skill.id), ['kept']);
   } finally {
     server.closeAllConnections();
     await new Promise<void>((done) => server.close(() => done()));

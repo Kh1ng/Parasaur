@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -9,6 +9,7 @@ import {
   CheckpointBlockedError,
   CheckpointRestoreError,
   CheckpointStaleError,
+  checkpointGit,
   prepareRestore,
   previewRestore,
   recordTurnCheckpoint,
@@ -221,6 +222,105 @@ test('turn checkpoints are capped, and recording a turn drops checkpoints of tha
     assert.equal(await turnCheckpoint(store, 52), null);
     assert.ok(await turnCheckpoint(store, 39));
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('rollback never follows a symlink out of the worktree', { skip: process.getuid?.() === 0 && 'root ignores directory permissions' }, async () => {
+  const { root, worktree, store } = fixture();
+  const outside = join(root, 'outside');
+  try {
+    mkdirSync(join(worktree, 'a'));
+    writeFileSync(join(worktree, 'a', 'keep'), 'checkpoint\n');
+    mkdirSync(join(worktree, 'zz'));
+    writeFileSync(join(worktree, 'zz', 'locked'), 'z1\n');
+    await recordTurnCheckpoint(store, 1);
+    const ref = (await turnCheckpoint(store, 1))!;
+    mkdirSync(outside);
+    writeFileSync(join(outside, 'keep'), 'not yours\n');
+    rmSync(join(worktree, 'a'), { recursive: true });
+    symlinkSync(outside, join(worktree, 'a'));
+    writeFileSync(join(worktree, 'zz', 'locked'), 'z2\n');
+    const prepared = await prepareRestore(store, ref);
+    chmodSync(join(worktree, 'zz'), 0o555);
+    try {
+      await assert.rejects(prepared.apply(), (error: unknown) => error instanceof CheckpointRestoreError && error.rolledBack);
+    } finally {
+      chmodSync(join(worktree, 'zz'), 0o755);
+    }
+    assert.equal(read(join(outside, 'keep')), 'not yours\n', 'the file outside the worktree is untouched');
+    assert.ok(lstatSync(join(worktree, 'a')).isSymbolicLink(), 'the symlink is back');
+    assert.equal(read(join(worktree, 'zz', 'locked')), 'z2\n');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('checkpoints survive garbage collection in the user repository', async () => {
+  const { root, checkout, worktree, store } = fixture();
+  try {
+    writeFileSync(join(worktree, 'only-here.txt'), 'committed then rewritten away\n');
+    git(worktree, 'add', 'only-here.txt');
+    git(worktree, 'commit', '--quiet', '-m', 'temporary');
+    await recordTurnCheckpoint(store, 1);
+    const ref = (await turnCheckpoint(store, 1))!;
+    git(worktree, 'reset', '--quiet', '--hard', 'HEAD~1');
+    git(checkout, 'reflog', 'expire', '--expire=now', '--all');
+    git(checkout, 'gc', '--quiet', '--prune=now');
+
+    await restore(store, ref);
+    assert.equal(read(join(worktree, 'only-here.txt')), 'committed then rewritten away\n');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a mode-only change is previewed and rewound', async () => {
+  const { root, worktree, store } = fixture();
+  try {
+    writeFileSync(join(worktree, 'secret.key'), 'key\n');
+    chmodSync(join(worktree, 'secret.key'), 0o600);
+    await recordTurnCheckpoint(store, 1);
+    const ref = (await turnCheckpoint(store, 1))!;
+    chmodSync(join(worktree, 'secret.key'), 0o644);
+    assert.deepEqual((await previewRestore(store, ref)).changes, [{ action: 'replace', path: 'secret.key' }]);
+    await restore(store, ref);
+    assert.equal(statSync(join(worktree, 'secret.key')).mode & 0o777, 0o600);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('paths excluded at the checkpoint stay listed as not covered after they are gone', async () => {
+  const { root, worktree, store } = fixture();
+  try {
+    writeFileSync(join(worktree, 'big.bin'), Buffer.alloc(CHECKPOINT_MAX_FILE_BYTES + 1));
+    await recordTurnCheckpoint(store, 1);
+    const ref = (await turnCheckpoint(store, 1))!;
+    rmSync(join(worktree, 'big.bin'));
+    assert.deepEqual((await previewRestore(store, ref)).notCovered, ['big.bin']);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('git stdin errors reject the call instead of crashing the process', async () => {
+  const { root, store } = fixture();
+  const crashes: unknown[] = [];
+  const onCrash = (error: unknown) => crashes.push(error);
+  process.on('uncaughtException', onCrash);
+  try {
+    // `git version` never reads stdin, so a large input hits a closed pipe.
+    for (let attempt = 0; attempt < 5; attempt++) {
+      await checkpointGit(store, ['version'], { input: 'x'.repeat(8 * 1024 * 1024) }).catch(() => undefined);
+    }
+    const abort = new AbortController();
+    abort.abort();
+    await assert.rejects(checkpointGit(store, ['hash-object', '--stdin'], { input: 'x', signal: abort.signal }));
+    await new Promise((settle) => setTimeout(settle, 50));
+    assert.deepEqual(crashes, []);
+  } finally {
+    process.off('uncaughtException', onCrash);
     rmSync(root, { recursive: true, force: true });
   }
 });

@@ -165,7 +165,7 @@ import {
   setSkillBindings,
   skillBindingSummary
 } from './skillBank.js';
-import { readLog as readManagerChatLog } from './managerChat/sessionLog.js';
+import { readLog as readManagerChatLog, visibleEvents as visibleChatEvents } from './managerChat/sessionLog.js';
 import {
   getPendingCommits,
   readAdminUpdateState,
@@ -316,7 +316,8 @@ function isReportGroupBy(value: unknown): value is ReportGroupBy {
 
 function observedSkills(profile: string, backend: string, sessionId?: string): { id: string; version: string }[] | null {
   const options = sessionId && sessionId !== 'default' ? { sessionId } : {};
-  const applied = readManagerChatLog(profile, options)
+  // A rewind hides later turns; their skills are no longer what was applied.
+  const applied = visibleChatEvents(readManagerChatLog(profile, options))
     .reverse()
     .find((event: ChatSessionEvent) => event.type === 'skills/applied' && event.backend === backend);
   return applied?.type === 'skills/applied' ? applied.skills : null;
@@ -2539,10 +2540,11 @@ export function createServer(
   app.post('/api/manager-chat/sessions/rewind', requireOwner, async (req, res) => {
     const { profile, sessionId, turn } = rewindTarget(req.body);
     const stateToken = req.body?.stateToken;
-    if (!sessionId || turn === null || typeof req.body?.files !== 'boolean' || (stateToken !== undefined && stateToken !== null && (typeof stateToken !== 'string' || !/^[0-9a-f]{40,64}$/.test(stateToken)))) {
-      return void res.status(400).json({ error: 'invalid_request', message: 'sessionId, a positive integer turn and files are required.' });
+    const validToken = typeof stateToken === 'string' && /^[0-9a-f]{64}$/.test(stateToken);
+    if (!sessionId || turn === null || typeof req.body?.files !== 'boolean' || (req.body.files && !validToken)) {
+      return void res.status(400).json({ error: 'invalid_request', message: 'sessionId, a positive integer turn and files are required, and a files rewind needs the preview stateToken.' });
     }
-    try { res.json(await rewindChatSession(profile, sessionId, turn, req.body.files, stateToken ?? null)); } catch (error) { rewindFailure(res, error); }
+    try { res.json(await rewindChatSession(profile, sessionId, turn, req.body.files, req.body.files ? stateToken : null)); } catch (error) { rewindFailure(res, error); }
   });
   app.post('/api/manager-chat/sessions/rewind/undo', requireOwner, async (req, res) => {
     const { profile, sessionId } = rewindTarget(req.body);

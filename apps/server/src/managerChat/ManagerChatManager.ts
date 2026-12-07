@@ -37,7 +37,7 @@ import {
 import { autoApprovedOption } from './permissionPolicy.js';
 import { effectiveContextPolicy, buildMemoryPrompt } from '../gatewaySettingsStore.js';
 import { appendEvents, createEventWriter, deriveModelHistory, foldSession, loadLog, nextSeqAndTurn, seedOpeningMessage, type SessionLogOptions } from './sessionLog.js';
-import { recordTurnCheckpoint, withWorktreeLock } from './chatCheckpoints.js';
+import { recordTurnCheckpoint, warmCheckpointStore, withWorktreeLock } from './chatCheckpoints.js';
 import {
   archiveSession,
   chatTitleFromText,
@@ -57,6 +57,7 @@ import {
 import { previewProxy, detectDevPort, loopbackHttpReady } from './previewProxy.js';
 import { runProfileList, runSubscriptionRoutes, runQuotaFailure, type SubscriptionRoute, type QuotaFailure } from '../gahCli.js';
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import type { ChatSessionEvent, ChatTranscriptTurn, ChatUsage, Skill } from '@git-agent-harness/contracts';
 import type { ProfileSummary } from '@git-agent-harness/contracts';
 import { resolveSkillBindings } from '../skillBank.js';
@@ -332,6 +333,7 @@ export async function createChatSession(profile: string, backend?: string, model
     { profile, profileInfo, backend: backend ?? backendForProfile(profile), backendInstance: backendInstance ?? null, model: model ?? null, reasoningEffort: reasoningEffort ?? null, title, ...workspace },
     chatSessionStoreOptions
   );
+  if (session.worktreePath) warmCheckpoints(profile, session.id, session.worktreePath);
   return storeSession(rememberWorkspace(session, route), chatSessionStoreOptions);
 }
 
@@ -377,6 +379,12 @@ export async function archiveChatSession(
   const route = await chatRoute(profile, localChatNodeId(), undefined, false);
   const profileInfo = await findProfileInfo(route.profileName);
   if (!profileInfo) throw new Error(`Profile '${profile}' not found`);
+  const worktree = getSession(profile, sessionId, chatSessionStoreOptions)?.worktreePath;
+  if (worktree) {
+    // Stop a background checkpoint warm-up before its store is deleted.
+    checkpointWarmups.get(worktree)?.abort();
+    await withWorktreeLock(worktree, async () => undefined);
+  }
   try {
     return await archiveSession(profile, sessionId, profileInfo, chatSessionStoreOptions, settlement, details);
   } finally {
@@ -939,26 +947,51 @@ export async function runTurn(
   return { ...result, backend: chosen.backend, backendInstance: chosen.instance, handoff: result.handoff ? { ...result.handoff, reason: `${result.handoff.reason}${modelNote ? ` ${modelNote}` : ''}`, from: `${source.backend}${source.instance ? ` [${source.instance}]` : ''}`, to: `${chosen.backend}${chosen.instance ? ` [${chosen.instance}]` : ''}` } : null };
 }
 
-/** Longest a turn waits for its checkpoint; the turn then runs without one. */
-export const CHECKPOINT_WAIT_MS = 30_000;
+/** Longest a turn waits for its checkpoint; past it the turn runs without
+ * one. PARASAUR_CHAT_CHECKPOINT_WAIT_MS overrides it. */
+const DEFAULT_CHECKPOINT_WAIT_MS = 3_000;
+
+function checkpointWaitMs(): number {
+  const raw = Number.parseInt(process.env.PARASAUR_CHAT_CHECKPOINT_WAIT_MS ?? '', 10);
+  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_CHECKPOINT_WAIT_MS;
+}
+
+/** Background store warm-ups, by worktree; a turn start cancels its own. */
+const checkpointWarmups = new Map<string, AbortController>();
+
+/** While the session is idle, brings its checkpoint store up to date so the
+ * next turn's snapshot only looks at what changed. Best effort. */
+function warmCheckpoints(profile: string, sessionId: string, worktree: string): void {
+  checkpointWarmups.get(worktree)?.abort();
+  const abort = new AbortController();
+  checkpointWarmups.set(worktree, abort);
+  const store = { dir: checkpointDir(profile, sessionId, chatSessionStoreOptions), worktree };
+  void withWorktreeLock(worktree, async () => { if (existsSync(worktree)) await warmCheckpointStore(store, abort.signal); })
+    .catch((error) => { if (!abort.signal.aborted) console.error(`[managerChat] checkpoint warm-up failed for ${chatKey(profile, sessionId)}: ${errorMessage(error)}`); })
+    .finally(() => { if (checkpointWarmups.get(worktree) === abort) checkpointWarmups.delete(worktree); });
+}
 
 /** Records the files before a turn so a rewind can return to it. Never
- * fails or holds the turn past CHECKPOINT_WAIT_MS: a checkpoint that fails
- * or times out is aborted, and the turn simply has none. */
-async function checkpointBeforeTurn(profile: string, sessionId: string, worktree: string, turn: number): Promise<void> {
+ * fails, and never holds the turn past checkpointWaitMs(): a checkpoint
+ * that fails or runs late is aborted, and the turn has none. Returns
+ * whether the checkpoint was recorded. */
+async function checkpointBeforeTurn(profile: string, sessionId: string, worktree: string, turn: number): Promise<boolean> {
+  checkpointWarmups.get(worktree)?.abort();
   const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort(new Error('checkpoint timed out')), CHECKPOINT_WAIT_MS);
+  const timer = setTimeout(() => abort.abort(new Error('checkpoint timed out')), checkpointWaitMs());
   timer.unref?.();
   const store = { dir: checkpointDir(profile, sessionId, chatSessionStoreOptions), worktree };
   const job = withWorktreeLock(worktree, () => recordTurnCheckpoint(store, turn, abort.signal));
-  job.catch(() => undefined); // still settles after a timeout; its failure is reported below or ignored
+  job.catch(() => undefined); // settles after a timeout too; aborted work releases the lock
   const timedOut = new Promise<void>((resolve) => abort.signal.addEventListener('abort', () => resolve(), { once: true }));
   try {
     await Promise.race([job, timedOut]);
     if (abort.signal.aborted) throw abort.signal.reason;
+    return true;
   } catch (error) {
     abort.abort();
     console.error(`[managerChat] checkpoint before turn ${turn} failed for ${chatKey(profile, sessionId)}: ${errorMessage(error)}`);
+    return false;
   } finally {
     clearTimeout(timer);
   }
@@ -1191,7 +1224,7 @@ export function sendManagerChatMessage(
     const existing = loadLog(profile, sessionOpts);
     const history = deriveModelHistory(existing);
     const turnNo = existing.reduce((highest, event) => Math.max(highest, event.turn), 0) + 1;
-    if (sessionContext.worktree) await checkpointBeforeTurn(profile, sessionId!, sessionContext.worktree, turnNo);
+    const checkpointed = sessionContext.worktree ? await checkpointBeforeTurn(profile, sessionId!, sessionContext.worktree, turnNo) : true;
     const now = Date.now();
     const compaction = isCompactionCommand(message);
     let resolveCancel!: () => void;
@@ -1224,7 +1257,11 @@ export function sendManagerChatMessage(
     appendEvents(profile, [
       ...(compaction ? [{ type: 'compaction/start' as const, seq: ++active.seq, turn: turnNo, timestamp: now }] : []),
       { type: 'turn/start', seq: ++active.seq, turn: turnNo, timestamp: now },
-      { type: 'user/message', seq: ++active.seq, turn: turnNo, text: message, source: 'prompt', timestamp: now }
+      { type: 'user/message', seq: ++active.seq, turn: turnNo, text: message, source: 'prompt', timestamp: now },
+      ...(checkpointed ? [] : [{
+        type: 'harness/error' as const, seq: ++active.seq, turn: turnNo,
+        text: 'The files were not checkpointed before this message in time, so its files cannot be rewound.', timestamp: now
+      }])
     ], sessionOpts);
     updatedPublisher?.({
       type: 'manager.chat.updated',
@@ -1533,6 +1570,7 @@ export function sendManagerChatMessage(
       // the pending set() and leaks the listener.
       await Promise.allSettled(active.previewSets);
       if (sessionId && sessionId !== 'default') touchSession(profile, sessionId, chatSessionStoreOptions);
+      if (sessionContext.worktree) warmCheckpoints(profile, sessionId!, sessionContext.worktree);
     }
     } finally {
       activeProfiles.delete(key);
