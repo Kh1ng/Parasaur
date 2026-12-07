@@ -16,6 +16,12 @@ describe('command registry invariants', () => {
     expect(findConflicts(COMMAND_DEFS.map((def) => ({ id: def.id, combo: bindings[def.id] ?? null })))).toEqual([]);
   });
 
+  it('avoids the macOS DevTools console and Linux Unicode input chords', () => {
+    const defaults = COMMAND_DEFS.map((def) => def.defaultKey);
+    expect(defaults).not.toContain('mod+alt+j');
+    expect(defaults).not.toContain('mod+shift+u');
+  });
+
   it('has exactly one page command per main-panel destination, numbered mod+alt+1..9', () => {
     const pageDefs = COMMAND_DEFS.filter((def) => def.id.startsWith('page.'));
     expect(pageDefs).toHaveLength(9);

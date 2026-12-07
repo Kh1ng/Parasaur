@@ -113,6 +113,45 @@ test('choosing Toggle docked chat panel from the palette keeps focus on a surviv
   await expect(page.getByRole('complementary', { name: 'Chat' })).toHaveCount(0);
   expect(await page.evaluate(() => document.activeElement === document.body)).toBe(false);
   expect(await page.evaluate(() => document.activeElement?.id || document.activeElement?.getAttribute('aria-label'))).toBeTruthy();
+  await page.keyboard.press('Control+Alt+x');
+  await expect(page.getByRole('complementary', { name: 'Chat' })).toBeVisible();
+});
+
+test.describe('palette dismissal on a touch screen', () => {
+  test.use({ hasTouch: true, viewport: { width: 390, height: 700 } });
+
+  test('the close button and backdrop both dismiss the palette and restore focus', async ({ page }) => {
+    await page.goto('/?page=chat&profile=fixture&chat=default');
+    const composer = page.getByPlaceholder(/Message the manager/);
+    const dialog = page.getByRole('dialog', { name: 'Command palette' });
+
+    await composer.focus();
+    await page.keyboard.press('Control+k');
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByRole('button', { name: 'Close command palette' })).toBeVisible();
+    await dialog.getByRole('button', { name: 'Close command palette' }).tap();
+    await expect(dialog).toHaveCount(0);
+    await expect(composer).toBeFocused();
+
+    await page.keyboard.press('Control+k');
+    await dialog.getByRole('combobox').tap();
+    await expect(dialog).toBeVisible();
+    await page.touchscreen.tap(1, 1);
+    await expect(dialog).toHaveCount(0);
+    await expect(composer).toBeFocused();
+  });
+});
+
+test('keyboard shortcuts help lists both commands in one Commands section', async ({ page }) => {
+  await page.goto('/?side=settings');
+  await page.getByRole('button', { name: 'View shortcuts' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Keyboard shortcuts' });
+  const group = dialog.getByRole('region', { name: 'Commands', exact: true });
+  await expect(group).toHaveCount(1);
+  await expect(group.getByText('Open command palette')).toBeVisible();
+  await expect(group.getByText('Show keyboard shortcuts')).toBeVisible();
+  await page.keyboard.press('Control+Alt+y');
+  await expect(dialog).toHaveCount(0);
 });
 
 test('next chat cycles the default conversation into a live session', async ({ page, request }) => {
@@ -125,4 +164,11 @@ test('next chat cycles the default conversation into a live session', async ({ p
   await page.keyboard.press('Control+Shift+ArrowUp');
   // Back to the default conversation: the chat param is removed (null session).
   await expect(page).not.toHaveURL(/[?&]chat=mock-session-1/);
+
+  const composer = page.getByPlaceholder(/Message the manager/);
+  await composer.focus();
+  await page.keyboard.press('Control+k');
+  const palette = page.getByRole('dialog', { name: 'Command palette' });
+  await expect(palette.getByRole('option', { name: /Next chat/ })).toBeVisible();
+  await expect(palette.getByRole('option', { name: /Previous chat/ })).toBeVisible();
 });

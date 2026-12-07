@@ -29,11 +29,12 @@ export function ShortcutsHelpDialog({ open, onClose, commands, remaps }: { open:
     const map = new Map<string, Command[]>();
     for (const command of commands) {
       const family = command.id.split('.')[0] ?? 'other';
-      const list = map.get(family) ?? [];
+      const title = GROUP_TITLES[family] ?? family;
+      const list = map.get(title) ?? [];
       list.push(command);
-      map.set(family, list);
+      map.set(title, list);
     }
-    return [...map.entries()].map(([family, list]) => ({ title: GROUP_TITLES[family] ?? family, commands: list }));
+    return [...map.entries()];
   }, [commands]);
 
   return (
@@ -48,13 +49,13 @@ export function ShortcutsHelpDialog({ open, onClose, commands, remaps }: { open:
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto p-4">
           <p className="mb-3 text-xs text-secondary">
-            {isMac ? 'Cmd is ⌘, Option is ⌥, Shift is ⇧.' : 'Mod is Ctrl.'} Remap any binding in Settings → General → Keyboard shortcuts. Shortcuts without a modifier do not fire while typing.
+            {isMac ? 'Cmd is ⌘, Option is ⌥, Shift is ⇧.' : 'Mod is Ctrl.'} Remap any binding in Settings → General → Keyboard shortcuts. While editing text, plain keys and Shift+arrow chords keep their usual behavior.
           </p>
-          {groups.map((group) => (
-            <section key={group.title} className="mb-4 last:mb-0" aria-label={group.title}>
-              <h3 className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-muted">{group.title}</h3>
+          {groups.map(([title, groupCommands]) => (
+            <section key={title} className="mb-4 last:mb-0" aria-label={title}>
+              <h3 className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-muted">{title}</h3>
               <ul className="divide-y divide-subtle rounded-md border border-subtle">
-                {group.commands.map((command) => {
+                {groupCommands.map((command) => {
                   const binding = bindings[command.id];
                   return (
                     <li key={command.id} className="flex items-center justify-between gap-3 px-3 py-2">

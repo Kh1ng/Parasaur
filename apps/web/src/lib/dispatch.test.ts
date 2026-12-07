@@ -57,6 +57,15 @@ describe('pickCommand editable-target guard', () => {
     expect(pick(modK(), { target: textarea })?.id).toBe('palette.open');
   });
 
+  it.each(['INPUT', 'TEXTAREA'])('preserves modified arrow selection inside %s', (tagName) => {
+    for (const key of ['ArrowUp', 'ArrowDown']) {
+      const event = keyEvent({ key, code: key, ctrlKey: true, shiftKey: true });
+      const remaps = { 'chat.new': `mod+shift+${key}` };
+      expect(pick(event, { remaps, target: { tagName } })).toBeNull();
+      expect(pick(event, { remaps })?.id).toBe('chat.new');
+    }
+  });
+
   it('fires plain keys on non-editable targets', () => {
     expect(pick(keyEvent({ key: '/', code: 'Slash' }), { target: { tagName: 'BUTTON' } })?.id).toBe('chat.focusComposer');
   });

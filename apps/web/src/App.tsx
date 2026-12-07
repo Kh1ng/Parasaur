@@ -185,12 +185,11 @@ export function App({ standaloneEmbedContext = null }: { /** A standalone link (
   const clearChatCommand = useUiStore((state) => state.clearChatCommand);
   useEffect(() => { if (!chatVisible) clearChatCommand(); }, [chatVisible, clearChatCommand]);
   const isMac = useMemo(() => isMacPlatform(), []);
-  const getWhen = (): CommandWhen => ({
+  const when: CommandWhen = {
     turnRunning: chatTurnRunning,
-    composerFocused: document.activeElement instanceof HTMLElement && document.activeElement.closest('.chat-composer') !== null,
     embedActive: embedContext !== null
-  });
-  useShortcuts({ commands, remaps: shortcutRemaps, getWhen, isMac });
+  };
+  useShortcuts({ commands, remaps: shortcutRemaps, when, isMac });
   const paletteBinding = useMemo(() => {
     const resolved = resolveBindings(commands, shortcutRemaps)['palette.open'];
     return resolved ? formatCombo(resolved, isMac) : null;
@@ -336,7 +335,7 @@ export function App({ standaloneEmbedContext = null }: { /** A standalone link (
       )}
       {selectedWorkId && workDetail(selectedWorkId, () => setSelectedWorkId(null))}
       <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} commands={commands} remaps={shortcutRemaps}
-        when={getWhen()} embedActive={embedContext !== null} onOpenChat={ensureChat} />
+        when={when} embedActive={embedContext !== null} onOpenChat={ensureChat} />
       <ShortcutsHelpDialog open={shortcutsHelpOpen} onClose={() => setShortcutsHelpOpen(false)} commands={commands} remaps={shortcutRemaps} />
     </div>
   );

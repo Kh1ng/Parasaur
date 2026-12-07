@@ -12,14 +12,14 @@ import type { Command, CommandWhen } from '../lib/commands.js';
 export function useShortcuts(options: {
   commands: Command[];
   remaps: Record<string, string | null>;
-  getWhen: () => CommandWhen;
+  when: CommandWhen;
   isMac: boolean;
 }): void {
   const stateRef = useRef(options);
   stateRef.current = options;
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      const { commands, remaps, getWhen, isMac } = stateRef.current;
+      const { commands, remaps, when, isMac } = stateRef.current;
       // Modal presence is tracked separately from ownership: a modal labelled
       // only via aria-labelledby has no aria-label, but still blocks every
       // command. The topmost modal is the last one in the :modal list.
@@ -30,7 +30,7 @@ export function useShortcuts(options: {
         target: event.target,
         commands,
         remaps,
-        when: getWhen(),
+        when,
         modalOpen: modals.length > 0,
         modalOwner: top ? top.getAttribute('aria-label') : null,
         isMac

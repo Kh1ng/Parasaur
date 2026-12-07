@@ -11,7 +11,8 @@
  *
  * Default keys avoid chords the OS or browsers take first: no Cmd+Shift+3/4/5
  * (macOS screenshots), no Cmd+Shift+H (Chrome/Edge Home on macOS), no
- * Ctrl+Alt+arrows (Linux workspace switch / Intel rotation). `mod+k` stays:
+ * Ctrl+Alt+arrows (Linux workspace switch / Intel rotation), no Cmd+Option+J
+ * (DevTools Console), and no Ctrl+Shift+U (Linux Unicode input). `mod+k` stays:
  * unlike mod+l/t/n/w it is delivered to the page and preventDefault-able in
  * Chrome, Edge and Firefox, and the shell also has a visible palette button.
  */
@@ -22,7 +23,6 @@ import type { Page } from './navigationState.js';
 /** Live context a `when` condition can test against. */
 export interface CommandWhen {
   turnRunning: boolean;
-  composerFocused: boolean;
   /** The standalone GitLab pop-out/context view is showing; commands must not
    * navigate away from it. */
   embedActive: boolean;
@@ -71,13 +71,13 @@ const pageDefs: CommandDef[] = mainNavDestinations().map((destination, index) =>
 
 export const COMMAND_DEFS: CommandDef[] = [
   { id: 'palette.open', label: 'Open command palette', hint: 'commands search actions', defaultKey: 'mod+k', dialog: 'Command palette', run: (actions) => actions.togglePalette() },
-  { id: 'shortcuts.help', label: 'Show keyboard shortcuts', hint: 'help bindings keys', defaultKey: 'mod+shift+u', dialog: 'Keyboard shortcuts', run: (actions) => actions.toggleShortcutsHelp() },
+  { id: 'shortcuts.help', label: 'Show keyboard shortcuts', hint: 'help bindings keys', defaultKey: 'mod+alt+y', dialog: 'Keyboard shortcuts', run: (actions) => actions.toggleShortcutsHelp() },
   { id: 'chat.new', label: 'New chat', hint: 'conversation', defaultKey: 'mod+alt+n', when: (ctx) => !ctx.embedActive, run: (actions) => { actions.ensureChat(); actions.issueChatCommand('newChat'); } },
   { id: 'chat.focusComposer', label: 'Focus chat composer', hint: 'type message input write', defaultKey: '/', when: (ctx) => !ctx.embedActive, run: (actions) => { actions.ensureChat(); actions.issueChatCommand('focusComposer'); } },
   { id: 'chat.stop', label: 'Stop the running turn', hint: 'cancel interrupt abort', defaultKey: 'mod+shift+x', when: (ctx) => ctx.turnRunning, run: (actions) => actions.issueChatCommand('stopTurn') },
-  { id: 'chat.toggleDock', label: 'Toggle docked chat panel', hint: 'sidebar panel dock', defaultKey: 'mod+alt+j', when: (ctx) => !ctx.embedActive, run: (actions) => actions.toggleChat() },
-  { id: 'chat.next', label: 'Next chat', hint: 'cycle conversation session', defaultKey: 'mod+shift+ArrowDown', when: (ctx) => !ctx.composerFocused && !ctx.embedActive, run: (actions) => { actions.ensureChat(); actions.issueChatCommand('nextChat'); } },
-  { id: 'chat.prev', label: 'Previous chat', hint: 'cycle conversation session', defaultKey: 'mod+shift+ArrowUp', when: (ctx) => !ctx.composerFocused && !ctx.embedActive, run: (actions) => { actions.ensureChat(); actions.issueChatCommand('prevChat'); } },
+  { id: 'chat.toggleDock', label: 'Toggle docked chat panel', hint: 'sidebar panel dock', defaultKey: 'mod+alt+x', when: (ctx) => !ctx.embedActive, run: (actions) => actions.toggleChat() },
+  { id: 'chat.next', label: 'Next chat', hint: 'cycle conversation session', defaultKey: 'mod+shift+ArrowDown', when: (ctx) => !ctx.embedActive, run: (actions) => { actions.ensureChat(); actions.issueChatCommand('nextChat'); } },
+  { id: 'chat.prev', label: 'Previous chat', hint: 'cycle conversation session', defaultKey: 'mod+shift+ArrowUp', when: (ctx) => !ctx.embedActive, run: (actions) => { actions.ensureChat(); actions.issueChatCommand('prevChat'); } },
   ...pageDefs
 ];
 

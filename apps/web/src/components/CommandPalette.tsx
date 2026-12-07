@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { X } from 'lucide-react';
 import type { ChatSessionProjectGroup } from '@git-agent-harness/contracts';
 import { gahApi } from '../api/client.js';
 import { rankItems } from '../lib/fuzzyFilter.js';
@@ -38,6 +39,7 @@ export function CommandPalette({ open, onClose, commands, remaps, when, embedAct
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const pointerStartedOnBackdrop = useRef(false);
   const [query, setQuery] = useState('');
   const [index, setIndex] = useState(0);
   const isMac = useMemo(() => isMacPlatform(), []);
@@ -111,6 +113,8 @@ export function CommandPalette({ open, onClose, commands, remaps, when, embedAct
     () => rankItems(query, items, (item) => `${item.label} ${item.detail} ${item.keywords}`),
     [query, items]
   );
+  const lastIndex = Math.max(0, filtered.length - 1);
+  if (index > lastIndex) setIndex(lastIndex);
   useEffect(() => { setIndex(0); }, [query]);
   useEffect(() => {
     dialog.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
@@ -143,7 +147,7 @@ export function CommandPalette({ open, onClose, commands, remaps, when, embedAct
     if (shouldIgnoreKeyEvent(event.nativeEvent)) return;
     if (event.key === 'ArrowDown') {
       event.preventDefault();
-      setIndex((current) => Math.min(current + 1, filtered.length - 1));
+      setIndex((current) => Math.min(current + 1, lastIndex));
     } else if (event.key === 'ArrowUp') {
       event.preventDefault();
       setIndex((current) => Math.max(current - 1, 0));
@@ -156,23 +160,33 @@ export function CommandPalette({ open, onClose, commands, remaps, when, embedAct
 
   return (
     <dialog ref={dialog} onClose={onClose} aria-label="Command palette"
+      onPointerDown={(event) => { pointerStartedOnBackdrop.current = event.target === event.currentTarget; }}
+      onClick={(event) => {
+        if (pointerStartedOnBackdrop.current && event.target === event.currentTarget) dialog.current?.close();
+      }}
       className="card w-[min(36rem,calc(100vw-2rem-env(safe-area-inset-left)-env(safe-area-inset-right)))] max-h-[70dvh] p-0 backdrop:bg-scrim/70">
       <div className="flex max-h-[70dvh] flex-col">
-        <input
-          ref={inputRef}
-          type="text"
-          role="combobox"
-          aria-autocomplete="list"
-          aria-expanded="true"
-          aria-controls="command-palette-options"
-          aria-activedescendant={filtered[index] ? `command-palette-option-${index}` : undefined}
-          aria-label="Search commands, pages, projects, and chats"
-          value={query}
-          onChange={(event) => setQuery(event.target.value)}
-          onKeyDown={onInputKeyDown}
-          placeholder="Type a command or search…"
-          className="w-full border-b border-subtle bg-transparent px-4 py-3 text-sm text-primary placeholder:text-muted focus:outline-none"
-        />
+        <div className="flex shrink-0 border-b border-subtle">
+          <input
+            ref={inputRef}
+            type="text"
+            role="combobox"
+            aria-autocomplete="list"
+            aria-expanded="true"
+            aria-controls="command-palette-options"
+            aria-activedescendant={filtered[index] ? `command-palette-option-${index}` : undefined}
+            aria-label="Search commands, pages, projects, and chats"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={onInputKeyDown}
+            placeholder="Type a command or search…"
+            className="min-w-0 flex-1 bg-transparent px-4 py-3 text-sm text-primary placeholder:text-muted focus:outline-none"
+          />
+          <button type="button" onClick={() => dialog.current?.close()} aria-label="Close command palette"
+            className="inline-flex min-h-11 min-w-11 items-center justify-center text-muted hover:text-primary">
+            <X size={16} aria-hidden="true" />
+          </button>
+        </div>
         <p role="status" className="sr-only">
           {query.trim() ? (filtered.length === 0 ? 'No matching commands' : `${filtered.length} results`) : `${filtered.length} results`}
         </p>

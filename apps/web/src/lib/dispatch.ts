@@ -35,7 +35,7 @@ export interface DispatchInput<C extends DispatchableCommand<W>, W> {
  *   composition (incl. the keyCode-229 boundary), or one with AltGraph held
  *   (AltGr reports as Ctrl+Alt on Windows and would otherwise fire mod+alt
  *   bindings while typing a character);
- * - never a plain key while the target is an editable element;
+ * - never a plain key or a Shift+arrow selection chord on an editable target;
  * - never underneath an open modal dialog, except the command that owns the
  *   topmost one (a modal labelled only via aria-labelledby owns nothing, so
  *   everything is blocked under it);
@@ -48,7 +48,8 @@ export function pickCommand<C extends DispatchableCommand<W>, W>(input: Dispatch
   if (shouldIgnoreKeyEvent(event)) return null;
   const combo = eventToCombo(event, isMac);
   if (!combo) return null;
-  if (isEditableTarget(target) && !hasModifier(combo)) return null;
+  const extendsSelection = combo.shift && combo.key.startsWith('arrow');
+  if (isEditableTarget(target) && (!hasModifier(combo) || extendsSelection)) return null;
   const bindings = resolveBindings(commands, remaps);
   for (const command of commands) {
     if (modalOpen && command.dialog !== modalOwner) continue;
