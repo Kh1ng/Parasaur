@@ -109,7 +109,7 @@ import { nativeDispatchAuthority, nativeContinuationAuthority } from './nativeDi
 import { runReceiveNativeResult } from './gahCli.js';
 import { chooseDefaultProfile, defaultProfile } from './defaultProfile.js';
 import { nativeWorkerRouter, type NativeWorker } from './nativeWorker.js';
-import { backendForProfile, helperRouteFor, readSettings as readManagerChatSettings, setBackendForProfile, validHelperRoute, writeSettings as writeManagerChatSettings } from './managerChat/settingsStore.js';
+import { backendForProfile, quotaRouteForProfile, helperRouteFor, readSettings as readManagerChatSettings, setBackendForProfile, validHelperRoute, writeSettings as writeManagerChatSettings } from './managerChat/settingsStore.js';
 import { gatewayBaseUrl, gatewayApiKey, gatewayHealth, recall } from './managerChat/memoryGatewayClient.js';
 import { readGatewaySettings, writeGatewaySettings } from './gatewaySettingsStore.js';
 import { detectTailscaleIPv4 } from './tailscaleDetect.js';
@@ -133,7 +133,7 @@ import {
   startChatFromPr as startManagerChatFromPr,
   startSeededChat,
   enqueueManagerWake as enqueueManagerChatWake,
-  findChatProfileInfo
+  findProfileInfo as findChatProfileInfo
 } from './managerChat/ManagerChatManager.js';
 import { PreviewTargetRefusedError } from './managerChat/previewProxy.js';
 import { reclaimChatSessions } from './managerChat/chatMaintenance.js';
@@ -2388,7 +2388,8 @@ export function createServer(
   app.use('/api/manager-chat/attachments', createChatAttachmentRouter({
     defaultProfile,
     nodeRole: node.role === 'worker' ? 'worker' : 'central',
-    profileExists: async (profile) => !!(await findChatProfileInfo(profile))
+    profileExists: async (profile) => !!(await findChatProfileInfo(profile)),
+    defaultBackend: (profile) => quotaRouteForProfile(profile)?.backend ?? backendForProfile(profile)
   }));
 
   // WP2 chat sessions: a session is one conversation bound to one worktree.

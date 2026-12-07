@@ -24,7 +24,6 @@ import { promisify } from 'node:util';
 import type { ChatProfileStorage, ChatSessionSummary, ProfileSummary } from '@git-agent-harness/contracts';
 import { appendEvents, readLog } from './sessionLog.js';
 import { removeChatAttachments } from './chatAttachments.js';
-import { STAGED_ATTACHMENTS_GIT_EXCLUDE_PATHS } from './stagedAttachments.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -264,9 +263,7 @@ export async function publishWorkspace(
   if (!resolved?.session.worktreePath) throw new Error('Session has no writable workspace to carry.');
   const { stdout: status } = await git(resolved.cwd, 'status', '--porcelain');
   if (status.trim()) {
-    // The staged-attachments tree is prompt input, never workspace state:
-    // exclude it from the checkpoint regardless of git's ignore rules.
-    await git(resolved.cwd, 'add', '-A', '--', '.', ...STAGED_ATTACHMENTS_GIT_EXCLUDE_PATHS);
+    await git(resolved.cwd, 'add', '-A');
     await git(resolved.cwd, 'commit', '-m', `gah: save chat handoff ${sessionId}`);
   }
   const { stdout } = await git(resolved.cwd, 'rev-parse', 'HEAD');
@@ -450,11 +447,9 @@ export async function archiveSession(
  * ChatArchiveError, leaving the worktree in place, when it does not.
  */
 async function saveArchivePatch(worktreePath: string, branch: string, dir: string, sessionId: string): Promise<void> {
-  // Stage everything so the patch includes untracked files -- except the
-  // staged-attachments tree, which is prompt input, never workspace state.
-  // The worktree is discarded right after; a refused archive keeps it with
-  // its work staged.
-  await git(worktreePath, 'add', '-A', '--', '.', ...STAGED_ATTACHMENTS_GIT_EXCLUDE_PATHS);
+  // Stage everything so the patch includes untracked files. The worktree is
+  // discarded right after; a refused archive keeps it with its work staged.
+  await git(worktreePath, 'add', '-A');
   const stagedTree = (await git(worktreePath, 'write-tree')).stdout.trim();
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);

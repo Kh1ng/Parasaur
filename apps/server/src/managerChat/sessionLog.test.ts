@@ -452,7 +452,7 @@ test('prompt attachments survive the log and fold back into the user turn', () =
   }
 });
 
-test('replay appends each prompt\'s attachments through the resolver, marking reclaimed ones', () => {
+test('replay names each prompt\'s attachments, marking unusable ones and carrying usable ones', () => {
   const dir = tempStateDir();
   try {
     const attachments = [
@@ -467,10 +467,11 @@ test('replay appends each prompt\'s attachments through the resolver, marking re
     ];
     appendEvents('gah', events, { stateDir: dir });
 
-    // Bytes that exist replay as readable paths...
-    const available = deriveModelHistory(readLog('gah', { stateDir: dir }), (id) =>
-      id === 'aaaa0000aaaa0000' ? { id, name: 'shot.png', kind: 'image', path: '/state/blobs/aaaa0000aaaa0000' } : null);
-    assert.equal(available[0].text, 'see these\n\nAttached files (stored on this machine; read them at these paths):\n- shot.png (image): /state/blobs/aaaa0000aaaa0000\n- data.csv: no longer available (the uploaded file was reclaimed)');
+    // Usable attachments are named and ride the turn (a cold replay
+    // re-sends their bytes); gone or foreign ones are named as unavailable.
+    const available = deriveModelHistory(readLog('gah', { stateDir: dir }), (id) => id === 'aaaa0000aaaa0000');
+    assert.equal(available[0].text, 'see these\n\nAttached files:\n- shot.png (image)\n- data.csv: no longer available');
+    assert.deepEqual(available[0].attachments?.map((attachment) => attachment.id), ['aaaa0000aaaa0000']);
     // Without a resolver the text stays raw (the pre-attachment behavior).
     assert.equal(deriveModelHistory(readLog('gah', { stateDir: dir }))[0].text, 'see these');
   } finally {
@@ -487,7 +488,7 @@ test('an attachment-only turn replays with the note as its text, never empty', (
       assistantMsg(1, 3, 'seen'),
       turnEnd(1, 4)
     ], { stateDir: dir });
-    const history = deriveModelHistory(readLog('gah', { stateDir: dir }), (id) => ({ id, name: 'only.png', kind: 'image', path: '/state/blobs/cccc2222cccc2222' }));
+    const history = deriveModelHistory(readLog('gah', { stateDir: dir }), () => true);
     assert.match(history[0].text, /^Attached files/);
     assert.ok(history[0].text.length > 0);
   } finally {

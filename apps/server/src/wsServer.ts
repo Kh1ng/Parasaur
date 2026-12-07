@@ -7,7 +7,7 @@ import { parseDispatchExecutionOptions } from './dispatchExecutionOptions.js';
 
 import { WebSocket, WebSocketServer } from 'ws';
 import { requiresFleetAuthentication, trustedLanWebSocketMode, webSocketAccessValid, webSocketCanApprovePairing, webSocketAttachmentPrincipal } from './webSocketAuth.js';
-import { attachmentOwners, chatAttachmentAvailability } from './managerChat/chatAttachments.js';
+import { listChatAttachments, mayUseAttachment } from './managerChat/chatAttachments.js';
 import { chatSessionStoreOptions } from './managerChat/chatSessions.js';
 import { SERVER_VERSION } from './server.js';
 import { createServerPushBus } from './serverPushBus.js';
@@ -509,41 +509,14 @@ async function handleSendCommand(ws: WebSocket, message: Extract<ClientMessage, 
   }
 }
 
-/** The single access rule for using attachment ids over the WS: bound to
- * the uploading principal, refused outright for credentialless
- * trusted-LAN sockets. Returns a user-safe denial or null when allowed. */
-function attachmentUseDenied(ws: WebSocket, profile: string, sessionId: string | undefined, ids: string[]): string | null {
-  const principal = webSocketAttachmentPrincipal(ws);
-  if (!principal) return 'This connection is no longer authorized.';
-  if (principal.kind === 'credentialless') {
-    return 'Attachments require a paired or owner session. Trusted-LAN access cannot use uploaded files.';
-  }
-  if (principal.kind === 'owner') return null;
-  const owners = attachmentOwners(profile, sessionId ?? 'default', chatSessionStoreOptions);
-  for (const id of ids) {
-    if (owners.has(id) && owners.get(id) !== principal.id) {
-      return `Attachment "${id}" was uploaded by another session principal.`;
-    }
-  }
-  return null;
-}
-
 async function handleManagerChatSend(ws: WebSocket, message: Extract<ClientMessage, { type: 'manager.chat.send' }>, requestId: string) {
   try {
-    // Attachment access policy: ids are bound to the uploading principal
-    // (see webSocketAuth.ts and chatAttachments.ts). A credentialless
-    // trusted-LAN client cannot reference uploads at all; a device or
-    // GitLab identity only its own. Missing ids fall through to the send
-    // boundary's clear "no longer available" error.
-    if (message.attachments && message.attachments.length > 0) {
-      const denial = attachmentUseDenied(ws, message.profile, message.sessionId, message.attachments);
-      if (denial) throw new Error(denial);
-    }
-    // The WS principal rides the hooks so the REPLAY policy matches the
-    // send policy: a text-only follow-up can never pull an attachment
-    // into the model's context that this principal could not have sent.
-    const principal = webSocketAttachmentPrincipal(ws) ?? undefined;
-    const { turn, cancelled } = await sendManagerChatMessage(message.profile, message.message, requestId, message.sessionId, undefined, message.nodeId, { ...(principal ? { attachmentPrincipal: principal } : {}) }, message.attachments);
+    // The WS principal rides the send: the manager applies the attachment
+    // access rule (mayUseAttachment) to this message's ids and to every
+    // earlier attachment a text-only follow-up would replay.
+    const principal = webSocketAttachmentPrincipal(ws);
+    if (!principal) throw new Error('This connection is no longer authorized.');
+    const { turn, cancelled } = await sendManagerChatMessage(message.profile, message.message, requestId, message.sessionId, undefined, message.nodeId, { attachmentPrincipal: principal }, message.attachments);
 
     // Send a reply for both outcomes: a cancelled turn reports its partial
     // text plus `cancelled: true` so the client can resolve its in-flight
@@ -610,29 +583,21 @@ async function handleManagerChatSteer(ws: WebSocket, message: Extract<ClientMess
 
 async function handleManagerChatHistoryRequest(ws: WebSocket, message: Extract<ClientMessage, { type: 'manager.chat.historyRequest' }>, requestId: string) {
   const view = getManagerChatSessionView(message.profile, message.sessionId);
-  // The same attachment access rule as send, applied to descriptors and
-  // replayed context: the owner sees everything; a paired device or
-  // GitLab identity sees its own uploads; a credentialless trusted-LAN
-  // socket sees none. Descriptors whose bytes are gone are marked
-  // unavailable instead of rendering as if they could still be opened.
-  const principal = webSocketAttachmentPrincipal(ws);
-  const devicePrincipal = principal && principal.kind !== 'owner' && principal.kind !== 'credentialless' ? principal : null;
-  const ownerFilter = devicePrincipal
-    ? attachmentOwners(message.profile, message.sessionId ?? 'default', chatSessionStoreOptions)
-    : null;
-  const availability = chatAttachmentAvailability(
-    message.profile,
-    message.sessionId ?? 'default',
-    view.turns.flatMap((turn) => (turn.attachments ?? []).map((attachment) => attachment.id)),
-    chatSessionStoreOptions
-  );
+  // The same attachment access rule as send, applied to descriptors: the
+  // owner sees everything, a paired device or GitLab identity its own
+  // uploads, a credentialless socket none. Descriptors whose bytes are gone
+  // are marked unavailable instead of rendering as usable files.
+  const principal = webSocketAttachmentPrincipal(ws) ?? { kind: 'credentialless' as const };
+  const stored = new Map(listChatAttachments(message.profile, message.sessionId ?? 'default', chatSessionStoreOptions)
+    .map((attachment) => [attachment.id, attachment]));
   const turns = view.turns.map((turn) => {
     if (!turn.attachments || turn.attachments.length === 0) return turn;
-    if (principal?.kind === 'credentialless') return { ...turn, attachments: undefined };
-    const visible = turn.attachments
-      .filter((attachment) => !ownerFilter || ownerFilter.get(attachment.id) === devicePrincipal?.id)
-      .map((attachment) => availability.get(attachment.id) === false ? { ...attachment, unavailable: true } : attachment);
-    return visible.length === 0 ? { ...turn, attachments: undefined } : { ...turn, attachments: visible };
+    const visible = turn.attachments.flatMap((attachment) => {
+      const current = stored.get(attachment.id);
+      if (!current) return principal.kind === 'owner' ? [{ ...attachment, unavailable: true }] : [];
+      return mayUseAttachment(principal, current.uploadedBy) ? [attachment] : [];
+    });
+    return { ...turn, attachments: visible.length > 0 ? visible : undefined };
   });
   const payload: ServerMessage = {
     type: 'manager.chat.history',

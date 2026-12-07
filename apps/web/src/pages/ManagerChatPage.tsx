@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { summarizeChatUsage, type SessionUsageSummary } from '../lib/chatUsage.js';
 import ReactMarkdown from 'react-markdown';
-import { MoreHorizontal, Send, Square, MessageSquare, GitBranch, Plus, Archive, Wrench, ShieldAlert, MonitorPlay, X, ExternalLink, HardDrive, RefreshCw, Sparkles, GitPullRequest, AlertTriangle, Paperclip, FileText, Image as ImageIcon, Loader2 } from 'lucide-react';
+import { MoreHorizontal, Send, Square, MessageSquare, GitBranch, Plus, Archive, Wrench, ShieldAlert, MonitorPlay, X, ExternalLink, HardDrive, RefreshCw, Sparkles, GitPullRequest, AlertTriangle, FileText, Image as ImageIcon, Loader2 } from 'lucide-react';
 import { useWebSocket } from '../ws/WebSocketContext.js';
 import { ExternalAnchor } from '../components/ExternalAnchor';
+import { ChatAttachButton } from '../components/ChatAttachButton';
+import { pastedFiles } from '../lib/chatAttachments.js';
 import { useUiStore } from '../store/uiStore.js';
 import { ChatNodePicker } from '../components/ChatNodePicker.js';
 import { useChatNodes } from '../hooks/useChatNodes.js';
@@ -36,6 +38,7 @@ import type {
   ChatUsage,
   ChatAttachment
 } from '@git-agent-harness/contracts';
+import { CHAT_ATTACHMENT_BACKENDS, chatAttachmentsUnsupportedMessage } from '@git-agent-harness/contracts';
 
 interface ChatTurn {
   role: 'user' | 'assistant' | 'system' | 'error' | 'tool';
@@ -515,7 +518,8 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
    * chips until the send that carries their server-assigned ids. */
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
   const [attachmentDragOver, setAttachmentDragOver] = useState(false);
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  /** Shown after an attach attempt on a backend without attachments. */
+  const [attachNotice, setAttachNotice] = useState<string | null>(null);
   const [pendingRequest, setPendingRequest] = useState<PendingRequest | null>(null);
   const [remoteTurnBusy, setRemoteTurnBusy] = useState(false);
   /** Live assistant turn (#959): a tee of the session log's chunks. The log
@@ -643,8 +647,13 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
    * next send. Blocked while a turn runs and for worker-node chats (the
    * hub stores the files; a worker chat would fail at send). A failed
    * upload stays as a chip with its error so nothing disappears silently;
-   * remove it (or fix and re-attach) to send. */
+   * remove it (or fix and re-attach) to send. A backend without an
+   * attachment channel uploads nothing and says so. */
   const attachFiles = (files: Iterable<File>) => {
+    if (attachmentsUnsupported) {
+      setAttachNotice(attachmentsUnsupported);
+      return;
+    }
     if (turnBusy || selectedNode?.role === 'worker') return;
     const origin = { profile, sessionId: sessionId ?? 'default' };
     const entries = [...files].map((file, index) => {
@@ -712,6 +721,11 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   );
   useEffect(() => { setNodeChoice(null); }, [profile, sessionId]);
   const skillBackend = activeSession?.backend ?? activeBackendId;
+  /** The plain refusal when this chat's backend cannot take attachments. */
+  const attachmentsUnsupported = skillBackend && !CHAT_ATTACHMENT_BACKENDS.includes(skillBackend)
+    ? chatAttachmentsUnsupportedMessage(skillBackend)
+    : null;
+  useEffect(() => setAttachNotice(null), [profile, sessionId, skillBackend]);
   const skillSessionId = sessionId && sessionId !== 'default' ? sessionId : undefined;
   const nodeSnapshot = useChatNodes(profile, skillBackend, isConnected, nodesRefreshKey);
   const centralNodeId = nodeSnapshot.nodes.find(node => node.role === 'central')?.nodeId;
@@ -1322,7 +1336,8 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   // A send waits for every upload (ready or failed); a failed chip must be
   // removed first. Steering has no attachment channel, so attachments also
   // block sending into a running turn.
-  const attachmentSendBlocked = attachmentsUploading || attachmentsFailed || (turnBusy && readyAttachments.length > 0);
+  const attachmentSendBlocked = attachmentsUploading || attachmentsFailed || (turnBusy && readyAttachments.length > 0)
+    || (attachmentsUnsupported !== null && readyAttachments.length > 0);
 
   // The stashed first turn goes out only when the requested conversation is
   // the one on screen, its history has loaded, and no turn is in flight —
@@ -2272,6 +2287,11 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
             attachFiles(e.dataTransfer.files);
           }}
         >
+          {(attachNotice ?? (pendingAttachments.length > 0 ? attachmentsUnsupported : null)) && (
+            <p role="status" className="px-3 pt-2 text-xs text-warning">
+              {attachNotice ?? attachmentsUnsupported}
+            </p>
+          )}
           {pendingAttachments.length > 0 && (
             <div className="flex flex-wrap gap-1.5 px-3 pt-2">
               {pendingAttachments.map((pending) => {
@@ -2328,11 +2348,8 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             onPaste={(e) => {
-              const files = e.clipboardData.files;
-              // A clipboard that also carries text/plain (spreadsheet
-              // cells, office apps) must keep its text -- only a files-only
-              // paste becomes an attachment.
-              if (files.length === 0 || e.clipboardData.getData('text/plain')) return;
+              const files = pastedFiles(e.clipboardData);
+              if (files.length === 0) return;
               e.preventDefault();
               attachFiles(files);
             }}
@@ -2371,30 +2388,18 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
           <div className="flex items-end gap-1.5 px-2 pb-2">
             <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 min-[360px]:flex-nowrap">
 
-            <input
-              ref={fileInputRef}
-              type="file"
-              multiple
-              hidden
-              onChange={(e) => {
-                attachFiles(e.target.files ?? []);
-                e.target.value = '';
-              }}
-            />
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
+            <ChatAttachButton
               disabled={!isConnected || turnBusy || selectedNode?.role === 'worker'}
-              className="btn-secondary !px-2.5 max-sm:!min-h-11 max-sm:!min-w-11 disabled:opacity-40"
-              aria-label="Attach files"
-              title={turnBusy
-                ? 'Attachments can be sent once this turn finishes'
-                : selectedNode?.role === 'worker'
-                  ? 'Attachments are not available for chats on another node'
-                  : 'Attach files (image or any file)'}
-            >
-              <Paperclip size={14} aria-hidden="true" />
-            </button>
+              unsupported={attachmentsUnsupported !== null}
+              onFiles={attachFiles}
+              onUnsupported={() => setAttachNotice(attachmentsUnsupported)}
+              title={attachmentsUnsupported
+                ?? (turnBusy
+                  ? 'Attachments can be sent once this turn finishes'
+                  : selectedNode?.role === 'worker'
+                    ? 'Attachments are not available for chats on another node'
+                    : 'Attach images (PNG, JPEG, GIF, WebP) or text files')}
+            />
             {composerPicker && <ProviderPicker {...composerPicker} />}
             <ChatNodePicker compact {...nodeSnapshot} value={chosenNode} disabled={turnBusy || !isConnected || backendChanging || modelChanging || reasoningEffortChanging || sessionSelectionChanging}
               onChange={nodeId => setNodeChoice({ profile, sessionId, nodeId })} />
@@ -2432,7 +2437,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
                 disabled={!isConnected || (!draft.trim() && readyAttachments.length === 0) || sendBlocked || attachmentSendBlocked}
                 className="btn-primary !px-2.5 max-sm:!min-h-11 max-sm:!min-w-11 disabled:opacity-40"
                 aria-label="Send"
-                title={attachmentsFailed ? 'Remove failed attachment uploads before sending' : attachmentsUploading ? 'Waiting for attachment uploads' : turnBusy ? 'Steer this turn' : undefined}
+                title={attachmentsUnsupported && readyAttachments.length > 0 ? attachmentsUnsupported : attachmentsFailed ? 'Remove failed attachment uploads before sending' : attachmentsUploading ? 'Waiting for attachment uploads' : turnBusy ? 'Steer this turn' : undefined}
               >
                 <Send size={14} aria-hidden="true" />
               </button>

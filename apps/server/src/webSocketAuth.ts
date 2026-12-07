@@ -4,6 +4,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { coordinatorTokenMatches, isLocalAddress, isTrustedLocalRequest, sameOriginRequest } from './authMiddleware.js';
 import { deviceCookie, type DeviceAccess } from './deviceAccess.js';
 import { GITLAB_IDENTITY_HEADER, type GitLabIdentity, type GitLabSession } from './integrations/gitlab/identity.js';
+import type { ChatAttachmentPrincipal } from './managerChat/chatAttachments.js';
 
 const compatibilityClients = new WeakSet<WebSocket>();
 const compatibilityWarnings = new WeakSet<WebSocket>();
@@ -15,21 +16,15 @@ export function webSocketGitLabPrincipal(ws: WebSocket): GitLabSession | undefin
   return webSocketAccessValid(ws) ? gitLabClients.get(ws) : undefined;
 }
 
-/** The principal a chat attachment action acts as: the owner, a paired
- * device or GitLab identity (by id), or a credentialless trusted-LAN
- * compatibility client. `null` when the socket's access was revoked --
- * callers fail closed on that. Attachment use is bound to this: a
- * credentialless client cannot reference another client's upload, and a
- * device identity only its own (the owner may use any). */
-export function webSocketAttachmentPrincipal(ws: WebSocket): { kind: 'owner' } | { kind: 'device'; id: string } | { kind: 'identity'; id: string } | { kind: 'credentialless' } | null {
+/** The principal a chat attachment action acts as. A GitLab identity
+ * session is registered as its mapped paired controller (deviceClients),
+ * so it is bound to that id like a device, never the owner. `null` when
+ * the socket's access was revoked -- callers fail closed on that. */
+export function webSocketAttachmentPrincipal(ws: WebSocket): ChatAttachmentPrincipal | null {
   if (!webSocketAccessValid(ws)) return null;
   if (compatibilityClients.has(ws)) return { kind: 'credentialless' };
   const device = deviceClients.get(ws);
-  if (device) return { kind: 'device', id: device.id };
-  // A GitLab identity is a named principal, never the owner: its
-  // attachment access is bound to its own uploads like a paired device.
-  const gitLab = gitLabClients.get(ws);
-  return gitLab ? { kind: 'identity', id: gitLab.id } : { kind: 'owner' };
+  return device ? { kind: 'device', id: device.id } : { kind: 'owner' };
 }
 
 /** Approval alerts follow the same live delegation as HTTP review actions. */

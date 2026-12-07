@@ -1,10 +1,8 @@
 /**
  * The WebSocket attachment access policy (send + history), exercised with
- * the real authorized server stack: a credentialless trusted-LAN socket, a
- * paired device, and the owner. Attachment ids are bound to the uploading
- * principal (chatAttachments' uploadedBy) -- the deny cases stop before
- * any session work, the allowed cases proceed into the send boundary (its
- * resolution error or a completed turn proves the gate passed).
+ * the real authorized server stack: a credentialless trusted-LAN socket,
+ * paired devices, a GitLab identity, and the owner. Attachment ids are
+ * bound to the uploading principal (chatAttachments' mayUseAttachment).
  */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
@@ -20,6 +18,8 @@ import { DeviceAccess, DEVICE_COOKIE } from './deviceAccess.js';
 import { setChatSessionStoreOptions } from './managerChat/chatSessions.js';
 import { setSessionLogOptions } from './managerChat/ManagerChatManager.js';
 import { resolveAdapter } from './managerChat/registry.js';
+import { setBackendForProfile } from './managerChat/settingsStore.js';
+import { GitLabIdentity, GITLAB_IDENTITY_HEADER } from './integrations/gitlab/identity.js';
 import { removeChatAttachments, storeChatAttachment } from './managerChat/chatAttachments.js';
 import { appendEvents } from './managerChat/sessionLog.js';
 import type { ServerMessage } from '@git-agent-harness/contracts';
@@ -76,8 +76,14 @@ test('attachment use is bound to the WS principal; credentialless and foreign-de
   const deviceB = access.pairApprovedDevice('phone-b');
   const profile = `attachment-access-${Date.now()}`;
 
+  setBackendForProfile(profile, 'claude');
+  // A GitLab identity provider that maps one assertion to phone-b's
+  // paired controller: the identity is that principal, never the owner.
+  const gitLab = new GitLabIdentity({ authenticate: ({ assertion }) => assertion === 'gl-b'
+    ? { id: deviceB.device.id, displayName: 'GitLab B', role: 'controller', expiresAt: new Date(Date.now() + 3_600_000).toISOString() }
+    : null }, access);
   const server = http.createServer();
-  const wss = createAuthorizedWebSocketServer(server, 'central', access);
+  const wss = createAuthorizedWebSocketServer(server, 'central', access, Date.now, gitLab);
   createWebSocketHandler(wss);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = (server.address() as AddressInfo).port;
@@ -92,12 +98,13 @@ test('attachment use is bound to the WS principal; credentialless and foreign-de
     { type: 'turn/end', seq: 3, turn: 1, reason: { kind: 'complete' }, timestamp: 3 }
   ], { stateDir: join(dir, 'chat'), sessionId: 'default' });
 
-  const owned = await storeChatAttachment(profile, 'default', { name: 'a.txt', mimeType: null, bytes: new Uint8Array([1]) }, { stateDir: join(dir, 'chat') });
-  const foreign = await storeChatAttachment(profile, 'default', { name: 'b.txt', mimeType: null, bytes: new Uint8Array([1]), uploadedBy: deviceA.device.id }, { stateDir: join(dir, 'chat') });
+  const owned = await storeChatAttachment(profile, 'default', { name: 'a.txt', mimeType: null, bytes: new TextEncoder().encode('a') }, { stateDir: join(dir, 'chat') });
+  const foreign = await storeChatAttachment(profile, 'default', { name: 'b.txt', mimeType: null, bytes: new TextEncoder().encode('b'), principal: { kind: 'device', id: deviceA.device.id } }, { stateDir: join(dir, 'chat') });
+  const gitLabOwn = await storeChatAttachment(profile, 'default', { name: 'g.txt', mimeType: null, bytes: new TextEncoder().encode('g'), principal: { kind: 'device', id: deviceB.device.id } }, { stateDir: join(dir, 'chat') });
 
-  const hermes = resolveAdapter('hermes');
-  const originalRunTurn = hermes.runTurn;
-  hermes.runTurn = async () => ({ reply: 'ok', model: null, usage: null });
+  const claude = resolveAdapter('claude');
+  const originalRunTurn = claude.runTurn;
+  claude.runTurn = async () => ({ reply: 'ok', model: null, usage: null });
 
   const sockets: WebSocket[] = [];
   const send = async (ws: WebSocket, requestId: string, attachments: string[]): Promise<ServerMessage> => {
@@ -113,6 +120,7 @@ test('attachment use is bound to the WS principal; credentialless and foreign-de
     const denied = await send(lan, 'req-lan', [owned.id]);
     assert.equal(denied.type, 'error');
     assert.match((denied as { error: string }).error, /Attachments require a paired or owner session/);
+    assert.ok(!JSON.stringify(denied).includes(dir), 'no node-local path in an error');
     const history = replyFor(lan, 'hist-lan');
     lan.send(JSON.stringify({ type: 'manager.chat.historyRequest', requestId: 'hist-lan', profile }));
     const lanHistory = await history as { turns: { attachments?: unknown }[] };
@@ -123,13 +131,17 @@ test('attachment use is bound to the WS principal; credentialless and foreign-de
     sockets.push(deviceSocket);
     const foreignDenied = await send(deviceSocket, 'req-foreign', [foreign.id]);
     assert.equal(foreignDenied.type, 'error');
-    assert.match((foreignDenied as { error: string }).error, /another session principal/);
+    assert.match((foreignDenied as { error: string }).error, /another principal/);
+    const missing = await send(deviceSocket, 'req-missing', ['0000000000000000']);
+    assert.match((missing as { error: string }).error, /no longer available/);
 
-    // ...but an id that is not another principal's passes the gate: the
-    // reply is the send boundary's resolution error, not an access denial.
-    const ownAllowed = await send(deviceSocket, 'req-own', ['0000000000000000']);
-    assert.equal(ownAllowed.type, 'error');
-    assert.match((ownAllowed as { error: string }).error, /no longer available/);
+    // A GitLab identity is its own (mapped) principal: not the owner, and
+    // bound to its own uploads.
+    const gitLabSocket = await openSocket(port, { origin: `http://127.0.0.1:${port}`, [GITLAB_IDENTITY_HEADER]: 'gl-b' });
+    sockets.push(gitLabSocket);
+    const gitLabDenied = await send(gitLabSocket, 'req-gitlab-foreign', [foreign.id]);
+    assert.match((gitLabDenied as { error: string }).error, /another principal/);
+    assert.equal((await send(gitLabSocket, 'req-gitlab-own', [gitLabOwn.id])).type, 'manager.chat.reply');
 
     // The owner may use any upload: the foreign id passes the gate,
     // resolves, and completes the turn.
@@ -144,7 +156,7 @@ test('attachment use is bound to the WS principal; credentialless and foreign-de
     const ownerHistoryReply = await ownerHistory as { turns: { attachments?: unknown }[] };
     assert.ok(ownerHistoryReply.turns.some((turn) => turn.attachments !== undefined));
   } finally {
-    hermes.runTurn = originalRunTurn;
+    claude.runTurn = originalRunTurn;
     for (const ws of sockets) ws.terminate();
     await new Promise<void>((resolve) => wss.close(() => resolve()));
     await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -171,8 +183,8 @@ test('history descriptors follow the principal, and reclaimed bytes are marked u
   const profile = `attachment-access-2-${Date.now()}`;
 
   // One upload by phone-a, one by the owner; a logged turn references both.
-  const deviceFile = await storeChatAttachment(profile, 'default', { name: 'device.txt', mimeType: null, bytes: new Uint8Array([1]), uploadedBy: deviceA.device.id }, { stateDir: join(dir, 'chat') });
-  const ownerFile = await storeChatAttachment(profile, 'default', { name: 'owner.txt', mimeType: null, bytes: new Uint8Array([2]) }, { stateDir: join(dir, 'chat') });
+  const deviceFile = await storeChatAttachment(profile, 'default', { name: 'device.txt', mimeType: null, bytes: new TextEncoder().encode('d'), principal: { kind: 'device', id: deviceA.device.id } }, { stateDir: join(dir, 'chat') });
+  const ownerFile = await storeChatAttachment(profile, 'default', { name: 'owner.txt', mimeType: null, bytes: new TextEncoder().encode('o') }, { stateDir: join(dir, 'chat') });
   const descriptor = (stored: { id: string; name: string; mimeType: string | null; size: number; kind: 'image' | 'file' }) =>
     ({ id: stored.id, name: stored.name, mimeType: stored.mimeType, size: stored.size, kind: stored.kind });
   appendEvents(profile, [

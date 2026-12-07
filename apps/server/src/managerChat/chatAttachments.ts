@@ -3,42 +3,35 @@
  *
  * Uploaded files live under the chat session's own storage directory -- the
  * same `project-<profile>/session-<sessionId>/` directory the event log and
- * archive patches use, on the node that runs the chat. They are reclaimed
- * with the session (archiveSession removes them alongside the worktree) and
- * unsent uploads expire by age.
+ * archive patches use. They are reclaimed with the session (archiveSession)
+ * and unsent uploads expire by age.
  *
  * Trust boundary: bytes and metadata live in separate namespaces
- * (`blobs/<id>` for the payload, `meta/<id>.json` for the descriptor), so an
- * uploaded file can never be mistaken for metadata. Everything on disk is
- * named by a server-generated id (16 hex chars); the display name is kept
- * inside the manifest and never reaches a path. Descriptors are read back
- * only from manifest files whose name matches the id shape, the bytes path
- * is derived solely from that validated id, and every open verifies the
- * whole store path: no component from the state base down may be a symlink,
- * files are opened no-follow, and type + size are read from the opened
- * handle. Sizes come from the file itself, never the manifest. A principal
- * binding (`uploadedBy`) lets the access policy refuse attachment use
- * across principals.
+ * (`blobs/<id>`, `meta/<id>.json`), and everything on disk is named by a
+ * server-generated id; the display name stays inside the manifest. Every
+ * read and every deletion goes through one verified open: each directory
+ * from the state base down must be a real directory (no symlink), the file
+ * is opened no-follow, its type and size are checked on the opened handle,
+ * and the handle must still be the file at the verified path afterwards.
+ * Node-local paths never leave this module: callers get descriptors and
+ * bytes, never a path.
  *
- * Store lock: quota decisions, finalization, deletion and expiry run under
- * one in-process lock (`withAttachmentStoreLock`), so concurrent uploads
- * cannot overshoot a quota, and a discard or expiry cannot race the logging
- * of a prompt that references the same file. The send path takes the same
- * lock around the prompt-log write.
+ * Store lock: quota decisions, finalization, deletion, expiry and the send
+ * path's resolve-read-log section run under one in-process lock, so
+ * concurrent uploads cannot overshoot a quota and a discard can never
+ * delete bytes a send is about to log.
  */
 
-import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { unlink, writeFile } from 'node:fs/promises';
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readSync, readdirSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { isAbsolute, join, relative, sep } from 'node:path';
-import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
 import type { ChatAttachment } from '@git-agent-harness/contracts';
 import { readLog } from './sessionLog.js';
 import { chatSessionStoreOptions, CHAT_SESSION_ID, stateBase } from './chatSessions.js';
-import type { ManagerAttachment } from './registry.js';
 
-/** Enforced limits, shared by the upload endpoint and the send boundary. */
-export const CHAT_ATTACHMENT_LIMITS = {
+/** Enforced limits, shared by the upload endpoint and the send boundary.
+ * Mutable only so tests can shrink them. */
+export const CHAT_ATTACHMENT_LIMITS: Record<'maxPerMessage' | 'maxFileBytes' | 'maxImageBytes' | 'maxMessageBytes' | 'maxSessionBytes' | 'maxTotalBytes' | 'maxInFlightBytes' | 'uploadDeadlineMs' | 'unsentExpiryMs', number> = {
   /** Maximum attachments one message may carry (enforced at send). */
   maxPerMessage: 20,
   /** Maximum size of a single uploaded file. */
@@ -57,46 +50,71 @@ export const CHAT_ATTACHMENT_LIMITS = {
   uploadDeadlineMs: 60_000,
   /** Unreferenced (never-sent) uploads are reclaimed after this age. */
   unsentExpiryMs: 24 * 60 * 60_000
-} as const;
+};
 
 const ATTACHMENT_ID = /^[0-9a-f]{16}$/;
-const MANIFEST_FILE = /^[0-9a-f]{16}\.json$/;
 const MAX_NAME_BYTES = 255;
+const MAX_MANIFEST_BYTES = 4096;
+/** Upload temp files live inside the store (same filesystem as the blobs,
+ * so the final rename never crosses devices; swept at startup). */
+const UPLOADS_DIR = 'attachment-uploads';
 
-/** A user-safe attachment error: the message is safe to return to a client
- * (stable, no node-local paths). Anything else is an internal failure the
- * route maps to a generic message. */
+/** A user-safe attachment error: the message is stable and never carries a
+ * node-local path. Anything else is an internal failure callers map to a
+ * generic message. */
 export class ChatAttachmentError extends Error {
   constructor(
     message: string,
     /** HTTP shape the route maps this to: 400 (invalid), 413 (too large /
-     * quota), 404 (missing) or 409 (conflict). */
-    readonly code: 'invalid' | 'too_large' | 'quota' | 'missing' | 'conflict' = 'invalid'
+     * quota), 404 (missing), 403 (forbidden) or 409 (conflict). */
+    readonly code: 'invalid' | 'too_large' | 'quota' | 'missing' | 'forbidden' | 'conflict' = 'invalid'
   ) {
     super(message);
   }
 }
+
+const missing = () => new ChatAttachmentError('The attachment is no longer available. It may have been removed or reclaimed.', 'missing');
 
 /** Server-generated attachment ids: the only client-accepted id shape. */
 export function isAttachmentId(id: string): boolean {
   return ATTACHMENT_ID.test(id);
 }
 
-/** The store's single in-process lock: quota decisions, finalization,
- * deletion, expiry and the send path's prompt-log write serialize here,
- * so none of them can interleave on the same files. Re-entrant use is a
- * programming error -- internal helpers below assume the caller holds it. */
+/** Who acts on an attachment. A GitLab identity authenticates as its
+ * mapped paired controller, so it is a `device` here -- never the owner. */
+export type ChatAttachmentPrincipal =
+  | { kind: 'owner' }
+  | { kind: 'device'; id: string }
+  | { kind: 'credentialless' };
+
+/** The one access rule for attachments (upload, discard, send, replay,
+ * history): the owner may use anything, including a paired device's
+ * upload in a shared chat; a device or identity only its own; a
+ * credentialless trusted-LAN client nothing. */
+export function mayUseAttachment(principal: ChatAttachmentPrincipal, uploadedBy: string | null): boolean {
+  if (principal.kind === 'owner') return true;
+  if (principal.kind === 'credentialless') return false;
+  return uploadedBy === principal.id;
+}
+
+/** The uploader id recorded for a principal: null = owner. */
+export function uploaderId(principal: ChatAttachmentPrincipal): string | null {
+  if (principal.kind === 'credentialless') throw new ChatAttachmentError('Attachments require a paired or owner session.', 'forbidden');
+  return principal.kind === 'owner' ? null : principal.id;
+}
+
 const storeLock: { tail: Promise<unknown> } = { tail: Promise.resolve() };
 
+/** The store's single in-process lock. Not re-entrant: helpers suffixed
+ * `Locked` assume the caller holds it. */
 export async function withAttachmentStoreLock<T>(action: () => T | Promise<T>): Promise<T> {
   const run = storeLock.tail.then(action);
   storeLock.tail = run.then(() => undefined, () => undefined);
   return run;
 }
 
-/** Validates a sender-provided file name and reduces it to a safe base
- * name. Throws a user-safe error for anything that could traverse the
- * store, hijack rendering, or cannot be represented on disk. */
+/** Validates a sender-provided file name. Throws a user-safe error for
+ * anything that could traverse, hijack rendering, or mislead a reader. */
 export function sanitizeAttachmentName(name: string): string {
   if (typeof name !== 'string' || name.trim().length === 0) {
     throw new ChatAttachmentError('Attachment name is required.');
@@ -104,226 +122,272 @@ export function sanitizeAttachmentName(name: string): string {
   if (new TextEncoder().encode(name).length > MAX_NAME_BYTES) {
     throw new ChatAttachmentError(`Attachment name is longer than ${MAX_NAME_BYTES} bytes.`);
   }
-  // Control characters (C0+C1), format characters (bidi overrides,
-  // joiners) and the Unicode line/paragraph separators.
+  // Control (C0+C1), format (bidi overrides, joiners) and line separators.
   if (/[\p{Cc}\p{Cf}\u2028\u2029]/u.test(name)) {
     throw new ChatAttachmentError('Attachment name contains control or invisible characters.');
   }
-  // Backslash is a legal filename character on POSIX but a path separator
-  // on Windows nodes; a chat fleet spans both, so reject it outright.
-  if (name.includes('\\')) {
-    throw new ChatAttachmentError('Attachment name contains a backslash.');
+  if (name.includes('\\') || name.includes('/') || name === '.' || name === '..') {
+    throw new ChatAttachmentError('Attachment name must be a plain file name without path components.');
   }
-  const base = name.split('/').pop() ?? name;
-  if (base !== name || base === '.' || base === '..' || base.trim().length === 0) {
-    throw new ChatAttachmentError(`Attachment name "${name.slice(0, 120)}" must be a plain file name without path components.`);
-  }
-  return base;
-}
-
-/** The attachments directory of one chat session's own storage. */
-export function chatAttachmentsDir(profile: string, sessionId: string, opts?: { stateDir?: string }): string {
-  if (!CHAT_SESSION_ID.test(sessionId)) throw new ChatAttachmentError('Invalid chat session identity.');
-  return join(stateBase(opts ?? chatSessionStoreOptions), `project-${encodeURIComponent(profile)}`, `session-${encodeURIComponent(sessionId)}`, 'attachments');
-}
-
-function blobsDir(dir: string): string {
-  return join(dir, 'blobs');
-}
-
-function metaDir(dir: string): string {
-  return join(dir, 'meta');
-}
-
-function blobPath(dir: string, id: string): string {
-  return join(blobsDir(dir), id);
-}
-
-function manifestPath(dir: string, id: string): string {
-  return join(metaDir(dir), `${id}.json`);
-}
-
-/** Verifies the complete store-side path: no component from the state base
- * down to `path` may be a symlink, and every component must exist. A
- * tampered or partially missing store reads as a missing attachment, never
- * as an excuse to follow a link outside it. */
-function assertVerifiedStorePath(base: string, path: string): void {
-  const rel = relative(base, path);
-  if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) {
-    throw new ChatAttachmentError('The attachment store path is invalid.', 'invalid');
-  }
-  let current = base;
-  for (const segment of rel.split(sep)) {
-    current = join(current, segment);
-    let info;
-    try {
-      info = lstatSync(current);
-    } catch {
-      throw new ChatAttachmentError('The attachment is no longer available. It may have been removed or reclaimed.', 'missing');
-    }
-    if (info.isSymbolicLink()) {
-      throw new ChatAttachmentError('The attachment is no longer available. It may have been removed or reclaimed.', 'missing');
-    }
-  }
-}
-
-/** Opens a stored file for reading after verifying the whole store path,
- * without following a symlinked leaf. The caller must close the handle. */
-function openVerifiedStoreFile(base: string, path: string): number {
-  assertVerifiedStorePath(base, path);
-  let fd: number;
-  try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-  } catch {
-    throw new ChatAttachmentError('The attachment is no longer available. It may have been removed or reclaimed.', 'missing');
-  }
-  const info = fstatSync(fd);
-  if (!info.isFile()) {
-    closeSync(fd);
-    throw new ChatAttachmentError('The attachment is no longer readable.', 'missing');
-  }
-  return fd;
+  return name;
 }
 
 /** Allowed image types, decided from the bytes' magic signature -- never
- * the client's MIME claim. Returns the canonical MIME type, or null when
- * the bytes are not one of the allowed image formats. */
+ * the client's MIME claim. */
 export function sniffImageMime(bytes: Uint8Array): 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp' | null {
-  const startsWith = (...signature: number[]): boolean =>
-    signature.every((byte, index) => bytes[index] === byte);
+  const startsWith = (...signature: number[]): boolean => signature.every((byte, index) => bytes[index] === byte);
   if (startsWith(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)) return 'image/png';
   if (startsWith(0xff, 0xd8, 0xff)) return 'image/jpeg';
   if (startsWith(0x47, 0x49, 0x46, 0x38)) return 'image/gif';
-  // RIFF....WEBP
   if (startsWith(0x52, 0x49, 0x46, 0x46) && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return 'image/webp';
   return null;
 }
 
-/** The manifest written for one stored attachment. Display metadata only:
- * never a path, never a size (both are derived from the validated id and
- * the blob itself on read). */
+// --- Verified filesystem access -------------------------------------------
+
+/** The state base with its ancestors resolved: every component from here
+ * down is checked, the base itself included. */
+function storeRoot(opts?: { stateDir?: string }, create = false): string {
+  const base = stateBase(opts ?? chatSessionStoreOptions);
+  if (create) mkdirSync(dirname(base), { recursive: true });
+  return join(realpathSync(dirname(base)), basename(base));
+}
+
+/** Walks `segments` below `root` (root included): each must be a real
+ * directory, not a symlink. `create` makes missing ones (mode 0700). */
+function verifiedDir(root: string, segments: string[], create = false): string {
+  let current = root;
+  for (const segment of ['', ...segments]) {
+    if (segment) current = join(current, segment);
+    if (create) {
+      try {
+        mkdirSync(current, { mode: 0o700 });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      }
+    }
+    let info;
+    try {
+      info = lstatSync(current);
+    } catch {
+      throw missing();
+    }
+    if (!info.isDirectory()) throw missing();
+  }
+  return current;
+}
+
+/** One session's store: its two leaf directories, verified on every use. */
+interface SessionStore {
+  blobs: string;
+  meta: string;
+  /** Re-verifies the whole directory chain (root down to both leaves). */
+  verify(): void;
+}
+
+function sessionSegments(profile: string, sessionId: string): string[] {
+  if (!CHAT_SESSION_ID.test(sessionId)) throw new ChatAttachmentError('Invalid chat session identity.');
+  return [`project-${encodeURIComponent(profile)}`, `session-${encodeURIComponent(sessionId)}`, 'attachments'];
+}
+
+/** Opens one session's store. Null when it does not exist yet (and
+ * `create` is false); a tampered chain throws a missing-attachment error. */
+function sessionStore(profile: string, sessionId: string, opts?: { stateDir?: string }, create = false): SessionStore | null {
+  const segments = sessionSegments(profile, sessionId);
+  let root: string;
+  try {
+    root = storeRoot(opts, create);
+  } catch {
+    if (create) throw missing();
+    return null;
+  }
+  const verify = (createMissing = false) => {
+    verifiedDir(root, [...segments, 'blobs'], createMissing);
+    verifiedDir(root, [...segments, 'meta'], createMissing);
+  };
+  try {
+    verify(create);
+  } catch (error) {
+    if (create) throw error;
+    // Absent store = no attachments; a symlinked component reads the same.
+    return null;
+  }
+  const dir = join(root, ...segments);
+  return { blobs: join(dir, 'blobs'), meta: join(dir, 'meta'), verify: () => verify() };
+}
+
+/** Opens a store file no-follow after verifying its directory chain, then
+ * checks type and size on the handle and that the handle is still the file
+ * at the verified path. The caller closes the descriptor. */
+function openStoreFile(store: SessionStore, dir: string, name: string, maxBytes: number): { fd: number; size: number; mtimeMs: number } {
+  store.verify();
+  const path = join(dir, name);
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch {
+    throw missing();
+  }
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile() || info.size > maxBytes) throw missing();
+    store.verify();
+    const linked = lstatSync(path);
+    if (linked.ino !== info.ino || linked.dev !== info.dev) throw missing();
+    return { fd, size: info.size, mtimeMs: info.mtimeMs };
+  } catch (error) {
+    closeSync(fd);
+    throw error instanceof ChatAttachmentError ? error : missing();
+  }
+}
+
+/** Reads at most `maxBytes` from an open descriptor; a file that grew past
+ * the bound since it was checked is refused, never read in full. */
+function readBounded(fd: number, maxBytes: number): Buffer {
+  const buffer = Buffer.alloc(maxBytes + 1);
+  let length = 0;
+  for (;;) {
+    const read = readSync(fd, buffer, length, buffer.length - length, length);
+    if (read === 0) break;
+    length += read;
+    if (length > maxBytes) throw missing();
+  }
+  return buffer.subarray(0, length);
+}
+
+/** Deletes a store file through the same verified open: type and size are
+ * checked on the handle before the unlink. */
+function removeStoreFile(store: SessionStore, dir: string, name: string, maxBytes: number): void {
+  const { fd } = openStoreFile(store, dir, name, maxBytes);
+  closeSync(fd);
+  store.verify();
+  unlinkSync(join(dir, name));
+}
+
+// --- Descriptors -----------------------------------------------------------
+
+/** Display metadata only: never a path, never a size. */
 interface AttachmentManifest {
   id: string;
   name: string;
   mimeType: string | null;
   kind: 'image' | 'file';
-  /** Uploading principal: null = owner, otherwise a device/GitLab id. */
+  /** Uploading principal: null = owner, otherwise a device/identity id. */
   uploadedBy: string | null;
 }
 
-/** A stored attachment as the store sees it: the delivered descriptor plus
- * the principal that uploaded it. */
-interface StoredAttachment extends ManagerAttachment {
+/** A stored attachment: the public descriptor, its uploader, and the age
+ * expiry needs. */
+export interface StoredAttachment extends ChatAttachment {
   uploadedBy: string | null;
+  mtimeMs: number;
 }
 
-/** Lists a session's stored attachments. Only manifests named by a valid id
- * are read; the bytes path is derived from that id; the manifest and the
- * blob are both opened through the verified, no-follow path checks. The
- * size comes from the blob's own file handle. */
-function listStoredAttachments(profile: string, sessionId: string, opts?: { stateDir?: string }): StoredAttachment[] {
-  const base = stateBase(opts ?? chatSessionStoreOptions);
-  const dir = chatAttachmentsDir(profile, sessionId, opts);
-  const meta = metaDir(dir);
-  if (!existsSync(meta)) return [];
+function maxBytesFor(kind: 'image' | 'file'): number {
+  return kind === 'image' ? CHAT_ATTACHMENT_LIMITS.maxImageBytes : CHAT_ATTACHMENT_LIMITS.maxFileBytes;
+}
+
+function readManifest(store: SessionStore, id: string): AttachmentManifest | null {
+  let parsed: Partial<AttachmentManifest>;
+  try {
+    const { fd } = openStoreFile(store, store.meta, `${id}.json`, MAX_MANIFEST_BYTES);
+    try {
+      parsed = JSON.parse(readBounded(fd, MAX_MANIFEST_BYTES).toString('utf8')) as Partial<AttachmentManifest>;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+  if (parsed?.id !== id || typeof parsed.name !== 'string'
+    || (typeof parsed.mimeType !== 'string' && parsed.mimeType !== null)
+    || (parsed.kind !== 'image' && parsed.kind !== 'file')
+    || (parsed.uploadedBy !== null && typeof parsed.uploadedBy !== 'string')) return null;
+  return parsed as AttachmentManifest;
+}
+
+function listStore(store: SessionStore): StoredAttachment[] {
   const attachments: StoredAttachment[] = [];
-  for (const entry of readdirSync(meta)) {
-    if (!MANIFEST_FILE.test(entry)) continue;
-    const id = entry.slice(0, -'.json'.length);
+  let entries: string[];
+  try {
+    store.verify();
+    entries = readdirSync(store.meta);
+  } catch {
+    return [];
+  }
+  for (const entry of entries) {
+    const id = entry.endsWith('.json') ? entry.slice(0, -'.json'.length) : '';
     if (!ATTACHMENT_ID.test(id)) continue;
-    // The manifest is read through the verified path: a symlinked
-    // manifest (or a symlinked store component) is a missing attachment.
-    let parsed: unknown;
+    const manifest = readManifest(store, id);
+    if (!manifest) continue;
     try {
-      const fd = openVerifiedStoreFile(base, join(meta, entry));
-      try {
-        parsed = JSON.parse(readFileSync(fd, 'utf8'));
-      } finally {
-        closeSync(fd);
-      }
-    } catch (error) {
-      if (error instanceof ChatAttachmentError) continue;
-      continue;
-    }
-    const candidate = parsed as Partial<AttachmentManifest>;
-    if (candidate?.id !== id
-      || typeof candidate?.name !== 'string' || typeof candidate?.mimeType !== 'string' && candidate?.mimeType !== null
-      || candidate.kind !== 'image' && candidate.kind !== 'file'
-      || candidate.uploadedBy !== null && typeof candidate.uploadedBy !== 'string') {
-      continue;
-    }
-    // The blob is validated on its own opened handle: a missing file, a
-    // symlink, or anything but a regular file skips the attachment.
-    let size = -1;
-    try {
-      const fd = openVerifiedStoreFile(base, blobPath(dir, id));
-      try {
-        size = fstatSync(fd).size;
-      } finally {
-        closeSync(fd);
-      }
+      const { fd, size, mtimeMs } = openStoreFile(store, store.blobs, id, maxBytesFor(manifest.kind));
+      closeSync(fd);
+      attachments.push({ id, name: manifest.name, mimeType: manifest.mimeType, size, kind: manifest.kind, uploadedBy: manifest.uploadedBy, mtimeMs });
     } catch {
       continue;
     }
-    if (size < 0) continue;
-    attachments.push({
-      id,
-      name: candidate.name,
-      mimeType: candidate.mimeType,
-      size,
-      kind: candidate.kind,
-      path: blobPath(dir, id),
-      uploadedBy: candidate.uploadedBy
-    });
   }
   return attachments.sort((a, b) => a.id.localeCompare(b.id));
 }
 
-/** The attachments a session can deliver, without the store's private
- * principal binding. */
-export function listChatAttachments(profile: string, sessionId: string, opts?: { stateDir?: string }): ManagerAttachment[] {
-  return listStoredAttachments(profile, sessionId, opts).map(({ uploadedBy: _uploadedBy, ...attachment }) => attachment);
+/** A session's stored attachments (descriptor, uploader, age). */
+export function listChatAttachments(profile: string, sessionId: string, opts?: { stateDir?: string }): StoredAttachment[] {
+  const store = sessionStore(profile, sessionId, opts);
+  return store ? listStore(store) : [];
 }
 
-/** Strips the node-local storage path: the descriptor a client or the log
- * is allowed to see. */
-export function publicAttachment(attachment: ManagerAttachment): ChatAttachment {
+/** The descriptor a client or the log is allowed to see. */
+export function publicAttachment(attachment: ChatAttachment): ChatAttachment {
   return { id: attachment.id, name: attachment.name, mimeType: attachment.mimeType, size: attachment.size, kind: attachment.kind };
 }
 
-/** Resolves the attachment ids a message references, in request order.
- * Ids are shape-validated first; a missing id throws a user-safe error
- * naming it -- a send must never silently drop an attachment. */
-export function resolveChatAttachments(
+/** One attachment with its bytes, ready for a backend. */
+export type LoadedAttachment = ChatAttachment & { data: Buffer };
+
+/**
+ * Resolves, authorizes and reads attachments for a turn, in request order.
+ * `strict` (the send path) throws a user-safe error for any bad, missing,
+ * or foreign id -- a send never silently drops a file. Non-strict (replay)
+ * skips those. Sends call this under the store lock, together with the
+ * prompt-log write, so a concurrent discard cannot delete what is logged.
+ */
+export function loadChatAttachments(
   profile: string,
   sessionId: string,
   ids: string[],
-  opts?: { stateDir?: string }
-): ManagerAttachment[] {
-  const byId = new Map(listChatAttachments(profile, sessionId, opts).map((attachment) => [attachment.id, attachment]));
-  const resolved: ManagerAttachment[] = [];
+  principal: ChatAttachmentPrincipal,
+  options: { strict: boolean; stateDir?: string }
+): LoadedAttachment[] {
+  const store = sessionStore(profile, sessionId, options);
+  const byId = new Map((store ? listStore(store) : []).map((attachment) => [attachment.id, attachment]));
+  const loaded: LoadedAttachment[] = [];
   for (const id of ids) {
-    if (!isAttachmentId(id)) {
-      throw new ChatAttachmentError(`Attachment "${id.slice(0, 64)}" is not a valid attachment id.`, 'invalid');
+    try {
+      if (!isAttachmentId(id)) throw new ChatAttachmentError(`Attachment "${String(id).slice(0, 64)}" is not a valid attachment id.`, 'invalid');
+      const stored = byId.get(id);
+      if (!stored || !store) throw new ChatAttachmentError(`Attachment "${id}" is no longer available. It may have been removed or reclaimed.`, 'missing');
+      if (!mayUseAttachment(principal, stored.uploadedBy)) {
+        throw new ChatAttachmentError(principal.kind === 'credentialless'
+          ? 'Attachments require a paired or owner session. Trusted-LAN access cannot use uploaded files.'
+          : `Attachment "${id}" was uploaded by another principal.`, 'forbidden');
+      }
+      const { fd } = openStoreFile(store, store.blobs, id, maxBytesFor(stored.kind));
+      let data: Buffer;
+      try {
+        data = readBounded(fd, maxBytesFor(stored.kind));
+      } finally {
+        closeSync(fd);
+      }
+      loaded.push({ ...publicAttachment(stored), size: data.byteLength, data });
+    } catch (error) {
+      if (options.strict) throw error instanceof ChatAttachmentError ? error : missing();
     }
-    const attachment = byId.get(id);
-    if (!attachment) {
-      throw new ChatAttachmentError(`Attachment "${id}" is no longer available. It may have been removed or reclaimed.`, 'missing');
-    }
-    resolved.push(attachment);
   }
-  return resolved;
+  return loaded;
 }
 
-/** Which of the given ids still have readable bytes, for history rendering:
- * a reclaimed attachment is shown as unavailable, not silently present. */
-export function chatAttachmentAvailability(profile: string, sessionId: string, ids: string[], opts?: { stateDir?: string }): Map<string, boolean> {
-  const present = new Set(listChatAttachments(profile, sessionId, opts).map((attachment) => attachment.id));
-  return new Map(ids.map((id) => [id, present.has(id)]));
-}
-
-/** The batch rule one message's attachments must obey: a bounded count and
- * a bounded combined size. Enforced at the send boundary. */
+/** The batch rule one message's attachments must obey (enforced at send). */
 export function validateAttachmentBatch(attachments: Pick<ChatAttachment, 'size'>[]): void {
   if (attachments.length > CHAT_ATTACHMENT_LIMITS.maxPerMessage) {
     throw new ChatAttachmentError(`A message can carry at most ${CHAT_ATTACHMENT_LIMITS.maxPerMessage} attachments.`, 'invalid');
@@ -334,315 +398,314 @@ export function validateAttachmentBatch(attachments: Pick<ChatAttachment, 'size'
   }
 }
 
-/** Attachment bytes already stored under a session, for quota checks. */
-export function sessionAttachmentBytes(profile: string, sessionId: string, opts?: { stateDir?: string }): number {
-  return listChatAttachments(profile, sessionId, opts).reduce((sum, attachment) => sum + attachment.size, 0);
-}
+// --- Node-wide iteration -----------------------------------------------------
 
-/** Attachment bytes across every session on this node (the overall quota).
- * Counts only complete attachments -- a blob without a manifest is an
- * interrupted write, reclaimed by expiry, never billed to the node quota
- * while invisible to its session. Best-effort: unreadable entries are
- * skipped, never fatal. */
-export function totalAttachmentBytes(opts?: { stateDir?: string }): number {
-  const base = stateBase(opts ?? chatSessionStoreOptions);
-  let total = 0;
-  let projects: string[] = [];
+/** Every session store on this node, by decoded profile and session id.
+ * Names that do not round-trip to the canonical encoding are skipped. */
+function eachSessionStore(opts: { stateDir?: string } | undefined, visit: (profile: string, sessionId: string, store: SessionStore) => void): void {
+  let root: string;
+  let projects: string[];
   try {
-    projects = readdirSync(base);
+    root = storeRoot(opts);
+    verifiedDir(root, []);
+    projects = readdirSync(root);
   } catch {
-    return 0;
+    return;
   }
   for (const project of projects) {
-    let sessions: string[] = [];
+    if (!project.startsWith('project-')) continue;
+    let profile: string;
+    let sessions: string[];
     try {
-      sessions = readdirSync(join(base, project));
+      profile = decodeURIComponent(project.slice('project-'.length));
+      if (`project-${encodeURIComponent(profile)}` !== project) continue;
+      sessions = readdirSync(verifiedDir(root, [project]));
     } catch {
       continue;
     }
     for (const session of sessions) {
-      const attachments = join(base, project, session, 'attachments');
-      const blobs = blobsDir(attachments);
-      const meta = metaDir(attachments);
-      if (!existsSync(blobs)) continue;
       try {
-        for (const blob of readdirSync(blobs)) {
-          if (!ATTACHMENT_ID.test(blob)) continue;
-          if (!existsSync(join(meta, `${blob}.json`))) continue;
-          try {
-            total += statSync(join(blobs, blob)).size;
-          } catch {
-            // A concurrent delete loses its bytes; the next upload recounts.
-          }
-        }
+        const sessionId = decodeURIComponent(session.slice('session-'.length));
+        if (!session.startsWith('session-') || `session-${encodeURIComponent(sessionId)}` !== session) continue;
+        const store = sessionStore(profile, sessionId, opts);
+        if (store) visit(profile, sessionId, store);
       } catch {
         continue;
       }
     }
   }
+}
+
+function storeBytes(store: SessionStore): number {
+  return listStore(store).reduce((sum, attachment) => sum + attachment.size, 0);
+}
+
+/** Attachment bytes across every session on this node. Counts complete
+ * attachments only; an orphaned blob is reclaimed by the sweep. */
+// ponytail: a full verified scan per upload; keep a running total if stores grow large.
+export function totalAttachmentBytes(opts?: { stateDir?: string }): number {
+  let total = 0;
+  eachSessionStore(opts, (_profile, _sessionId, store) => { total += storeBytes(store); });
   return total;
 }
 
-/** The uploading principal recorded on stored attachments, for the access
- * policy. Only ids that exist are mapped. */
-export function attachmentOwners(profile: string, sessionId: string, opts?: { stateDir?: string }): Map<string, string | null> {
-  return new Map(listStoredAttachments(profile, sessionId, opts).map((attachment) => [attachment.id, attachment.uploadedBy]));
+// --- Writes ------------------------------------------------------------------
+
+/** A fresh private directory for one upload's temp file, inside the store. */
+export function createUploadTempDir(opts?: { stateDir?: string }): string {
+  return mkdtempSync(join(verifiedDir(storeRoot(opts, true), [UPLOADS_DIR], true), 'upload-'));
 }
 
 export interface StoreAttachmentInput {
   name: string;
-  /** Client-claimed MIME type; only used for non-image display metadata. */
+  /** Client-claimed MIME type; display metadata for text files only. */
   mimeType: string | null;
-  /** Uploading principal: null = owner, otherwise a device/GitLab id. */
-  uploadedBy?: string | null;
-  /** A temp file holding the streamed bytes. It is moved into place (or
-   * deleted on failure); callers must not reuse it. */
+  principal: ChatAttachmentPrincipal;
+  /** A temp file (from createUploadTempDir) holding the streamed bytes. It
+   * is moved into place or deleted; callers must not reuse it. */
   tempPath: string;
 }
 
-/** Finalizes one upload: sniffs the image kind from the bytes' magic
- * signature, enforces the per-kind limits, then commits under the store
- * lock -- the durable quotas are re-checked against live totals before
- * the bytes move, so concurrent uploads cannot overshoot either quota.
- * The blob lands before its manifest; a failed manifest write removes the
- * blob again, so no orphan can hold node bytes without a session-visible
- * record. */
+const UNSUPPORTED_FILE = 'Only images (PNG, JPEG, GIF, WebP) and UTF-8 text files can be attached.';
+
+/**
+ * Finalizes one upload: the kind comes from the bytes (an allow-listed
+ * image signature, otherwise it must be valid UTF-8 text -- a file the
+ * agents can receive as content, never as a path), the per-kind cap is
+ * enforced, then the durable quotas are re-checked and the bytes committed
+ * under the store lock. A failed manifest write removes the blob again.
+ */
 export async function finalizeChatAttachment(
   profile: string,
   sessionId: string,
   input: StoreAttachmentInput,
   opts?: { stateDir?: string }
-): Promise<ManagerAttachment> {
-  const name = sanitizeAttachmentName(input.name);
-  const base = stateBase(opts ?? chatSessionStoreOptions);
-  const dir = chatAttachmentsDir(profile, sessionId, opts);
-  for (const created of [blobsDir(dir), metaDir(dir)]) {
-    mkdirSync(created, { recursive: true, mode: 0o700 });
-    chmodSync(created, 0o700);
-  }
-
-  let size: number;
-  let imageMime: string | null;
+): Promise<ChatAttachment> {
+  const discardTemp = () => rmSync(input.tempPath, { force: true });
+  let name: string;
+  let uploadedBy: string | null;
+  let bytes: Buffer;
   try {
-    const fd = openSync(input.tempPath, constants.O_RDONLY);
+    name = sanitizeAttachmentName(input.name);
+    uploadedBy = uploaderId(input.principal);
+    const fd = openSync(input.tempPath, constants.O_RDONLY | constants.O_NOFOLLOW);
     try {
-      const magic = new Uint8Array(16);
-      const bytesRead = readSync(fd, magic, 0, magic.length, 0);
-      imageMime = sniffImageMime(magic.subarray(0, bytesRead));
-      size = fstatSync(fd).size;
+      if (!fstatSync(fd).isFile()) throw new ChatAttachmentError('The uploaded file could not be stored.');
+      bytes = readBounded(fd, CHAT_ATTACHMENT_LIMITS.maxFileBytes);
+    } catch (error) {
+      if (error instanceof ChatAttachmentError && error.code === 'missing') {
+        throw new ChatAttachmentError(`Files are limited to ${CHAT_ATTACHMENT_LIMITS.maxFileBytes} bytes.`, 'too_large');
+      }
+      throw error;
     } finally {
       closeSync(fd);
     }
-  } catch {
-    await unlink(input.tempPath).catch(() => undefined);
-    throw new ChatAttachmentError('The uploaded file could not be stored.', 'invalid');
+  } catch (error) {
+    discardTemp();
+    throw error instanceof ChatAttachmentError ? error : new ChatAttachmentError('The uploaded file could not be stored.');
   }
-  if (imageMime !== null && size > CHAT_ATTACHMENT_LIMITS.maxImageBytes) {
-    await unlink(input.tempPath).catch(() => undefined);
-    throw new ChatAttachmentError(`Images are limited to ${CHAT_ATTACHMENT_LIMITS.maxImageBytes} bytes; "${name}" is ${size}.`, 'too_large');
+  const imageMime = sniffImageMime(bytes.subarray(0, 16));
+  if (imageMime !== null && bytes.byteLength > CHAT_ATTACHMENT_LIMITS.maxImageBytes) {
+    discardTemp();
+    throw new ChatAttachmentError(`Images are limited to ${CHAT_ATTACHMENT_LIMITS.maxImageBytes} bytes.`, 'too_large');
   }
-  if (size > CHAT_ATTACHMENT_LIMITS.maxFileBytes) {
-    await unlink(input.tempPath).catch(() => undefined);
-    throw new ChatAttachmentError(`Files are limited to ${CHAT_ATTACHMENT_LIMITS.maxFileBytes} bytes; "${name}" is ${size}.`, 'too_large');
-  }
-
-  const id = randomBytes(8).toString('hex');
-  const manifest: AttachmentManifest = {
-    id,
-    name,
-    mimeType: imageMime ?? (input.mimeType && input.mimeType.trim().length > 0 ? input.mimeType.trim().slice(0, 255) : null),
-    kind: imageMime !== null ? 'image' : 'file',
-    uploadedBy: input.uploadedBy ?? null
-  };
-  const bytesPath = blobPath(dir, id);
-  await withAttachmentStoreLock(async () => {
-    // The authoritative quota check: the pre-check before streaming is
-    // advisory, this one runs under the lock at commit time, so two
-    // concurrent uploads can never both squeeze past a limit.
-    if (sessionAttachmentBytes(profile, sessionId, opts) + size > CHAT_ATTACHMENT_LIMITS.maxSessionBytes) {
-      await unlink(input.tempPath).catch(() => undefined);
-      throw new ChatAttachmentError(`This conversation's attachment storage is full (${CHAT_ATTACHMENT_LIMITS.maxSessionBytes} bytes). Send or discard pending files.`, 'quota');
-    }
-    if (totalAttachmentBytes(opts) + size > CHAT_ATTACHMENT_LIMITS.maxTotalBytes) {
-      await unlink(input.tempPath).catch(() => undefined);
-      throw new ChatAttachmentError('This node\'s attachment storage is full. Reclaim chat storage and retry.', 'quota');
-    }
-    renameSync(input.tempPath, bytesPath);
-    const manifestTemp = `${manifestPath(dir, id)}.tmp`;
+  if (imageMime === null) {
+    // Text means valid UTF-8 without NUL bytes: binary formats are refused.
+    let text = false;
     try {
-      writeFileSync(manifestTemp, `${JSON.stringify(manifest)}\n`, { mode: 0o600 });
-      renameSync(manifestTemp, manifestPath(dir, id));
+      text = !new TextDecoder('utf-8', { fatal: true }).decode(bytes).includes('\0');
+    } catch {
+      text = false;
+    }
+    if (!text) {
+      discardTemp();
+      throw new ChatAttachmentError(UNSUPPORTED_FILE);
+    }
+  }
+  const claimedMime = input.mimeType?.trim();
+  const manifest: AttachmentManifest = {
+    id: randomBytes(8).toString('hex'),
+    name,
+    mimeType: imageMime ?? (claimedMime && !claimedMime.startsWith('image/') ? claimedMime.slice(0, 255) : 'text/plain'),
+    kind: imageMime !== null ? 'image' : 'file',
+    uploadedBy
+  };
+  const size = bytes.byteLength;
+  await withAttachmentStoreLock(() => {
+    try {
+      const store = sessionStore(profile, sessionId, opts, true)!;
+      if (storeBytes(store) + size > CHAT_ATTACHMENT_LIMITS.maxSessionBytes) {
+        throw new ChatAttachmentError(`This conversation's attachment storage is full (${CHAT_ATTACHMENT_LIMITS.maxSessionBytes} bytes). Send or discard pending files.`, 'quota');
+      }
+      if (totalAttachmentBytes(opts) + size > CHAT_ATTACHMENT_LIMITS.maxTotalBytes) {
+        throw new ChatAttachmentError('This node\'s attachment storage is full. Reclaim chat storage and retry.', 'quota');
+      }
+      store.verify();
+      renameSync(input.tempPath, join(store.blobs, manifest.id));
+      const manifestTemp = join(store.meta, `${manifest.id}.json.tmp`);
+      try {
+        writeFileSync(manifestTemp, `${JSON.stringify(manifest)}\n`, { mode: 0o600, flag: 'wx' });
+        store.verify();
+        renameSync(manifestTemp, join(store.meta, `${manifest.id}.json`));
+      } catch (error) {
+        rmSync(manifestTemp, { force: true });
+        removeStoreFile(store, store.blobs, manifest.id, CHAT_ATTACHMENT_LIMITS.maxFileBytes);
+        throw error;
+      }
     } catch (error) {
-      // A blob without a manifest is invisible to its session; remove it
-      // again so the node quota never bills an unusable file.
-      unlinkSync(bytesPath);
-      throw error;
+      discardTemp();
+      throw error instanceof ChatAttachmentError ? error : new ChatAttachmentError('The uploaded file could not be stored.');
     }
   });
-  return { ...publicAttachment({ ...manifest, size, path: bytesPath }), path: bytesPath };
+  return publicAttachment({ ...manifest, size });
 }
 
 /** Stores an in-memory payload (tests and small programmatic uploads). */
 export async function storeChatAttachment(
   profile: string,
   sessionId: string,
-  input: { name: string; mimeType: string | null; bytes: Uint8Array; uploadedBy?: string | null },
+  input: { name: string; mimeType: string | null; bytes: Uint8Array; principal?: ChatAttachmentPrincipal },
   opts?: { stateDir?: string }
-): Promise<ManagerAttachment> {
-  const tempPath = join(mkdtempSync(join(tmpdir(), 'gah-attachment-')), 'payload');
-  await writeFile(tempPath, input.bytes, { mode: 0o600 });
-  return finalizeChatAttachment(profile, sessionId, { name: input.name, mimeType: input.mimeType, uploadedBy: input.uploadedBy, tempPath }, opts);
-}
-
-/** Deletes one stored attachment under the store lock: the reference check
- * and the unlink are one critical section, so a prompt being logged (the
- * send path holds the same lock) can never land between them. Sent
- * attachments belong to the conversation and are refused; unsent ones are
- * the composer's pending files and are removed on chip discard. */
-export async function deleteChatAttachment(
-  profile: string,
-  sessionId: string,
-  id: string,
-  opts?: { stateDir?: string }
-): Promise<void> {
-  if (!isAttachmentId(id)) throw new ChatAttachmentError('Invalid attachment id.', 'invalid');
-  await withAttachmentStoreLock(async () => {
-    const existing = listChatAttachments(profile, sessionId, opts).find((attachment) => attachment.id === id);
-    if (!existing) throw new ChatAttachmentError('Attachment not found.', 'missing');
-    const referenced = referencedAttachmentIds(profile, sessionId, opts);
-    if (referenced.has(id)) throw new ChatAttachmentError('This attachment was already sent; it belongs to the conversation.', 'conflict');
-    const dir = chatAttachmentsDir(profile, sessionId, opts);
-    // The unlink targets are derived from the validated id and the store
-    // layout; a tampered store (symlinked component) refuses the delete.
-    assertVerifiedStorePath(stateBase(opts ?? chatSessionStoreOptions), blobPath(dir, id));
-    unlinkSync(blobPath(dir, id));
-    unlinkSync(manifestPath(dir, id));
-  });
+): Promise<ChatAttachment> {
+  const tempPath = join(createUploadTempDir(opts), 'payload');
+  writeFileSync(tempPath, input.bytes, { mode: 0o600 });
+  try {
+    return await finalizeChatAttachment(profile, sessionId, { name: input.name, mimeType: input.mimeType, principal: input.principal ?? { kind: 'owner' }, tempPath }, opts);
+  } finally {
+    rmSync(dirname(tempPath), { recursive: true, force: true });
+  }
 }
 
 /** Ids referenced by any logged prompt of the session. */
 function referencedAttachmentIds(profile: string, sessionId: string, opts?: { stateDir?: string }): Set<string> {
   const logOpts = { stateDir: stateBase(opts ?? chatSessionStoreOptions), sessionId };
-  return new Set(
-    readLog(profile, logOpts).flatMap((event) =>
-      event.type === 'user/message' ? (event.attachments ?? []).map((attachment) => attachment.id) : []
-    )
-  );
+  return new Set(readLog(profile, logOpts).flatMap((event) =>
+    event.type === 'user/message' ? (event.attachments ?? []).map((attachment) => attachment.id) : []));
 }
 
-/** Removes every stored attachment of one chat session (the reclaim path:
- * archiveSession calls this when the chat's storage is reclaimed). */
-export function removeChatAttachments(profile: string, sessionId: string, opts?: { stateDir?: string }): void {
-  const dir = chatAttachmentsDir(profile, sessionId, opts);
-  if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
-}
-
-/** Reclaims unreferenced uploads older than the expiry age, plus blobs left
- * orphaned by an interrupted finalize (no manifest): an abandoned draft's
- * files must not occupy the session's quota forever, and an unusable blob
- * must not occupy the node's. Returns the number of attachments removed.
- * Runs at upload time -- before the quota checks, so reclamation is never
- * blocked by a full store. Callers hold the store lock (the exported
- * wrapper takes it). */
-async function expireUnsentLocked(
+/** Discards one unsent upload. Authorization, the reference check and the
+ * unlink are one critical section under the store lock. */
+export async function deleteChatAttachment(
   profile: string,
   sessionId: string,
-  opts: { stateDir?: string } | undefined,
-  now: number
-): Promise<number> {
-  const referenced = referencedAttachmentIds(profile, sessionId, opts);
-  const dir = chatAttachmentsDir(profile, sessionId, opts);
-  let removed = 0;
-  for (const attachment of listChatAttachments(profile, sessionId, opts)) {
-    if (referenced.has(attachment.id)) continue;
-    let mtime: number;
-    try {
-      mtime = statSync(attachment.path).mtimeMs;
-    } catch {
-      continue;
+  id: string,
+  principal: ChatAttachmentPrincipal,
+  opts?: { stateDir?: string }
+): Promise<void> {
+  if (!isAttachmentId(id)) throw new ChatAttachmentError('Invalid attachment id.', 'invalid');
+  await withAttachmentStoreLock(() => {
+    const store = sessionStore(profile, sessionId, opts);
+    const existing = store ? listStore(store).find((attachment) => attachment.id === id) : undefined;
+    if (!store || !existing) throw new ChatAttachmentError('Attachment not found.', 'missing');
+    if (!mayUseAttachment(principal, existing.uploadedBy)) {
+      throw new ChatAttachmentError('This attachment was uploaded by another principal.', 'forbidden');
     }
-    if (now - mtime <= CHAT_ATTACHMENT_LIMITS.unsentExpiryMs) continue;
-    unlinkSync(attachment.path);
-    unlinkSync(manifestPath(dir, attachment.id));
-    removed += 1;
+    if (referencedAttachmentIds(profile, sessionId, opts).has(id)) {
+      throw new ChatAttachmentError('This attachment was already sent; it belongs to the conversation.', 'conflict');
+    }
+    removeStoreFile(store, store.blobs, id, maxBytesFor(existing.kind));
+    removeStoreFile(store, store.meta, `${id}.json`, MAX_MANIFEST_BYTES);
+  });
+}
+
+/** Removes every stored attachment of one session (archive reclaim). A
+ * tampered directory chain is left alone rather than followed. */
+export function removeChatAttachments(profile: string, sessionId: string, opts?: { stateDir?: string }): void {
+  let dir: string;
+  try {
+    dir = verifiedDir(storeRoot(opts), sessionSegments(profile, sessionId));
+  } catch {
+    return;
   }
-  // Interrupted finalizes: a valid blob with no manifest is not an
-  // attachment, just bytes holding the node quota. Reclaim it regardless
-  // of age.
-  const blobs = blobsDir(dir);
-  const meta = metaDir(dir);
-  if (existsSync(blobs)) {
-    for (const blob of readdirSync(blobs)) {
-      if (!ATTACHMENT_ID.test(blob)) continue;
-      if (existsSync(join(meta, `${blob}.json`))) continue;
-      try {
-        unlinkSync(join(blobs, blob));
-        removed += 1;
-      } catch {
-        // Already gone.
+  rmSync(dir, { recursive: true, force: true });
+}
+
+/**
+ * Reclaims one session store: unreferenced uploads past the expiry age,
+ * blobs without a manifest and manifest temp files (an interrupted
+ * finalize; finalize holds the lock, so none is in progress here). Every
+ * deletion goes through the verified open. Caller holds the store lock.
+ */
+function sweepStoreLocked(profile: string, sessionId: string, store: SessionStore, opts: { stateDir?: string } | undefined, now: number): void {
+  const referenced = referencedAttachmentIds(profile, sessionId, opts);
+  for (const attachment of listStore(store)) {
+    if (referenced.has(attachment.id) || now - attachment.mtimeMs <= CHAT_ATTACHMENT_LIMITS.unsentExpiryMs) continue;
+    try {
+      removeStoreFile(store, store.blobs, attachment.id, maxBytesFor(attachment.kind));
+      removeStoreFile(store, store.meta, `${attachment.id}.json`, MAX_MANIFEST_BYTES);
+    } catch {
+      // Tampered or already gone: never followed, retried next sweep.
+    }
+  }
+  const ignore = () => undefined;
+  try {
+    store.verify();
+    const manifests = new Set(readdirSync(store.meta));
+    for (const entry of manifests) {
+      if (entry.endsWith('.json.tmp') && ATTACHMENT_ID.test(entry.slice(0, -'.json.tmp'.length))) {
+        try { removeStoreFile(store, store.meta, entry, MAX_MANIFEST_BYTES); } catch { ignore(); }
       }
     }
-  }
-  return removed;
-}
-
-/** Age-based reclamation of unsent uploads. Takes the store lock so the
- * reference snapshot and the unlinks are one critical section. */
-export async function expireUnsentChatAttachments(
-  profile: string,
-  sessionId: string,
-  opts?: { stateDir?: string },
-  now = Date.now()
-): Promise<number> {
-  return withAttachmentStoreLock(() => expireUnsentLocked(profile, sessionId, opts, now));
-}
-
-/** The upload endpoint's pre-stream step: reclaim, then decide capacity,
- * atomically under the store lock. Reclamation runs FIRST -- a full store
- * can never block its own cleanup -- and the quota checks serialize with
- * concurrent finalizes, which re-check at commit time. */
-export async function reclaimAndCheckUploadCapacity(profile: string, sessionId: string, opts?: { stateDir?: string }): Promise<void> {
-  await withAttachmentStoreLock(async () => {
-    await expireUnsentLocked(profile, sessionId, opts, Date.now());
-    if (sessionAttachmentBytes(profile, sessionId, opts) >= CHAT_ATTACHMENT_LIMITS.maxSessionBytes) {
-      throw new ChatAttachmentError(`This conversation's attachment storage is full (${CHAT_ATTACHMENT_LIMITS.maxSessionBytes} bytes). Send or discard pending files.`, 'quota');
+    for (const blob of readdirSync(store.blobs)) {
+      if (ATTACHMENT_ID.test(blob) && !manifests.has(`${blob}.json`)) {
+        try { removeStoreFile(store, store.blobs, blob, CHAT_ATTACHMENT_LIMITS.maxFileBytes); } catch { ignore(); }
+      }
     }
-    if (totalAttachmentBytes(opts) >= CHAT_ATTACHMENT_LIMITS.maxTotalBytes) {
-      throw new ChatAttachmentError('This node\'s attachment storage is full. Reclaim chat storage and retry.', 'quota');
+  } catch {
+    // A tampered chain is skipped, never followed.
+  }
+}
+
+/** Expiry for one session (tests and the upload pre-check). */
+export async function expireUnsentChatAttachments(profile: string, sessionId: string, opts?: { stateDir?: string }, now = Date.now()): Promise<void> {
+  await withAttachmentStoreLock(() => {
+    const store = sessionStore(profile, sessionId, opts);
+    if (store) sweepStoreLocked(profile, sessionId, store, opts, now);
+  });
+}
+
+function sweepNodeLocked(opts: { stateDir?: string } | undefined, now: number): void {
+  eachSessionStore(opts, (profile, sessionId, store) => sweepStoreLocked(profile, sessionId, store, opts, now));
+}
+
+/**
+ * Startup reclamation after a crash: every session's expired drafts,
+ * orphaned blobs and manifest temp files, plus every leftover upload temp
+ * directory (no upload is in flight before the server listens). In-flight
+ * byte reservations are in-memory only and start at zero with the process.
+ */
+export async function sweepChatAttachmentsAtStartup(opts?: { stateDir?: string }, now = Date.now()): Promise<void> {
+  await withAttachmentStoreLock(() => {
+    sweepNodeLocked(opts, now);
+    try {
+      rmSync(verifiedDir(storeRoot(opts), [UPLOADS_DIR]), { recursive: true, force: true });
+    } catch {
+      // No uploads directory (or a tampered one, left alone).
     }
   });
 }
 
-/** Reads stored attachment bytes (image encoding for ACP blocks, staging
- * copies for headless backends). The whole store path is verified and the
- * file opened no-follow: a tampered store reads as a missing attachment,
- * and filesystem failures never leak a node-local path. */
-export async function readAttachmentBytes(attachment: { path: string }, opts?: { stateDir?: string }): Promise<Buffer> {
-  const base = stateBase(opts ?? chatSessionStoreOptions);
-  const fd = openVerifiedStoreFile(base, attachment.path);
-  try {
-    return readFileSync(fd);
-  } catch (error) {
-    if (error instanceof ChatAttachmentError) throw error;
-    throw new ChatAttachmentError('The attachment is no longer readable.', 'missing');
-  } finally {
-    closeSync(fd);
-  }
-}
-
-/** Copies stored attachment bytes to a staging destination (headless
- * backends: the bytes must live inside the conversation cwd for the
- * backend's own read path). The source is verified through the store's
- * no-follow open, so a replaced or symlinked blob is refused rather than
- * copied. The destination is written with a private mode. */
-export async function copyVerifiedAttachment(source: string, destination: string, opts?: { stateDir?: string }): Promise<void> {
-  const base = stateBase(opts ?? chatSessionStoreOptions);
-  const fd = openVerifiedStoreFile(base, source);
-  let bytes: Buffer;
-  try {
-    bytes = readFileSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  await writeFile(destination, bytes, { mode: 0o600 });
+/**
+ * The upload endpoint's pre-stream step, under the store lock: reclaim the
+ * destination session, decide its capacity, and when the node quota is
+ * full, reclaim expired drafts across every session before deciding -- an
+ * abandoned draft elsewhere must not block this upload.
+ */
+export async function reclaimAndCheckUploadCapacity(profile: string, sessionId: string, opts?: { stateDir?: string }): Promise<void> {
+  await withAttachmentStoreLock(() => {
+    const now = Date.now();
+    const store = sessionStore(profile, sessionId, opts);
+    if (store) {
+      sweepStoreLocked(profile, sessionId, store, opts, now);
+      if (storeBytes(store) >= CHAT_ATTACHMENT_LIMITS.maxSessionBytes) {
+        throw new ChatAttachmentError(`This conversation's attachment storage is full (${CHAT_ATTACHMENT_LIMITS.maxSessionBytes} bytes). Send or discard pending files.`, 'quota');
+      }
+    }
+    if (totalAttachmentBytes(opts) >= CHAT_ATTACHMENT_LIMITS.maxTotalBytes) {
+      sweepNodeLocked(opts, now);
+      if (totalAttachmentBytes(opts) >= CHAT_ATTACHMENT_LIMITS.maxTotalBytes) {
+        throw new ChatAttachmentError('This node\'s attachment storage is full. Reclaim chat storage and retry.', 'quota');
+      }
+    }
+  });
 }

@@ -27,16 +27,13 @@
 
 import { spawn, execFile as execFileCallback, execFileSync } from 'node:child_process';
 import { readFileSync, realpathSync } from 'node:fs';
-import { appendFile, mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { ChatTranscriptTurn, ChatUsage } from '@git-agent-harness/contracts';
 import { runConfigShowProfile, runVibeModelSummary, runVibeSetModel } from '../gahCli.js';
 import { boundedUpstreamFetch } from '../cliRouter.js';
-import type { ManagerConversation, ManagerAdapter, ManagerAttachment, ManagerCommandInfo, ManagerModelInfo, ManagerReasoningEffortInfo } from './registry.js';
+import type { ManagerConversation, ManagerAdapter, ManagerCommandInfo, ManagerModelInfo, ManagerReasoningEffortInfo } from './registry.js';
 import { isInsideWorkingDirectory } from './permissionPolicy.js';
-import { copyVerifiedAttachment } from './chatAttachments.js';
-import { STAGED_ATTACHMENTS_DIR } from './stagedAttachments.js';
 import { createAgyModelOptions } from './agyModels.js';
 import { agentChildEnv } from './childEnv.js';
 
@@ -140,109 +137,6 @@ function replayPrompt(message: string, history: ChatTranscriptTurn[]): string {
   if (history.length === 0) return message;
   const lines = history.map((turn) => `${turn.role}: ${turn.text}`);
   return `${lines.join('\n')}\n\nuser: ${message}`;
-}
-
-/**
- * Attachment delivery for a one-shot stdin backend: Vibe's decoded
- * read_file requests are executed by this adapter and confined to the
- * conversation's working directory, and AGY runs sandboxed to the session
- * cwd -- both would refuse the attachment store outside it. Staged copies
- * land inside the cwd instead.
- *
- * What is staged comes from STRUCTURED attachment records (this turn's
- * `attachments` plus the manager-resolved replayed ones), never from
- * parsing the prompt: path-shaped text in an ordinary message can never
- * trigger a server-side copy. Each turn stages into its own exclusively
- * created directory under `.gah/attachments/` (removed when the turn
- * ends, including on cancellation; leftovers from a crashed turn are
- * reclaimed at the next turn of the same conversation), the staging root
- * is verified to live inside the cwd before anything is written, and the
- * source blob is read through the store's verified no-follow open. The
- * staging directory is git-excluded through `git rev-parse --git-path
- * info/exclude` -- the path git actually reads, which for a linked
- * worktree lives in the COMMON git dir, not the worktree-local one --
- * and every server-managed git operation filters the tree out on top of
- * that (stagedAttachments.ts). Exclusion failures are fatal to staging:
- * files that git could list are never written.
- */
-const STAGED_PROMPT_FAILURE = 'The attachments could not be prepared for this backend.';
-
-interface TurnStaging {
-  /** The turn's exclusive staging directory, inside the cwd. */
-  dir: string;
-  /** Rewrites stored-path references to their staged copies. */
-  rewrite(prompt: string): string;
-  /** Removes the staging directory (turn end, including cancellation). */
-  cleanup(): Promise<void>;
-}
-
-async function prepareTurnStaging(
-  cwd: string,
-  conversationKey: string,
-  attachments: ManagerAttachment[]
-): Promise<TurnStaging | null> {
-  if (attachments.length === 0) return null;
-  const conversation = conversationKey.replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 80);
-  const root = path.join(cwd, STAGED_ATTACHMENTS_DIR, 'attachments');
-  // Fail closed: if git's effective exclude file cannot be written, the
-  // staged files would be listable and stageable -- refuse to stage.
-  await excludeStagedDirectory(cwd);
-  await mkdir(root, { recursive: true, mode: 0o700 });
-  // Reclaim this conversation's leftovers (a crashed turn's copies) before
-  // creating the new one: one turn runs per conversation at a time, so no
-  // sibling can be in use.
-  const stale = await readdir(root).catch(() => [] as string[]);
-  for (const entry of stale) {
-    if (entry.startsWith(`${conversation}-`)) {
-      await rm(path.join(root, entry), { recursive: true, force: true }).catch(() => undefined);
-    }
-  }
-  // Exclusive per-turn directory: mkdtemp never reuses a name.
-  const dir = await mkdtemp(path.join(root, `${conversation}-`));
-  if (!isInsideWorkingDirectory(path.resolve(dir), path.resolve(cwd))) {
-    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
-    throw new Error('The conversation working directory cannot host staged attachments.');
-  }
-  const rewriteTargets = new Map<string, string>();
-  for (const attachment of attachments) {
-    const target = path.join(dir, attachment.id);
-    try {
-      await copyVerifiedAttachment(attachment.path, target);
-    } catch {
-      continue; // A reclaimed or tampered blob keeps its dangling reference text.
-    }
-    rewriteTargets.set(attachment.path, target);
-  }
-  return {
-    dir,
-    rewrite: (prompt: string) => {
-      let staged = prompt;
-      for (const [stored, target] of rewriteTargets) {
-        staged = staged.split(stored).join(target);
-      }
-      return staged;
-    },
-    cleanup: () => rm(dir, { recursive: true, force: true })
-  };
-}
-
-/** Keeps staged copies out of git status: the staging tree is appended to
- * git's effective exclude file, resolved through `git rev-parse --git-path`
- * so a linked worktree's entry lands in the common exclude file git
- * actually reads (not the worktree-local administrative directory). */
-async function excludeStagedDirectory(cwd: string): Promise<void> {
-  const { stdout } = await execFile('git', ['rev-parse', '--git-path', 'info/exclude'], { cwd });
-  const exclude = path.resolve(cwd, stdout.trim());
-  await mkdir(path.dirname(exclude), { recursive: true });
-  let existing = '';
-  try {
-    existing = readFileSync(exclude, 'utf8');
-  } catch {
-    // No exclude file yet.
-  }
-  if (!existing.includes(`${STAGED_ATTACHMENTS_DIR}/attachments/`)) {
-    await appendFile(exclude, `\n${STAGED_ATTACHMENTS_DIR}/attachments/\n`);
-  }
 }
 
 /** The continuation prompt after servicing a decoded tool request (#1041):
@@ -354,7 +248,7 @@ export function createHeadlessBackend(spec: HeadlessBackendSpec, options: {
       // under that installation's mutex so no other writer can move the
       // selection between this pin's applyModel and the child's config
       // read — including the extra invocations tool continuations spawn.
-      const turnWithStaging = async (staging: TurnStaging | null): Promise<{ reply: string; model: string | null; usage: ChatUsage | null }> => {
+      const turn = async (): Promise<{ reply: string; model: string | null; usage: ChatUsage | null }> => {
         signal.throwIfAborted();
         // A backend with no CLI flag for the pin (vibe) persists the
         // selection through its own config before the turn, so the process
@@ -366,15 +260,7 @@ export function createHeadlessBackend(spec: HeadlessBackendSpec, options: {
         }
 
         // One non-interactive invocation: fixed argv, prompt over stdin.
-        // Attachment references in the prompt (this turn's note or a
-        // replayed one) are staged inside the cwd and rewritten, so the
-        // backend's own read tools can reach them within their sandbox.
-        const invoke = async (rawPrompt: string): Promise<string> => {
-          signal.throwIfAborted();
-          // Structured staging: the copies for this turn (created from the
-          // manager-authorized attachment records) rewrite the prompt's
-          // stored-path references to their staged locations.
-          const prompt = staging ? staging.rewrite(rawPrompt) : rawPrompt;
+        const invoke = async (prompt: string): Promise<string> => {
           signal.throwIfAborted();
           // The same resolved pin feeds argv (agy's --model) and the child
           // env (OpenHands' LLM_MODEL) so every backend honors it the one
@@ -431,8 +317,6 @@ export function createHeadlessBackend(spec: HeadlessBackendSpec, options: {
         // A headless process has no memory: every turn replays the full
         // conversation. (historyDelta-style catch-up is meaningless here, but
         // keeping knownHistory lets future stream-json modes upgrade in place.)
-        // The attachment note (sessionLog.attachmentPromptNote) already rides
-        // input.prompt and the replayed history; invoke stages its paths.
         let prompt = replayPrompt(input.prompt, input.history);
         let reply = await invoke(prompt);
 
@@ -515,24 +399,6 @@ export function createHeadlessBackend(spec: HeadlessBackendSpec, options: {
           { role: 'assistant', text: reply, timestamp: Date.now() }
         ];
         return { reply, model: null, usage: null };
-      };
-
-      // One staging scope per turn, from the structured attachment records
-      // (this turn's plus the manager-resolved replayed ones), removed when
-      // the turn ends -- including cancellation and failure.
-      const turn = async (): Promise<{ reply: string; model: string | null; usage: ChatUsage | null }> => {
-        const staging = await prepareTurnStaging(cwd, conversation.key, [
-          ...(input.attachments ?? []),
-          ...(input.historyAttachments ?? [])
-        ]).catch(() => {
-          // Safe on purpose: no node-local path or filesystem detail.
-          throw new Error(STAGED_PROMPT_FAILURE);
-        });
-        try {
-          return await turnWithStaging(staging);
-        } finally {
-          await staging?.cleanup().catch(() => undefined);
-        }
       };
 
       // Vibe's `active_model` is installation-global: one config file is

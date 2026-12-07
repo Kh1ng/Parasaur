@@ -65,10 +65,20 @@ export type ChatUserMessageSource = 'prompt' | 'inject' | 'steer';
  * own storage on the node that runs the chat (see the server's
  * chatAttachments.ts); the descriptor travels with the message so every
  * surface (transcript, history reload, replay) can show the attachment
- * again. `kind` decides how the serving backend receives it: ACP backends
- * get images as image content blocks and other files as resource links;
- * headless backends get the stored path referenced in the prompt.
+ * again. `kind` decides the ACP content block: `image` (PNG, JPEG, GIF or
+ * WebP by magic bytes) rides an image block, `file` (UTF-8 text) an
+ * embedded text resource. No node-local path is ever part of delivery.
  */
+/** Backends that receive attachments (over ACP, as content blocks). Every
+ * other backend refuses a send with attachments and the composer says so;
+ * headless backends (Vibe, AGY, OpenHands) have no content channel yet. */
+export const CHAT_ATTACHMENT_BACKENDS: readonly string[] = ['claude', 'codex'];
+
+/** The stable refusal for a send with attachments to another backend. */
+export function chatAttachmentsUnsupportedMessage(backend: string): string {
+  return `Attachments are not supported on the ${backend} backend yet. Switch this chat to Claude or Codex, or remove the files.`;
+}
+
 export interface ChatAttachment {
   /** Server-assigned id, unique within the session's attachment store. */
   id: string;

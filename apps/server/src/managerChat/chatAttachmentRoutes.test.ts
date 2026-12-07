@@ -7,7 +7,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { AddressInfo } from 'node:net';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import express from 'express';
@@ -15,7 +16,7 @@ import rateLimit from 'express-rate-limit';
 import { authMiddleware } from '../authMiddleware.js';
 import { DeviceAccess, DEVICE_COOKIE } from '../deviceAccess.js';
 import { attachmentPrincipal, createChatAttachmentRouter } from './chatAttachmentRoutes.js';
-import { CHAT_ATTACHMENT_LIMITS, listChatAttachments, resolveChatAttachments } from './chatAttachments.js';
+import { CHAT_ATTACHMENT_LIMITS, listChatAttachments, loadChatAttachments } from './chatAttachments.js';
 import { createSession, setChatSessionStoreOptions } from './chatSessions.js';
 import { appendEvents } from './sessionLog.js';
 
@@ -33,7 +34,17 @@ interface TestServer {
   close: () => Promise<void>;
 }
 
-async function withServer(handler: (server: TestServer) => Promise<void>, options: { limiter?: express.RequestHandler } = {}): Promise<void> {
+async function withLimits(overrides: Partial<typeof CHAT_ATTACHMENT_LIMITS>, run: () => Promise<void>): Promise<void> {
+  const saved = { ...CHAT_ATTACHMENT_LIMITS };
+  Object.assign(CHAT_ATTACHMENT_LIMITS, overrides);
+  try {
+    await run();
+  } finally {
+    Object.assign(CHAT_ATTACHMENT_LIMITS, saved);
+  }
+}
+
+async function withServer(handler: (server: TestServer) => Promise<void>, options: { limiter?: express.RequestHandler; defaultBackend?: string } = {}): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), 'gah-attachment-routes-'));
   setChatSessionStoreOptions({ stateDir: dir });
   const access = new DeviceAccess(join(dir, 'devices.json'));
@@ -45,12 +56,13 @@ async function withServer(handler: (server: TestServer) => Promise<void>, option
     defaultProfile: () => 'gah',
     nodeRole: 'central',
     profileExists: async (profile: string) => profile === 'gah',
+    defaultBackend: () => options.defaultBackend ?? 'claude',
     ...(options.limiter ? { limiter: options.limiter } : {})
   });
   // Same composition as server.ts: global auth, then the router (which
   // mounts its own rate limiter unless the test injects one), at the same path.
   app.use('/api/manager-chat/attachments', authMiddleware, router);
-  await createSession({ profile: 'gah', profileInfo: { repo_id: 'r', local_path: dir, worktree_base: '' }, backend: 'claude' }, { stateDir: dir }).catch(() => undefined);
+  await createSession({ profile: 'gah', profileInfo: { repo_id: 'r', local_path: dir, worktree_base: '' }, backend: 'agy', sessionId: 'agy-chat', worktree: false }, { stateDir: dir });
   const server = app.listen(0);
   await new Promise<void>((resolve) => server.once('listening', resolve));
   try {
@@ -92,7 +104,7 @@ test('upload stores a file for a live local session and returns only the public 
     assert.equal(attachment.kind, 'image');
     assert.equal(attachment.mimeType, 'image/png');
     // Second upload joins the same session store.
-    const second = await post(base, '?profile=gah&sessionId=default&name=notes.txt', new Uint8Array([4]));
+    const second = await post(base, '?profile=gah&sessionId=default&name=notes.txt', 'notes');
     assert.equal(second.status, 201);
   });
 });
@@ -106,15 +118,15 @@ test('an upload named *.json is payload, not metadata: a forged manifest cannot 
     assert.equal(attachment.kind, 'file');
     // The upload is its own bytes in the blobs namespace -- not a
     // manifest, and nothing outside the session is readable through it.
-    const resolved = resolveChatAttachments('gah', 'default', [attachment.id], { stateDir });
-    assert.equal(readFileSync(resolved[0].path, 'utf8'), forged);
-    assert.throws(() => resolveChatAttachments('gah', 'default', ['deadbeefdeadbeef'], { stateDir }), /no longer available/);
+    const [loaded] = loadChatAttachments('gah', 'default', [attachment.id], { kind: 'owner' }, { strict: true, stateDir });
+    assert.equal(loaded.data.toString('utf8'), forged);
+    assert.throws(() => loadChatAttachments('gah', 'default', ['deadbeefdeadbeef'], { kind: 'owner' }, { strict: true, stateDir }), /no longer available/);
   });
 });
 
 test('the mount refuses unauthenticated principals (real middleware)', async () => {
   await withServer(async ({ base }) => {
-    const response = await post(base, '?profile=gah&sessionId=default&name=a.txt', new Uint8Array([1]), {
+    const response = await post(base, '?profile=gah&sessionId=default&name=a.txt', 'x', {
       Cookie: `${DEVICE_COOKIE}=00000000-0000-4000-8000-000000000000.bogusbogusbogusbogusbogusbogus12`
     });
     assert.equal(response.status, 401);
@@ -123,20 +135,20 @@ test('the mount refuses unauthenticated principals (real middleware)', async () 
 
 test('uploads are refused for unknown profiles and sessions; worker nodes refuse uploads outright', async () => {
   await withServer(async ({ base }) => {
-    assert.equal((await post(base, '?profile=nope&sessionId=default&name=a.txt', new Uint8Array([1]))).status, 404);
-    assert.equal((await post(base, '?profile=gah&sessionId=missing&name=a.txt', new Uint8Array([1]))).status, 404);
+    assert.equal((await post(base, '?profile=nope&sessionId=default&name=a.txt', 'x')).status, 404);
+    assert.equal((await post(base, '?profile=gah&sessionId=missing&name=a.txt', 'x')).status, 404);
   });
   const dir = mkdtempSync(join(tmpdir(), 'gah-attachment-worker-'));
   setChatSessionStoreOptions({ stateDir: dir });
   try {
     const app = express();
-    app.use(createChatAttachmentRouter({ defaultProfile: () => 'gah', nodeRole: 'worker', profileExists: async () => true }));
+    app.use(createChatAttachmentRouter({ defaultProfile: () => 'gah', nodeRole: 'worker', profileExists: async () => true, defaultBackend: () => 'claude' }));
     const server = app.listen(0);
     await new Promise<void>((resolve) => server.once('listening', resolve));
     try {
       const port = (server.address() as AddressInfo).port;
       const response = await fetch(`http://127.0.0.1:${port}/?profile=gah&sessionId=default&name=a.txt`, {
-        method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: new Uint8Array([1])
+        method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: 'x'
       });
       assert.equal(response.status, 409);
       assert.match((await response.json() as { message: string }).message, /central node/);
@@ -151,11 +163,11 @@ test('uploads are refused for unknown profiles and sessions; worker nodes refuse
 test('path traversal names and non-octet-stream bodies are rejected before storage', async () => {
   await withServer(async ({ base }) => {
     for (const name of ['../escape.txt', 'a/b.txt', 'a\\b.txt']) {
-      const response = await post(base, `?profile=gah&sessionId=default&name=${encodeURIComponent(name)}`, new Uint8Array([1]));
+      const response = await post(base, `?profile=gah&sessionId=default&name=${encodeURIComponent(name)}`, 'x');
       assert.equal(response.status, 400, name);
       assert.match((await response.json() as { message: string }).message, /plain file name|backslash|control/);
     }
-    const missing = await post(base, '?profile=gah&sessionId=default', new Uint8Array([1]));
+    const missing = await post(base, '?profile=gah&sessionId=default', 'x');
     assert.equal(missing.status, 400);
     const json = await post(base, '?profile=gah&sessionId=default&name=a.txt', JSON.stringify({ x: 1 }), { 'Content-Type': 'application/json' });
     assert.equal(json.status, 415);
@@ -164,7 +176,7 @@ test('path traversal names and non-octet-stream bodies are rejected before stora
 
 test('a body over the per-file limit is refused while streaming; images over their lower cap after', async () => {
   await withServer(async ({ base }) => {
-    const response = await post(base, '?profile=gah&sessionId=default&name=big.bin', new Uint8Array(CHAT_ATTACHMENT_LIMITS.maxFileBytes + 2));
+    const response = await post(base, '?profile=gah&sessionId=default&name=big.txt', new Uint8Array(CHAT_ATTACHMENT_LIMITS.maxFileBytes + 2).fill(0x61));
     assert.equal(response.status, 413);
     const oversizedImage = new Uint8Array(CHAT_ATTACHMENT_LIMITS.maxImageBytes + 1);
     oversizedImage.set(pngBytes());
@@ -177,7 +189,7 @@ test('a body over the per-file limit is refused while streaming; images over the
 test('DELETE discards an unsent upload; the access matrix binds it to the uploading principal', async () => {
   await withServer(async ({ base, stateDir, deviceA, deviceB }) => {
     const upload = async (cookie: string | undefined, name: string): Promise<string> => {
-      const response = await post(base, `?profile=gah&sessionId=default&name=${name}`, new Uint8Array([1]),
+      const response = await post(base, `?profile=gah&sessionId=default&name=${name}`, 'x',
         cookie ? { Cookie: `${DEVICE_COOKIE}=${cookie}` } : undefined);
       assert.equal(response.status, 201);
       return ((await response.json()) as { id: string }).id;
@@ -203,7 +215,7 @@ test('DELETE discards an unsent upload; the access matrix binds it to the upload
 
 test('the router mounts its own rate limiter', async () => {
   await withServer(async ({ base }) => {
-    const send = () => post(base, '?profile=gah&sessionId=default&name=a.txt', new Uint8Array([1]));
+    const send = () => post(base, '?profile=gah&sessionId=default&name=a.txt', 'x');
     assert.equal((await send()).status, 201);
     assert.equal((await send()).status, 201);
     assert.equal((await send()).status, 429);
@@ -212,28 +224,63 @@ test('the router mounts its own rate limiter', async () => {
   });
 });
 
-test('attachmentPrincipal normalizes the middleware principal to an uploader id', () => {
-  assert.equal(attachmentPrincipal({ kind: 'owner' }), null);
-  assert.equal(attachmentPrincipal({ kind: 'device', id: 'abc' }), 'abc');
-  assert.equal(attachmentPrincipal(undefined), undefined);
-  assert.equal(attachmentPrincipal({ kind: 'other' }), undefined);
-  assert.equal(attachmentPrincipal({ kind: 'device' }), undefined);
+test('attachmentPrincipal maps the middleware principal and fails closed on anything else', () => {
+  assert.deepEqual(attachmentPrincipal({ kind: 'owner' }), { kind: 'owner' });
+  // A GitLab identity authenticates as its mapped paired controller.
+  assert.deepEqual(attachmentPrincipal({ kind: 'device', id: 'abc' }), { kind: 'device', id: 'abc' });
+  assert.equal(attachmentPrincipal(undefined), null);
+  assert.equal(attachmentPrincipal({ kind: 'other' }), null);
+  assert.equal(attachmentPrincipal({ kind: 'device' }), null);
 });
 
 test('the session quota refuses further uploads once the durable budget is spent', async () => {
-  await withServer(async ({ base }) => {
-    // Fill the session quota with files just under the file cap; the
-    // quota check runs before the body is read.
-    const big = new Uint8Array(CHAT_ATTACHMENT_LIMITS.maxFileBytes - 1024);
-    const uploadsNeeded = Math.ceil(CHAT_ATTACHMENT_LIMITS.maxSessionBytes / big.byteLength) + 1;
-    for (let index = 0; index < uploadsNeeded; index += 1) {
-      const response = await post(base, `?profile=gah&sessionId=default&name=fill${index}.bin`, big);
-      if (response.status === 413) {
-        assert.match((await response.json() as { message: string }).message, /attachment storage is full/);
-        return;
-      }
-      assert.equal(response.status, 201);
-    }
-    assert.fail('session quota was never reached');
+  await withLimits({ maxSessionBytes: 4 }, () => withServer(async ({ base, stateDir }) => {
+    assert.equal((await post(base, '?profile=gah&sessionId=default&name=a.txt', 'aaaa')).status, 201);
+    const response = await post(base, '?profile=gah&sessionId=default&name=b.txt', 'b');
+    assert.equal(response.status, 413);
+    const body = await response.text();
+    assert.match(body, /attachment storage is full/);
+    assert.ok(!body.includes(stateDir), 'no node-local path in an error');
+  }));
+});
+
+test('Vibe and AGY chats refuse uploads with a stable error before reading the body', async () => {
+  await withServer(async ({ base, stateDir }) => {
+    const response = await post(base, '?profile=gah&sessionId=agy-chat&name=a.txt', 'x');
+    assert.equal(response.status, 409);
+    assert.deepEqual(await response.json(), { error: 'attachments_unsupported', message: 'Attachments are not supported on the agy backend yet. Switch this chat to Claude or Codex, or remove the files.' });
+    assert.equal(listChatAttachments('gah', 'agy-chat', { stateDir }).length, 0);
   });
+  await withServer(async ({ base }) => {
+    const response = await post(base, '?profile=gah&sessionId=default&name=a.txt', 'x');
+    assert.equal(response.status, 409);
+    assert.match((await response.json() as { message: string }).message, /not supported on the vibe backend/);
+  }, { defaultBackend: 'vibe' });
+});
+
+/** Starts an upload that sends `head` and then stalls. */
+function stalledUpload(base: string, head: string): Promise<number> {
+  return new Promise((resolve) => {
+    const url = new URL(`${base}?profile=gah&sessionId=default&name=slow.txt`);
+    const request = httpRequest(url, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': '1000', Origin: url.origin } }, (response) => {
+      response.resume();
+      resolve(response.statusCode ?? 0);
+    });
+    request.on('error', () => resolve(-1));
+    request.write(head);
+  });
+}
+
+test('a stalled upload hits the deadline, holds the in-flight budget until then, and leaves nothing behind', async () => {
+  await withLimits({ uploadDeadlineMs: 300, maxInFlightBytes: CHAT_ATTACHMENT_LIMITS.maxFileBytes }, () => withServer(async ({ base, stateDir }) => {
+    const stalled = stalledUpload(base, 'partial');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    // One slot: a concurrent upload is refused while the stalled one holds it.
+    assert.equal((await post(base, '?profile=gah&sessionId=default&name=b.txt', 'b')).status, 503);
+    assert.notEqual(await stalled, 201, 'the stalled upload is cut off');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal((await post(base, '?profile=gah&sessionId=default&name=c.txt', 'c')).status, 201, 'the slot is released');
+    assert.deepEqual(listChatAttachments('gah', 'default', { stateDir }).map((attachment) => attachment.name), ['c.txt']);
+    assert.deepEqual(readdirSync(join(stateDir, 'attachment-uploads')), [], 'no temp file survives');
+  }));
 });

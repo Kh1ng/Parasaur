@@ -36,7 +36,7 @@ import {
 } from './settingsStore.js';
 import { autoApprovedOption } from './permissionPolicy.js';
 import { effectiveContextPolicy, buildMemoryPrompt } from '../gatewaySettingsStore.js';
-import { appendEvents, attachmentPromptNote, createEventWriter, deriveModelHistory, foldSession, loadLog, nextSeqAndTurn, seedOpeningMessage, type AttachmentReplay, type SessionLogOptions } from './sessionLog.js';
+import { appendEvents, attachmentPromptNote, createEventWriter, deriveModelHistory, foldSession, loadLog, nextSeqAndTurn, seedOpeningMessage, type SessionLogOptions } from './sessionLog.js';
 import {
   archiveSession,
   chatTitleFromText,
@@ -65,7 +65,8 @@ import { reportChatTurn } from '../authHealth.js';
 import { resolveChatProject } from '../projectCatalog.js';
 import { createWorkspace, getSession, sessionBranchName, storeSession } from './chatSessions.js';
 import type { ManagerAdapter, ManagerAttachment } from './registry.js';
-import { attachmentOwners, resolveChatAttachments, validateAttachmentBatch, withAttachmentStoreLock } from './chatAttachments.js';
+import { CHAT_ATTACHMENT_LIMITS, listChatAttachments, loadChatAttachments, mayUseAttachment, validateAttachmentBatch, withAttachmentStoreLock, type ChatAttachmentPrincipal } from './chatAttachments.js';
+import { CHAT_ATTACHMENT_BACKENDS, chatAttachmentsUnsupportedMessage } from '@git-agent-harness/contracts';
 import { chatTitleInput, helperFallback, recordHelperUsage, runHelperTask, type HelperTaskResult } from './helperTasks.js';
 
 // Serializes turns per profile -- without this, two concurrent messages for
@@ -134,21 +135,6 @@ export interface ManagerChatTurnHooks {
    * earlier-turn attachments may replay into the model's context. Absent
    * = the server itself (wakes, internal sends): owner-level access. */
   attachmentPrincipal?: ChatAttachmentPrincipal;
-}
-
-/** The principal shapes the attachment access policy understands. */
-export type ChatAttachmentPrincipal =
-  | { kind: 'owner' }
-  | { kind: 'device' | 'identity'; id: string }
-  | { kind: 'credentialless' };
-
-/** Which attachments one principal may use in one session: the owner may
- * use anything (including a paired device's upload in a shared chat); a
- * device or identity only its own; a credentialless socket nothing. */
-function mayUseAttachment(principal: ChatAttachmentPrincipal, uploadedBy: string | null): boolean {
-  if (principal.kind === 'owner') return true;
-  if (principal.kind === 'credentialless') return false;
-  return uploadedBy === principal.id;
 }
 
 /** Durable live state changed; clients refetch the authoritative fold. */
@@ -263,19 +249,7 @@ const PROFILE_INFO_TTL_MS = 30_000;
  * shells out to the Rust CLI. A cache MISS forces one refresh before
  * giving up, so a freshly created profile is chattable immediately
  * (and tests that swap PARASAUR_FIXTURE_PROFILE_LIST see the new list). */
-/** Resolves a profile's config facts (repo_id, local_path, worktree_base)
- * for session worktree management, and for routes that must validate a
- * profile name against the configured profiles. Cached briefly: profiles
- * are hot-path enough (every session turn) but change rarely, and `gah
- * profile list` shells out to the Rust CLI. A cache MISS forces one
- * refresh before giving up, so a freshly created profile is chattable
- * immediately (and tests that swap PARASAUR_FIXTURE_PROFILE_LIST see the
- * new list). */
-export async function findChatProfileInfo(profile: string): Promise<ProfileSummary | null> {
-  return findProfileInfo(profile);
-}
-
-async function findProfileInfo(profile: string): Promise<ProfileSummary | null> {
+export async function findProfileInfo(profile: string): Promise<ProfileSummary | null> {
   const now = Date.now();
   if (!profileInfoCache || now - profileInfoCache.at > PROFILE_INFO_TTL_MS) {
     profileInfoCache = { at: now, profiles: await runProfileList() };
@@ -723,10 +697,9 @@ export interface RunTurnContext {
   /** Files attached to this turn, resolved from the session's attachment
    * store (see chatAttachments.ts). Absent = a text-only turn. */
   attachments?: ManagerAttachment[];
-  /** Attachments from earlier turns that replay into this turn's model
-   * context, authorized and resolved by the send path. Headless backends
-   * stage these; ACP backends hold them in their own session. */
-  historyAttachments?: ManagerAttachment[];
+  /** Earlier turns' attachments for a cold replay, authorized for the
+   * sender (see ManagerAdapter.runTurn). */
+  loadHistoryAttachments?: (ids: string[]) => ManagerAttachment[];
 }
 
 export async function runTurn(
@@ -825,18 +798,12 @@ export async function runTurn(
             });
           }
         }
-        // The attachment note joins the MODEL-FACING prompt only -- never
-        // the logged inject text above: replay rebuilds it per sender
-        // through the principal-checked resolver, so an earlier turn's
-        // logged text never carries a stored path to a foreign principal,
-        // and backend history catch-up still matches turn over turn.
+        // The attachment note (names only) joins the model-facing prompt,
+        // matching what deriveModelHistory replays for this turn, so the
+        // backend's history catch-up keeps matching turn over turn.
         const modelPrompt = context.attachments && context.attachments.length > 0
           ? (() => {
-            const byId = new Map(context.attachments!.map((attachment) => [attachment.id, attachment]));
-            const note = attachmentPromptNote(context.attachments!, (id) => {
-              const stored = byId.get(id);
-              return stored ? { id, name: stored.name, kind: stored.kind, path: stored.path } : null;
-            });
+            const note = attachmentPromptNote(context.attachments!, () => true);
             return attemptPrompt.length > 0 ? `${attemptPrompt}\n\n${note}` : note;
           })()
           : attemptPrompt;
@@ -850,7 +817,7 @@ export async function runTurn(
           reasoningEffort,
           onToolCall,
           ...(context.attachments && context.attachments.length > 0 ? { attachments: context.attachments } : {}),
-          ...(context.historyAttachments && context.historyAttachments.length > 0 ? { historyAttachments: context.historyAttachments } : {}),
+          ...(context.loadHistoryAttachments ? { loadHistoryAttachments: context.loadHistoryAttachments } : {}),
           requestPermission: (request) => new Promise<string>((resolve, reject) => {
             // One live permission at a time per turn: the backend blocks
             // until the human answers, the turn is cancelled, or the
@@ -1129,13 +1096,13 @@ export function sendManagerChatMessage(
     }
   };
 
-  // Attachments are stored on this node; a chat that runs its turns on a
-  // worker cannot receive them. Fail the send clearly instead of dropping
-  // the files -- one rule for both conversation shapes.
-  const requireLocalAttachments = (route: ChatRoute): ChatRoute => {
-    if (route.remote && attachments && attachments.length > 0) {
-      throw new Error('Attachments are not available for chats that run on another node.');
-    }
+  // Attachments are stored on this node and delivered only to ACP backends
+  // with a content channel for them. Any other route fails the send
+  // clearly instead of dropping the files.
+  const requireAttachmentRoute = (route: ChatRoute, backend: string): ChatRoute => {
+    if (!attachments || attachments.length === 0) return route;
+    if (route.remote) throw new Error('Attachments are not available for chats that run on another node.');
+    if (!CHAT_ATTACHMENT_BACKENDS.includes(backend)) throw new Error(chatAttachmentsUnsupportedMessage(backend));
     return route;
   };
 
@@ -1147,7 +1114,7 @@ export function sendManagerChatMessage(
     if (!sessionId || sessionId === 'default') {
       const pinned = backendOverride ? undefined : quotaRouteForProfile(profile);
       const backend = backendOverride ?? pinned?.backend ?? backendForProfile(profile);
-      const route = requireLocalAttachments(await chatRoute(profile, nodeId, backend));
+      const route = requireAttachmentRoute(await chatRoute(profile, nodeId, backend), backend);
       if (!pinned && (modelOverrideForProfile(profile, backend) || reasoningEffortOverrideForProfile(profile, backend))) {
         await restoreProfileSelections(profile, backend, route.remote?.adapter(backend) ?? resolveAdapter(backend), route.remote?.selectionScope, false);
       }
@@ -1159,7 +1126,7 @@ export function sendManagerChatMessage(
       const original = session.quotaHandoff;
       session = updateSession(profile, sessionId, { backend: original.backend, backendInstance: original.backendInstance, model: original.model, reasoningEffort: original.reasoningEffort, quotaHandoff: null }, chatSessionStoreOptions);
     }
-    const route = requireLocalAttachments(await chatRoute(profile, nodeId ?? session.nodeId, session.backend));
+    const route = requireAttachmentRoute(await chatRoute(profile, nodeId ?? session.nodeId, session.backend), session.backend);
     if (!session.title && !message.trim().startsWith('/')) {
       const fallbackTitle = chatTitleFromText(message);
       if (fallbackTitle) {
@@ -1215,42 +1182,24 @@ export function sendManagerChatMessage(
       throw new Error('Message is empty.');
     }
     const sessionContext = await prepareSession();
-    const turnAttachments = attachments && attachments.length > 0
-      ? resolveChatAttachments(profile, sessionId ?? 'default', attachments, chatSessionStoreOptions)
-      : [];
-    if (turnAttachments.length > 0) validateAttachmentBatch(turnAttachments);
-    // Replay resolver: past prompts' attachments replay as their stored
-    // paths while the bytes exist, and as explicitly-unavailable lines once
-    // reclaimed -- resolved lazily and cached for this turn. The same
-    // access policy as send applies to every replayed reference: the
-    // owner may replay anything (a paired device's upload included), a
-    // device or identity only its own, a credentialless socket nothing.
+    // Replay policy: earlier prompts' attachments replay for this sender
+    // only when it may use them (mayUseAttachment) and their bytes still
+    // exist; the rest are named as unavailable.
     const attachmentPrincipal = hooks.attachmentPrincipal ?? { kind: 'owner' as const };
-    const replayCache = new Map<string, AttachmentReplay | null>();
-    const resolveReplayedAttachment = (id: string): AttachmentReplay | null => {
-      if (replayCache.has(id)) return replayCache.get(id) ?? null;
-      let value: AttachmentReplay | null = null;
-      try {
-        const owners = attachmentOwners(profile, sessionId ?? 'default', chatSessionStoreOptions);
-        const uploadedBy = owners.get(id);
-        if (uploadedBy !== undefined && mayUseAttachment(attachmentPrincipal, uploadedBy)) {
-          const [resolved] = resolveChatAttachments(profile, sessionId ?? 'default', [id], chatSessionStoreOptions);
-          if (resolved) value = { id: resolved.id, name: resolved.name, kind: resolved.kind, path: resolved.path };
-        }
-      } catch {
-        value = null;
-      }
-      replayCache.set(id, value);
-      return value;
-    };
+    const attachmentSession = sessionId ?? 'default';
+    const usable = new Set(listChatAttachments(profile, attachmentSession, chatSessionStoreOptions)
+      .filter((attachment) => mayUseAttachment(attachmentPrincipal, attachment.uploadedBy))
+      .map((attachment) => attachment.id));
     const existing = loadLog(profile, sessionOpts);
-    const history = deriveModelHistory(existing, resolveReplayedAttachment);
-    // The structured replay set for backends that stage files (headless):
-    // only the authorized, still-stored attachments the replayed history
-    // actually references -- never paths parsed out of prompt text.
-    const historyAttachments: ManagerAttachment[] = [...replayCache.entries()]
-      .filter((entry): entry is [string, AttachmentReplay] => entry[1] !== null)
-      .map(([id, replay]) => ({ id, name: replay.name, kind: replay.kind, mimeType: null, size: 0, path: replay.path }));
+    const history = deriveModelHistory(existing, (id) => usable.has(id));
+    // A cold replay re-sends earlier attachments within one message's limits.
+    const loadHistoryAttachments = (ids: string[]): ManagerAttachment[] => {
+      const loaded = loadChatAttachments(profile, attachmentSession, ids, attachmentPrincipal, { strict: false, ...chatSessionStoreOptions });
+      let bytes = 0;
+      // Newest first, so a budget overflow drops the oldest files.
+      return loaded.slice(-CHAT_ATTACHMENT_LIMITS.maxPerMessage).reverse()
+        .filter((attachment) => (bytes += attachment.size) <= CHAT_ATTACHMENT_LIMITS.maxMessageBytes).reverse();
+    };
     const turnNo = existing.reduce((highest, event) => Math.max(highest, event.turn), 0) + 1;
     const now = Date.now();
     const compaction = isCompactionCommand(message);
@@ -1268,7 +1217,6 @@ export function sendManagerChatMessage(
        * resolves so a clear() racing a pending set can't leak a listener. */
       previewSets: []
     };
-    activeTurns.set(key, active);
     const publishLifecycle = (event: ChatLifecycleUpdate, occurredAt = Date.now()): void => {
       lifecyclePublisher?.({
         profile,
@@ -1281,28 +1229,28 @@ export function sendManagerChatMessage(
         ...event
       });
     };
-    const promptEvents: ChatSessionEvent[] = [
-      ...(compaction ? [{ type: 'compaction/start' as const, seq: ++active.seq, turn: turnNo, timestamp: now }] : []),
-      { type: 'turn/start' as const, seq: ++active.seq, turn: turnNo, timestamp: now },
-      {
-        type: 'user/message' as const, seq: ++active.seq, turn: turnNo, text: message, source: 'prompt' as const, timestamp: now,
-        // The log carries the descriptors (never the node-local storage
-        // path) so transcript replay shows the attachments again anywhere.
-        ...(turnAttachments.length > 0 ? {
-          attachments: turnAttachments.map((attachment) => ({
-            id: attachment.id, name: attachment.name, mimeType: attachment.mimeType, size: attachment.size, kind: attachment.kind
-          }))
-        } : {})
+    // Resolve, authorize, read and log the turn's attachments in one
+    // section under the store lock that discard and expiry also take: a
+    // discard either runs first (the send then fails as missing) or sees
+    // the logged reference and refuses. The bytes are in memory from here.
+    let turnAttachments: ManagerAttachment[] = [];
+    const logPrompt = () => {
+      if (attachments && attachments.length > 0) {
+        turnAttachments = loadChatAttachments(profile, attachmentSession, attachments, attachmentPrincipal, { strict: true, ...chatSessionStoreOptions });
+        validateAttachmentBatch(turnAttachments);
       }
-    ];
-    if (turnAttachments.length > 0) {
-      // The prompt-log write and any concurrent discard/expiry share the
-      // attachment store's lock: a message can never be logged referencing
-      // files a DELETE just removed between its check and its unlink.
-      await withAttachmentStoreLock(() => appendEvents(profile, promptEvents, sessionOpts));
-    } else {
-      appendEvents(profile, promptEvents, sessionOpts);
-    }
+      appendEvents(profile, [
+        ...(compaction ? [{ type: 'compaction/start' as const, seq: ++active.seq, turn: turnNo, timestamp: now }] : []),
+        { type: 'turn/start' as const, seq: ++active.seq, turn: turnNo, timestamp: now },
+        {
+          type: 'user/message' as const, seq: ++active.seq, turn: turnNo, text: message, source: 'prompt' as const, timestamp: now,
+          ...(turnAttachments.length > 0 ? { attachments: turnAttachments.map(({ data: _data, ...descriptor }) => descriptor) } : {})
+        }
+      ], sessionOpts);
+    };
+    if (attachments && attachments.length > 0) await withAttachmentStoreLock(logPrompt);
+    else logPrompt();
+    activeTurns.set(key, active);
     updatedPublisher?.({
       type: 'manager.chat.updated',
       requestId: requestId ?? '',
@@ -1357,12 +1305,6 @@ export function sendManagerChatMessage(
           truncated
         }], sessionOpts);
       }
-      // The attachment note joins the MODEL-FACING prompt only, never the
-      // log: replay (deriveModelHistory + the principal-checked resolver
-      // above) rebuilds it per sender, so a foreign principal never receives
-      // a stored path baked into an earlier turn's logged text, backend
-      // history catch-up keeps matching turn over turn, and an
-      // attachment-only turn never reaches a backend as an empty message.
       active.chunkWriter = createEventWriter(profile, sessionOpts);
       // Slice 3: permission requests log + push before blocking the backend.
       active.permissionSink = async ({ permissionId, request }) => {
@@ -1489,7 +1431,7 @@ export function sendManagerChatMessage(
           detectPreview(text);
         },
         active,
-        { key, sessionId, backend: sessionContext.backend, backendInstance: sessionContext.backendInstance, cwd: sessionContext.cwd, worktree: sessionContext.worktree, model: sessionContext.model, reasoningEffort: sessionContext.reasoningEffort, route: sessionContext.route, ...(turnAttachments.length > 0 ? { attachments: turnAttachments } : {}), ...(historyAttachments.length > 0 ? { historyAttachments } : {}) },
+        { key, sessionId, backend: sessionContext.backend, backendInstance: sessionContext.backendInstance, cwd: sessionContext.cwd, worktree: sessionContext.worktree, model: sessionContext.model, reasoningEffort: sessionContext.reasoningEffort, route: sessionContext.route, ...(turnAttachments.length > 0 ? { attachments: turnAttachments } : {}), loadHistoryAttachments },
         onToolCall
       );
       // A cancel is a barrier for the queue: once we've sent session/cancel

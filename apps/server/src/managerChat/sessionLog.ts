@@ -29,35 +29,16 @@ import type {
   ChatUserMessage
 } from '@git-agent-harness/contracts';
 
-/** What replay needs from one attachment's stored bytes: the display name,
- * its kind, and where the model can read it on this node. */
-export interface AttachmentReplay {
-  /** The validated attachment id (the manager keys its structured replay
-   * set by it; the note text itself never carries trust). */
-  id: string;
-  name: string;
-  kind: 'image' | 'file';
-  path: string;
-}
-
 /**
- * The model-facing note for a message's attachments. Attached once, at
- * send, and rebuilt on replay through a resolver: present files replay as
- * readable paths, reclaimed ones are named as unavailable -- an
- * attachment-only turn never replays as an empty message, and the bytes a
- * backend is pointed at are always the bytes that still exist.
+ * The model-facing note naming a prompt's attachments: names only, never a
+ * path. `usable` decides whether the sender may still use one; the rest are
+ * named as unavailable, so an attachment-only turn never replays empty and
+ * the model is never told about bytes it will not receive.
  */
-export function attachmentPromptNote(
-  attachments: ChatAttachment[],
-  resolve: (id: string) => AttachmentReplay | null
-): string {
-  const lines = attachments.map((attachment) => {
-    const stored = resolve(attachment.id);
-    return stored
-      ? `- ${attachment.name}${attachment.kind === 'image' ? ' (image)' : ''}: ${stored.path}`
-      : `- ${attachment.name}: no longer available (the uploaded file was reclaimed)`;
-  });
-  return `Attached files (stored on this machine; read them at these paths):\n${lines.join('\n')}`;
+export function attachmentPromptNote(attachments: ChatAttachment[], usable: (id: string) => boolean): string {
+  const lines = attachments.map((attachment) =>
+    `- ${attachment.name}${attachment.kind === 'image' ? ' (image)' : ''}${usable(attachment.id) ? '' : ': no longer available'}`);
+  return `Attached files:\n${lines.join('\n')}`;
 }
 
 export interface SessionLogOptions {
@@ -215,13 +196,13 @@ export function loadLog(
 }
 
 /** Derive the exact user and assistant messages used to resume a model.
- * `resolveAttachment` makes prompt attachments replayable: a resolved id
- * appends the readable stored path to the user text, an unresolved one is
- * marked unavailable. Absent, attachment turns replay text-only (the
- * pre-attachment behavior). */
+ * `usableAttachment` makes prompt attachments replayable: each prompt gets
+ * the attachment note, and the turn carries the descriptors the sender may
+ * still use (a cold ACP replay re-sends their bytes). Absent, attachment
+ * turns replay text-only. */
 export function deriveModelHistory(
   events: ChatSessionEvent[],
-  resolveAttachment?: (id: string) => AttachmentReplay | null
+  usableAttachment?: (id: string) => boolean
 ): ChatTranscriptTurn[] {
   events = events.slice(completedCompactionBoundary(events));
   const prompts = new Map<number, ChatUserMessage>();
@@ -234,11 +215,17 @@ export function deriveModelHistory(
       }
     }
   }
-  const withAttachmentNote = (turn: number, text: string): string => {
+  const promptTurn = (turn: number, text: string, timestamp: number): ChatTranscriptTurn => {
     const attachments = attachmentsByTurn.get(turn);
-    if (!attachments || !resolveAttachment) return text;
-    const note = attachmentPromptNote(attachments, resolveAttachment);
-    return text.length > 0 ? `${text}\n\n${note}` : note;
+    if (!attachments || !usableAttachment) return { role: 'user', text, timestamp };
+    const note = attachmentPromptNote(attachments, usableAttachment);
+    const usable = attachments.filter((attachment) => usableAttachment(attachment.id));
+    return {
+      role: 'user',
+      text: text.length > 0 ? `${text}\n\n${note}` : note,
+      timestamp,
+      ...(usable.length > 0 ? { attachments: usable } : {})
+    };
   };
 
   const history: ChatTranscriptTurn[] = [];
@@ -261,7 +248,7 @@ export function deriveModelHistory(
       partialText = '';
     } else if (event.type === 'user/message' && event.source === 'prompt') {
       const prompt = prompts.get(event.turn) ?? event;
-      history.push({ role: 'user', text: withAttachmentNote(event.turn, prompt.text), timestamp: prompt.timestamp });
+      history.push(promptTurn(event.turn, prompt.text, prompt.timestamp));
     } else if (event.type === 'user/message' && event.source === 'steer') {
       history.push({ role: 'user', text: event.text, timestamp: event.timestamp });
     } else if (event.type === 'assistant/chunk') {

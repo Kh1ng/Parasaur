@@ -18,30 +18,31 @@
 
 import express, { type RequestHandler } from 'express';
 import rateLimit from 'express-rate-limit';
-import { createWriteStream } from 'node:fs';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { createWriteStream, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { randomBytes } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
+import { CHAT_ATTACHMENT_BACKENDS, chatAttachmentsUnsupportedMessage } from '@git-agent-harness/contracts';
 import { getSession, chatSessionStoreOptions, CHAT_SESSION_ID } from './chatSessions.js';
 import {
   ChatAttachmentError,
   CHAT_ATTACHMENT_LIMITS,
-  attachmentOwners,
+  createUploadTempDir,
   deleteChatAttachment,
   finalizeChatAttachment,
-  publicAttachment,
   reclaimAndCheckUploadCapacity,
-  sanitizeAttachmentName
+  sanitizeAttachmentName,
+  type ChatAttachmentPrincipal
 } from './chatAttachments.js';
 
-/** The principal a request acts as: null = owner, otherwise a
- * device/GitLab id. Matches webSocketAuth's attachment principal shape. */
-export function attachmentPrincipal(authenticated: { kind?: string; id?: unknown } | undefined): string | null | undefined {
-  if (!authenticated) return undefined;
-  if (authenticated.kind === 'owner') return null;
-  return typeof authenticated.id === 'string' && authenticated.id.length > 0 ? authenticated.id : undefined;
+/** The attachment principal a REST request acts as (auth middleware's
+ * `authPrincipal`): the owner, or a paired device -- a GitLab identity
+ * authenticates as its mapped paired controller. Null = unauthenticated. */
+export function attachmentPrincipal(authenticated: { kind?: string; id?: unknown } | undefined): ChatAttachmentPrincipal | null {
+  if (authenticated?.kind === 'owner') return { kind: 'owner' };
+  if (authenticated?.kind === 'device' && typeof authenticated.id === 'string' && authenticated.id.length > 0) {
+    return { kind: 'device', id: authenticated.id };
+  }
+  return null;
 }
 
 /** Node-wide in-flight upload budget (bytes being streamed right now). */
@@ -53,12 +54,10 @@ interface ChatAttachmentRouterDeps {
   nodeRole: 'central' | 'worker';
   /** Resolves a profile against the configured profiles (404 otherwise). */
   profileExists: (profile: string) => Promise<boolean>;
+  /** The backend serving a profile's default conversation. */
+  defaultBackend: (profile: string) => string;
   /** Overridable limiter for tests; the default buckets uploads per client. */
   limiter?: RequestHandler;
-}
-
-function uploadDir(): string {
-  return mkdtempSync(join(tmpdir(), 'gah-attachment-upload-'));
 }
 
 /** Streams the request body to a file, enforcing the byte cut-off and the
@@ -105,6 +104,7 @@ export function createChatAttachmentRouter(deps: ChatAttachmentRouterDeps): expr
     if (error instanceof ChatAttachmentError) {
       const status = error.code === 'too_large' || error.code === 'quota' ? 413
         : error.code === 'missing' ? 404
+          : error.code === 'forbidden' ? 403
           : error.code === 'conflict' ? 409
             : 400;
       res.status(status).json({ error: 'attachment_rejected', message: error.message });
@@ -112,7 +112,8 @@ export function createChatAttachmentRouter(deps: ChatAttachmentRouterDeps): expr
     }
     // Unexpected filesystem failures stay generic: no node-local paths or
     // raw error text reach the client.
-    console.error('[managerChat] attachment upload failed:', error instanceof Error ? error.message : String(error));
+    // No raw error text: it could carry a node-local path.
+    console.error('[managerChat] attachment upload failed:', error instanceof Error ? error.name : 'unknown error');
     res.status(500).json({ error: 'attachment_failed', message: 'The attachment could not be stored. Try again.' });
   };
 
@@ -133,8 +134,8 @@ export function createChatAttachmentRouter(deps: ChatAttachmentRouterDeps): expr
     if (!req.is('application/octet-stream')) {
       return res.status(415).json({ error: 'unsupported_media_type', message: 'Upload the file bytes as the request body with Content-Type: application/octet-stream.' });
     }
-    const uploadedBy = attachmentPrincipal(res.locals.authPrincipal);
-    if (uploadedBy === undefined) {
+    const principal = attachmentPrincipal(res.locals.authPrincipal);
+    if (!principal) {
       return res.status(401).json({ error: 'unauthorized', message: 'Attachments require an authenticated owner or paired-device session.' });
     }
 
@@ -145,6 +146,7 @@ export function createChatAttachmentRouter(deps: ChatAttachmentRouterDeps): expr
         return res.status(404).json({ error: 'unknown_profile', message: `Profile '${profile.slice(0, 128)}' is not configured on this node.` });
       }
       sanitizeAttachmentName(name);
+      let backend = deps.defaultBackend(profile);
       // 'default' is the profile's legacy single conversation: it has no
       // session index record but the same profile check applies. Every
       // other id must name a live, local session -- a remote-workspace
@@ -161,6 +163,10 @@ export function createChatAttachmentRouter(deps: ChatAttachmentRouterDeps): expr
         if (session.remoteWorkspace) {
           return res.status(400).json({ error: 'remote_workspace', message: 'Attachments are not available for chats that run on another node.' });
         }
+        backend = session.backend;
+      }
+      if (!CHAT_ATTACHMENT_BACKENDS.includes(backend)) {
+        return res.status(409).json({ error: 'attachments_unsupported', message: chatAttachmentsUnsupportedMessage(backend) });
       }
       // Reclaim, then decide capacity -- atomically under the store lock.
       // Reclamation runs before the quota checks so a full store can never
@@ -178,13 +184,11 @@ export function createChatAttachmentRouter(deps: ChatAttachmentRouterDeps): expr
     // The reservation is released on every path out of the block below,
     // including a failed temp-directory creation.
     try {
-      const dir = uploadDir();
+      const dir = createUploadTempDir();
       try {
         await streamBodyToFile(req, join(dir, 'payload'), CHAT_ATTACHMENT_LIMITS.maxFileBytes, CHAT_ATTACHMENT_LIMITS.uploadDeadlineMs);
-        const stored = await finalizeChatAttachment(profile, sessionId, { name, mimeType: mime, uploadedBy, tempPath: join(dir, 'payload') });
-        // The response carries the public descriptor only: no node-local
-        // storage path ever reaches the client.
-        res.status(201).json(publicAttachment(stored));
+        // The public descriptor only: no node-local path reaches the client.
+        res.status(201).json(await finalizeChatAttachment(profile, sessionId, { name, mimeType: mime, principal, tempPath: join(dir, 'payload') }));
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
@@ -204,19 +208,13 @@ export function createChatAttachmentRouter(deps: ChatAttachmentRouterDeps): expr
     if (typeof sessionId !== 'string' || !CHAT_SESSION_ID.test(sessionId)) {
       return res.status(400).json({ error: 'invalid_session', message: 'A valid chat sessionId is required.' });
     }
-    const uploadedBy = attachmentPrincipal(res.locals.authPrincipal);
-    if (uploadedBy === undefined) {
+    const principal = attachmentPrincipal(res.locals.authPrincipal);
+    if (!principal) {
       return res.status(401).json({ error: 'unauthorized', message: 'Attachments require an authenticated owner or paired-device session.' });
     }
     try {
-      // The access policy matches send: only the uploading principal (or
-      // the owner) may discard someone's upload.
-      const owners = attachmentOwners(profile, sessionId);
-      const owner = owners.get(String(req.params.id));
-      if (owner !== undefined && uploadedBy !== null && owner !== uploadedBy) {
-        return res.status(403).json({ error: 'forbidden', message: 'This attachment was uploaded by another session principal.' });
-      }
-      await deleteChatAttachment(profile, sessionId, String(req.params.id));
+      // The same access rule as send, checked inside the store lock.
+      await deleteChatAttachment(profile, sessionId, String(req.params.id), principal);
       res.json({ deleted: true });
     } catch (error) {
       return respondWithAttachmentError(res, error);
