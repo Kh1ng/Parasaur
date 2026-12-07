@@ -68,13 +68,13 @@ function withStorageError(errors: Record<string, string>, key: string, message: 
   return next;
 }
 
-/** Resolve a persisted selection: a valid built-in id, a live custom id, or
- * the default. A stored custom id whose theme did not survive validation
- * falls back to a built-in theme, so corrupt storage never breaks startup.
- * This is the resolution the store applies before first paint. */
+/** Resolve a persisted selection before first paint. Missing or unreadable
+ * custom themes fall back to the default. */
 export function storedThemeSelection(stored: string | null, customThemes: readonly CustomTheme[]): ThemeSelection {
   if (stored === null) return DEFAULT_THEME;
-  if (isTheme(stored) || customThemes.some((theme) => theme.id === stored)) return stored;
+  if (isTheme(stored)) return stored;
+  const custom = customThemes.find((theme) => theme.id === stored);
+  if (custom && contrastFloorViolations(custom.tokens).length === 0) return stored;
   return DEFAULT_THEME;
 }
 
@@ -82,9 +82,10 @@ interface UiStoreState {
   theme: ThemeSelection;
   /** User-defined themes, persisted in localStorage like the theme choice. */
   customThemes: CustomTheme[];
-  /** Validate and persist the list, reverting to Dark if the applied theme
-   * was removed. Records a per-key failure when the write is refused, and
-   * persists a pending selection once the definition is durably saved. */
+  /** Validate and persist the list, then apply the selected theme's latest
+   * colors. Revert to Dark if that theme was removed or became unreadable.
+   * Record storage failures per key and persist a pending selection once its
+   * definition is durably saved. */
   saveCustomThemes: (themes: CustomTheme[]) => void;
   /** Per-storage-key write failures. A success on one key never clears another. */
   storageErrors: Record<string, string>;
@@ -141,15 +142,23 @@ export const useUiStore = create<UiStoreState>((set, get) => {
         storageErrors: withStorageError(get().storageErrors, CUSTOM_THEMES_KEY, result.persisted ? null : STORAGE_MESSAGES[CUSTOM_THEMES_KEY]),
       });
       const { theme } = get();
-      const applied = result.themes.some((entry) => entry.id === theme);
-      if (!isTheme(theme) && !applied) {
+      if (isTheme(theme)) return;
+      const updated = result.themes.find((entry) => entry.id === theme);
+      if (!updated) {
         get().setTheme(DEFAULT_THEME);
         return;
       }
+      const violations = contrastFloorViolations(updated.tokens);
+      if (violations.length > 0) {
+        get().setTheme(DEFAULT_THEME);
+        set({ themeError: `Reverted to Dark after editing "${updated.label}": ${violations.join(' ')}` });
+        return;
+      }
+      applyThemeSelection(theme, result.themes);
       // The definition is durably stored now, so a session-only selection
       // can be persisted at last.
-      if (result.persisted && !isTheme(theme) && applied && typeof window !== 'undefined') {
-        writeStorage(THEME_KEY, () => window.localStorage.setItem(THEME_KEY, theme));
+      if (result.persisted && storage !== null) {
+        writeStorage(THEME_KEY, () => storage.setItem(THEME_KEY, theme));
       }
     },
     profileOverride: typeof window === 'undefined' ? null : readNavigation().profile,

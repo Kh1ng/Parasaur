@@ -131,6 +131,56 @@ describe('uiStore startup and storage failures', () => {
     expect(seen.attributes).toContainEqual(['data-theme', 'dark']);
   });
 
+  test('a stored custom theme below the readability floor falls back to Dark before first paint', () => {
+    const seen = documentStub();
+    const custom = unreadableTheme();
+    const store = loadStore(windowWith(memoryStorage({
+      [THEME_KEY]: custom.id,
+      [CUSTOM_THEMES_KEY]: JSON.stringify([custom]),
+    })));
+    const state = store.useUiStore.getState();
+    expect(state.customThemes).toEqual([custom]);
+    expect(state.theme).toEqual('dark');
+    expect(seen.attributes).toContainEqual(['data-theme', 'dark']);
+    expect(seen.properties).not.toContainEqual(['--surface-page', '255 255 255']);
+  });
+
+  test('saving an unreadable edit to the active custom theme reverts to Dark through reload', () => {
+    const seen = documentStub();
+    const custom = storedCustomTheme();
+    const storage = memoryStorage({
+      [THEME_KEY]: custom.id,
+      [CUSTOM_THEMES_KEY]: JSON.stringify([custom]),
+    });
+    const windowImpl = windowWith(storage);
+    const { useUiStore } = loadStore(windowImpl);
+    const edited = { ...custom, tokens: unreadableTheme().tokens };
+    useUiStore.getState().saveCustomThemes([edited]);
+
+    expect(useUiStore.getState().theme).toEqual('dark');
+    expect(useUiStore.getState().themeError).toContain(contrastFloorViolations(edited.tokens)[0]);
+    expect(seen.attributes.slice(-2)).toContainEqual(['data-theme', 'dark']);
+    expect(seen.properties).toContainEqual(['--surface-page', '«removed --surface-page»']);
+    expect(storage.getItem(THEME_KEY)).toEqual('dark');
+    expect(loadStore(windowImpl).useUiStore.getState().theme).toEqual('dark');
+  });
+
+  test('saving a readable edit to the active custom theme updates the live CSS', () => {
+    const seen = documentStub();
+    const custom = storedCustomTheme();
+    const { useUiStore } = loadStore(windowWith(memoryStorage({
+      [THEME_KEY]: custom.id,
+      [CUSTOM_THEMES_KEY]: JSON.stringify([custom]),
+    })));
+    useUiStore.getState().saveCustomThemes([
+      { ...custom, tokens: { ...custom.tokens, 'surface-page': '20 24 28' } },
+    ]);
+
+    expect(useUiStore.getState().theme).toEqual(custom.id);
+    expect(seen.properties.filter(([name]) => name === '--surface-page').pop())
+      .toEqual(['--surface-page', '20 24 28']);
+  });
+
   test('refuses to select a theme below the readability floor, with the reason', () => {
     const storage = memoryStorage();
     const store = loadStore(windowWith(storage));
