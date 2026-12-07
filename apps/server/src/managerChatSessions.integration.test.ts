@@ -551,10 +551,10 @@ test('tool calls stream as structured events and permissions round-trip through 
     assert.match(historyText, /allow-once/);
     assert.doesNotMatch(historyText, /auto-approved/, 'the unset default asks for every action');
 
-    // Issue #1382: with bypass on, an ordinary in-worktree action runs
+    // Issue #1382: in auto mode an ordinary in-worktree action runs
     // without a prompt and is journaled; a push, an outside path, and an
     // unclassifiable request still ask.
-    writeFileSync(process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH!, JSON.stringify({ permissionMode: 'bypass' }));
+    writeFileSync(process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH!, JSON.stringify({ permissionMode: 'auto' }));
     const prompts: Extract<ServerMessage, { type: 'manager.chat.permission' }>[] = [];
     client.on('message', (raw) => {
       const message = JSON.parse(raw.toString()) as ServerMessage;
@@ -582,7 +582,7 @@ test('tool calls stream as structured events and permissions round-trip through 
     assert.ok(audit.some((text) => /\[permission requested\] .*README\.md/.test(text)), 'the auto-approved action is named in the transcript');
 
     // PR #1493 review: a named session without its own worktree runs in the
-    // shared checkout; an absolute cwd alone must never enable bypass.
+    // shared checkout; an absolute cwd alone must never enable auto approval.
     const shared = await connect(wsUrl, sharedProfile);
     const sharedSession = (await request(shared, 'manager.chat.sessionCreated', 'create-shared', {
       type: 'manager.chat.sessionCreate', requestId: 'create-shared', profile: sharedProfile
@@ -603,7 +603,7 @@ test('tool calls stream as structured events and permissions round-trip through 
       message: 'ask permission {"kind":"edit","path":"README.md"}'
     } satisfies ClientMessage);
     assert.equal(sharedReply.reply, 'permission reject-once');
-    assert.deepEqual(sharedPrompts, ['README.md'], 'a worktree-less session asks even with bypass on');
+    assert.deepEqual(sharedPrompts, ['README.md'], 'a worktree-less session asks even in auto mode');
     shared.close();
     await once(shared, 'close');
 

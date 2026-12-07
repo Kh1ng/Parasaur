@@ -69,7 +69,7 @@ import {
   runPromptPolicyMutation,
   runPlanningMap,
 } from './gahCli.js';
-import { COORDINATOR_VERSION, REPORT_GROUP_BY_VALUES } from '@git-agent-harness/contracts';
+import { COORDINATOR_VERSION, REPORT_GROUP_BY_VALUES, effectivePermissionMode } from '@git-agent-harness/contracts';
 import { NodeFactoryError } from './nodeFactory.js';
 import type {
   ReportGroupBy,
@@ -109,7 +109,8 @@ import { nativeDispatchAuthority, nativeContinuationAuthority } from './nativeDi
 import { runReceiveNativeResult } from './gahCli.js';
 import { chooseDefaultProfile, defaultProfile } from './defaultProfile.js';
 import { nativeWorkerRouter, type NativeWorker } from './nativeWorker.js';
-import { backendForProfile, helperRouteFor, readSettings as readManagerChatSettings, setBackendForProfile, validHelperRoute, writeSettings as writeManagerChatSettings } from './managerChat/settingsStore.js';
+import { backendForProfile, helperRouteFor, parseProjectPermissions, readSettings as readManagerChatSettings, setBackendForProfile, validHelperRoute, writeSettings as writeManagerChatSettings } from './managerChat/settingsStore.js';
+import { authorizeModeChange, parsePermissionMode } from './managerChat/permissionPolicy.js';
 import { gatewayBaseUrl, gatewayApiKey, gatewayHealth, recall } from './managerChat/memoryGatewayClient.js';
 import { readGatewaySettings, writeGatewaySettings } from './gatewaySettingsStore.js';
 import { detectTailscaleIPv4 } from './tailscaleDetect.js';
@@ -125,6 +126,8 @@ import {
   archiveChatSession,
   restoreChatSession,
   updateChatSession,
+  chatPermissionMode,
+  setChatPermissionMode,
   getChatPreview as getManagerChatPreview,
   setChatPreview as setManagerChatPreview,
   listChatIssuesForProfile as listManagerChatIssues,
@@ -2145,11 +2148,12 @@ export function createServer(
   app.post('/api/manager-chat/settings', rateLimit({ windowMs: 60_000, limit: 30, standardHeaders: true, legacyHeaders: false }), requireOwner, (req, res) => {
     try {
       const current = readManagerChatSettings();
-      const requestedMode: unknown = req.body?.permissionMode;
-      if (requestedMode !== undefined && requestedMode !== 'ask' && requestedMode !== 'bypass') {
-        return res.status(400).json({ error: 'invalid_permission_mode', message: "permissionMode must be 'ask' or 'bypass'." });
+      const permissionMode = req.body?.permissionMode === undefined ? current.permissionMode : parsePermissionMode(req.body.permissionMode);
+      if (!permissionMode) {
+        return res.status(400).json({ error: 'invalid_permission_mode', message: 'permissionMode must be supervised, auto-edits, auto, or full-access.' });
       }
-      const permissionMode = requestedMode ?? current.permissionMode;
+      const projectPermissions = req.body?.projectPermissions === undefined ? current.projectPermissions : parseProjectPermissions(req.body.projectPermissions);
+      if (!projectPermissions) return res.status(400).json({ error: 'invalid_project_permissions', message: 'projectPermissions must map each profile to { default?, ceiling? } modes.' });
       const defaultBackend = typeof req.body?.defaultBackend === 'string' ? req.body.defaultBackend : current.defaultBackend;
       const profileOverrides =
         typeof req.body?.profileOverrides === 'object' && req.body.profileOverrides !== null
@@ -2167,7 +2171,8 @@ export function createServer(
         modelOverrides: current.modelOverrides,
         reasoningEffortOverrides: current.reasoningEffortOverrides,
         helperRoutes,
-        permissionMode
+        permissionMode,
+        projectPermissions
       });
       res.json({ success: true });
     } catch (error) {
@@ -2464,8 +2469,26 @@ export function createServer(
     if (typeof req.body?.model === 'string' || req.body?.model === null) patch.model = req.body.model;
     if (typeof req.body?.reasoningEffort === 'string' || req.body?.reasoningEffort === null) patch.reasoningEffort = req.body.reasoningEffort;
     if (typeof req.body?.title === 'string') patch.title = req.body.title;
+    const requestedMode = req.body?.permissionMode === null ? null : req.body?.permissionMode === undefined ? undefined : parsePermissionMode(req.body.permissionMode);
+    if (requestedMode === null && req.body?.permissionMode !== null) {
+      return res.status(400).json({ error: 'invalid_permission_mode', message: 'permissionMode must be supervised, auto-edits, auto, full-access, or null to inherit.' });
+    }
     try {
-      const session = await updateChatSession(profile, sessionId, patch);
+      if (requestedMode !== undefined) {
+        // Raising is an owner action (the principal that may set the global
+        // default); any principal may lower; nobody may pass the ceiling.
+        const settings = readManagerChatSettings();
+        const ceiling = settings.projectPermissions[profile]?.ceiling ?? 'full-access';
+        const before = chatPermissionMode(profile, sessionId);
+        const after = requestedMode ?? effectivePermissionMode(null, settings.projectPermissions[profile], settings.permissionMode);
+        const kind = res.locals.authPrincipal?.kind;
+        const verdict = authorizeModeChange(kind === 'owner' ? 'owner' : kind === 'device' ? 'device' : 'other', before, after, ceiling);
+        if (verdict !== 'ok') {
+          return res.status(403).json({ error: verdict, message: verdict === 'above_ceiling' ? 'This project does not allow that permission mode.' : 'Only the owner can raise a chat\'s permission mode.' });
+        }
+      }
+      let session = requestedMode === undefined || Object.keys(patch).length > 0 ? await updateChatSession(profile, sessionId, patch) : null;
+      if (requestedMode !== undefined) session = setChatPermissionMode(profile, sessionId, requestedMode, res.locals.authPrincipal?.kind === 'owner' ? 'owner' : 'device');
       res.json(session);
     } catch (error) {
       res.status(502).json({

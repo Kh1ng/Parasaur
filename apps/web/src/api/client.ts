@@ -46,6 +46,7 @@ import type {
   DoctorSnapshot,
   ConfigSetData,
   ManagerChatSettingsSummary,
+  ManagerChatPermissionMode,
   ManagerCommandInfo,
   ManagerModelsSummary,
   ManagerChatSettingsUpdate,
@@ -418,7 +419,7 @@ export interface GahDataSource {
   /** A running factory job's agent output from byte offset `after`. Read-only. */
   getFactoryRunOutput(runId: string, after: number, full?: boolean, log?: string | null): Promise<import('@git-agent-harness/contracts').FactoryRunOutput>;
   createChatSession(profile: string, backend?: string, model?: string | null, title?: string, nodeId?: string, backendInstance?: string | null): Promise<ChatSessionSummary>;
-  updateChatSession(profile: string, sessionId: string, patch: { backend?: string; backendInstance?: string | null; model?: string | null; reasoningEffort?: string | null; title?: string }): Promise<ChatSessionSummary>;
+  updateChatSession(profile: string, sessionId: string, patch: { backend?: string; backendInstance?: string | null; model?: string | null; reasoningEffort?: string | null; title?: string; permissionMode?: ManagerChatPermissionMode | null }): Promise<ChatSessionSummary>;
   archiveChatSession(profile: string, sessionId: string): Promise<ChatSessionSummary>;
   restoreChatSession(profile: string, sessionId: string): Promise<ChatSessionSummary>;
   bulkArchiveChatSessions(profile: string, sessionIds: string[]): Promise<{ sessions: ChatSessionSummary[] }>;
@@ -872,7 +873,7 @@ export const gahApi: GahDataSource = {
     });
   },
   updateChatSession(profile, sessionId, patch) {
-    return postJson<ChatSessionSummary, { profile: string; sessionId: string } & { backend?: string; backendInstance?: string | null; model?: string | null; reasoningEffort?: string | null; title?: string }>('/api/manager-chat/sessions/update', { profile, sessionId, ...patch });
+    return postJson<ChatSessionSummary, { profile: string; sessionId: string } & { backend?: string; backendInstance?: string | null; model?: string | null; reasoningEffort?: string | null; title?: string; permissionMode?: ManagerChatPermissionMode | null }>('/api/manager-chat/sessions/update', { profile, sessionId, ...patch });
   },
   archiveChatSession(profile, sessionId) {
     return postJson<ChatSessionSummary, { profile: string; sessionId: string }>('/api/manager-chat/sessions/archive', { profile, sessionId });

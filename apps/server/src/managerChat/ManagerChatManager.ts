@@ -35,6 +35,7 @@ import {
   readSettings
 } from './settingsStore.js';
 import { autoApprovedOption } from './permissionPolicy.js';
+import { effectivePermissionMode, type ManagerChatPermissionMode } from '@git-agent-harness/contracts';
 import { effectiveContextPolicy, buildMemoryPrompt } from '../gatewaySettingsStore.js';
 import { appendEvents, createEventWriter, deriveModelHistory, foldSession, loadLog, nextSeqAndTurn, seedOpeningMessage, type SessionLogOptions } from './sessionLog.js';
 import {
@@ -343,6 +344,27 @@ export function updateChatSession(
   patch: { backend?: string; backendInstance?: string | null; model?: string | null; reasoningEffort?: string | null; title?: string }
 ) {
   return updateSession(profile, sessionId, { ...patch, ...(patch.backend !== undefined || patch.backendInstance !== undefined || patch.model !== undefined ? { quotaHandoff: null } : {}) }, chatSessionStoreOptions);
+}
+
+/** The mode a conversation runs in now: chat > project default > global,
+ * capped by the project ceiling. The default conversation has no chat mode. */
+export function chatPermissionMode(profile: string, sessionId?: string): ManagerChatPermissionMode {
+  const settings = readSettings();
+  const chat = sessionId && sessionId !== 'default' ? getSession(profile, sessionId, chatSessionStoreOptions)?.permissionMode : null;
+  return effectivePermissionMode(chat, settings.projectPermissions[profile], settings.permissionMode);
+}
+
+/** Stores a person's mode change and records it in the chat. Callers
+ * authorize first (authorizeModeChange); nothing a backend or a message
+ * says reaches this. */
+export function setChatPermissionMode(profile: string, sessionId: string, mode: ManagerChatPermissionMode | null, actor: 'owner' | 'device') {
+  const session = updateSession(profile, sessionId, { permissionMode: mode }, chatSessionStoreOptions);
+  const active = activeTurns.get(chatKey(profile, sessionId));
+  const logOpts = { ...logOptions, sessionId };
+  const { seq, turn } = active ? { seq: ++active.seq, turn: active.turnNo } : nextSeqAndTurn(loadLog(profile, logOpts, false));
+  appendEvents(profile, [{ type: 'permission/mode', seq, turn, mode, effective: chatPermissionMode(profile, sessionId), actor, timestamp: Date.now() }], logOpts);
+  updatedPublisher?.({ type: 'manager.chat.updated', requestId: active?.requestId ?? '', profile, sessionId });
+  return session;
 }
 
 /** Archives a chat session: dirty worktree patched first, branch survives (WP2). */
@@ -794,6 +816,9 @@ export async function runTurn(
           cwd: context.cwd,
           model,
           reasoningEffort,
+          // Remote turns are judged by this server, which asks for every
+          // request it relays, so their backends run in the strictest mode.
+          permissionMode: context.route?.remote ? 'supervised' : chatPermissionMode(profile, context.sessionId),
           onToolCall,
           requestPermission: (request) => new Promise<string>((resolve, reject) => {
             // One live permission at a time per turn: the backend blocks
@@ -811,9 +836,10 @@ export async function runTurn(
               return;
             }
             const writer = active.chunkWriter;
+            // The mode is read per request, so a change applies to the next one.
             const autoOption = context.route?.remote || !writer
               ? null
-              : autoApprovedOption(readSettings().permissionMode, request, context.worktree);
+              : autoApprovedOption(chatPermissionMode(profile, context.sessionId), request, context.worktree);
             if (writer && autoOption) {
               const decision = (optionId: string): ChatSessionEvent => ({
                 type: 'permission/decision', seq: ++active.seq, turn: active.turnNo, permissionId, optionId,

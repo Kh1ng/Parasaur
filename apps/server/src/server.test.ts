@@ -13,6 +13,8 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { archiveSession, createSession, setChatSessionStoreOptions } from './managerChat/chatSessions.js';
 import { withFixtureServer } from './fixtureGahHarness.js';
+import { setSessionLogOptions } from './managerChat/ManagerChatManager.js';
+import { readLog } from './managerChat/sessionLog.js';
 
 const gitFixtures = resolve(dirname(fileURLToPath(import.meta.url)), '../tests/fixtures');
 
@@ -105,6 +107,43 @@ test('session updates share the settings-write limiter and a rejected update lea
     });
   } finally {
     setChatSessionStoreOptions({ stateDir: undefined });
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+// A chat's mode is set by a person through this route, recorded in the chat,
+// and never past the project ceiling, even by the owner.
+test('a chat permission mode change is recorded in the chat and capped by the project ceiling', async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'gah-chat-mode-'));
+  const previousSettings = process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH;
+  process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH = join(stateDir, 'settings.json');
+  writeFileSync(process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH, JSON.stringify({ permissionMode: 'ask', projectPermissions: { 'chat-mode': { ceiling: 'auto' } } }));
+  const profile = 'chat-mode';
+  setChatSessionStoreOptions({ stateDir });
+  setSessionLogOptions({ stateDir });
+  try {
+    const session = await createSession(
+      { profile, profileInfo: { repo_id: 'repo', local_path: stateDir, worktree_base: join(stateDir, 'worktrees') }, backend: 'codex', worktree: false }
+    );
+    await withFixtureServer(async base => {
+      const update = (permissionMode: unknown) => fetch(`${base}/api/manager-chat/sessions/update`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ profile, sessionId: session.id, permissionMode })
+      });
+      const above = await update('full-access');
+      assert.equal(above.status, 403);
+      assert.equal((await above.json() as { error: string }).error, 'above_ceiling');
+      assert.equal((await update('yolo')).status, 400);
+      const raised = await update('auto');
+      assert.equal(raised.status, 200);
+      assert.equal((await raised.json() as { permissionMode: string }).permissionMode, 'auto');
+      const events = readLog(profile, { stateDir, sessionId: session.id }).filter(event => event.type === 'permission/mode');
+      assert.deepEqual(events.map(event => event.type === 'permission/mode' && [event.mode, event.effective, event.actor]), [['auto', 'auto', 'owner']]);
+    });
+  } finally {
+    if (previousSettings === undefined) delete process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH;
+    else process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH = previousSettings;
+    setChatSessionStoreOptions({ stateDir: undefined });
+    setSessionLogOptions({ stateDir: undefined });
     rmSync(stateDir, { recursive: true, force: true });
   }
 });

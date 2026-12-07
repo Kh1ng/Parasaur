@@ -16,7 +16,7 @@ import { ThemePicker } from '../components/ThemePicker.js';
 import { oldestFetchedAt, formatAge, formatReleaseBuild, isStale } from '../lib/format.js';
 import { gahApi, backendInstancesApi, diagnosticsApi, GahApiError } from '../api/client.js';
 import type { ConfigSetData, NotificationSettingsSummary, NodeCapacitySettings, NodeResources } from '@git-agent-harness/contracts';
-import { NODE_CAPACITY_MIN_MIB, NODE_CAPACITY_DEFAULTS, NODE_CAPACITY_CPU_LIMITS } from '@git-agent-harness/contracts';
+import { NODE_CAPACITY_MIN_MIB, NODE_CAPACITY_DEFAULTS, NODE_CAPACITY_CPU_LIMITS, PERMISSION_MODES, PERMISSION_MODE_LABELS, type ManagerChatPermissionMode } from '@git-agent-harness/contracts';
 import type { ManagerChatSettingsSummary, ManagerChatSettingsUpdate, ProfileSummary, GatewaySettingsSummary, MemoryContextPolicy, AdminUpdatePendingInfo, AdminUpdateState, ReleaseChannelStatus, BackendInstanceSummary, HelperRoutePreference, ManagerModelInfo } from '@git-agent-harness/contracts';
 
 const SETTINGS_REFRESH_MS = 60 * 1000;
@@ -758,8 +758,11 @@ export function ManagerChatSettingsSection({ configuredProfiles }: { configuredP
     gahApi
       .getManagerChatSettings()
       .then((data) => {
-        // An older server omits permissionMode; anything but 'bypass' is 'ask'.
-        setSettings({ ...data, helperRoutes: data.helperRoutes ?? [], permissionMode: data.permissionMode === 'bypass' ? 'bypass' : 'ask' });
+        // An older server sends 'ask'/'bypass' or omits the mode; read them
+        // as their successors, and anything unknown as supervised.
+        const legacy: unknown = data.permissionMode;
+        const permissionMode = legacy === 'bypass' ? 'full-access' : (PERMISSION_MODES as readonly unknown[]).includes(legacy) ? data.permissionMode : 'supervised';
+        setSettings({ ...data, helperRoutes: data.helperRoutes ?? [], permissionMode, projectPermissions: data.projectPermissions ?? {} });
         setError(null);
       })
       .catch((err) => setError(err instanceof Error ? err.message : String(err)));
@@ -834,22 +837,66 @@ export function ManagerChatSettingsSection({ configuredProfiles }: { configuredP
         ))}
       </select>
 
-      <label htmlFor={permissionModeId} className="block text-xs font-medium text-secondary mb-1">Permission prompts</label>
+      <label htmlFor={permissionModeId} className="block text-xs font-medium text-secondary mb-1">Default permission mode</label>
       <select
         id={permissionModeId}
         aria-describedby={`${permissionModeId}-help`}
         value={settings.permissionMode}
-        onChange={(e) => save({ permissionMode: e.target.value === 'bypass' ? 'bypass' : 'ask' })}
+        onChange={(e) => save({ permissionMode: e.target.value as ManagerChatPermissionMode })}
         disabled={loading}
         className="w-full bg-raised border border-subtle rounded-md px-3 py-1.5 text-sm text-primary mb-1"
       >
-        <option value="ask">Ask for every action</option>
-        <option value="bypass">Skip prompts for ordinary actions in the chat's worktree</option>
+        {PERMISSION_MODES.map((mode) => <option key={mode} value={mode}>{PERMISSION_MODE_LABELS[mode]}</option>)}
       </select>
-      <p id={`${permissionModeId}-help`} className="text-xs text-muted mb-4">
-        Applies to chats on this machine. Pushes, actions outside the chat's worktree, and anything Parasaur
-        cannot classify still ask. Each skipped prompt is recorded in the chat transcript. Owner only.
+      <p id={`${permissionModeId}-help`} className="text-xs text-muted mb-3">
+        Supervised asks before every edit, command, and network request. Auto-accept edits runs file edits inside the
+        chat's worktree. Auto also runs read-only commands such as ls, cat, grep, and git status there. Full access never
+        asks. A chat can choose its own mode in the composer; only the owner can raise it. Chats on another machine always
+        ask. Owner only.
       </p>
+
+      {configuredProfiles.length > 0 && (
+        <table className="w-full text-xs mb-4">
+          <caption className="text-left font-medium text-secondary mb-1">Per-project permission modes</caption>
+          <thead>
+            <tr className="text-muted">
+              <th scope="col" className="text-left font-normal">Project</th>
+              <th scope="col" className="text-left font-normal">Default</th>
+              <th scope="col" className="text-left font-normal">Ceiling</th>
+            </tr>
+          </thead>
+          <tbody>
+            {configuredProfiles.map((p) => {
+              const policy = settings.projectPermissions?.[p.name] ?? {};
+              const setPolicy = (key: 'default' | 'ceiling', value: string) => {
+                const next = { ...policy };
+                if (value) next[key] = value as ManagerChatPermissionMode;
+                else delete next[key];
+                save({ projectPermissions: { ...settings.projectPermissions, [p.name]: next } });
+              };
+              return (
+                <tr key={p.name}>
+                  <th scope="row" className="text-left font-mono font-normal text-secondary pr-2 py-1">{p.name}</th>
+                  {(['default', 'ceiling'] as const).map((key) => (
+                    <td key={key} className="py-1 pr-1">
+                      <select
+                        aria-label={`${p.name} ${key === 'default' ? 'default mode' : 'mode ceiling'}`}
+                        value={policy[key] ?? ''}
+                        onChange={(e) => setPolicy(key, e.target.value)}
+                        disabled={loading}
+                        className="w-full bg-raised border border-subtle rounded-md px-1 py-1 text-xs text-primary"
+                      >
+                        <option value="">{key === 'default' ? 'Global default' : 'No ceiling'}</option>
+                        {PERMISSION_MODES.map((mode) => <option key={mode} value={mode}>{PERMISSION_MODE_LABELS[mode]}</option>)}
+                      </select>
+                    </td>
+                  ))}
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      )}
 
       <p className="text-xs font-medium text-secondary mb-1">Per-profile overrides</p>
       {overrideEntries.length === 0 ? (

@@ -14,7 +14,7 @@
  * `turn/end { reason: 'interrupted' }` on reload -- never truncated.
  */
 
-import type { SkillBindingSource } from './gah.js';
+import type { ManagerChatPermissionMode, SkillBindingSource } from './gah.js';
 
 export type ChatSessionEvent =
   | ChatTurnStart
@@ -25,6 +25,7 @@ export type ChatSessionEvent =
   | ChatToolCallEvent
   | ChatPermissionRequest
   | ChatPermissionDecision
+  | ChatPermissionModeChange
   | ChatToolResult
   | ChatHarnessError
   | ChatHumanCommand
@@ -182,6 +183,20 @@ export interface ChatPermissionDecision {
   /** True when the permission-mode bypass chose the option without asking
    * (issue #1382). Absent on older logs and human decisions. */
   autoApproved?: boolean;
+  timestamp: number;
+}
+
+/** A person changed the chat's permission mode. Written outside any turn's
+ * model exchange; the next tool request is judged by the new mode. */
+export interface ChatPermissionModeChange {
+  type: 'permission/mode';
+  seq: number;
+  turn: number;
+  /** The explicit chat mode, or null when the chat now inherits. */
+  mode: ManagerChatPermissionMode | null;
+  /** The mode in force after the change (defaults and ceiling applied). */
+  effective: ManagerChatPermissionMode;
+  actor: 'owner' | 'device';
   timestamp: number;
 }
 
@@ -362,6 +377,9 @@ export interface ChatSessionSummary {
    * profile override's) default. Applied like model: only on the session's
    * own backend, only when the backend advertises the control. */
   reasoningEffort: string | null;
+  /** Explicit permission mode for this chat; null/absent inherits the
+   * project default, then the global default. */
+  permissionMode?: ManagerChatPermissionMode | null;
   title: string | null;
   /** Present only while the automatic title remains unedited. */
   titleSuggestion?: { backend: string; backendInstance: string | null; effectiveModel: string; actualModel: string | null };

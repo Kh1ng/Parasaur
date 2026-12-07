@@ -14,6 +14,8 @@ import {
   hermesSpawnSpec,
   codexSpawnSpec,
   claudeSpawnSpec,
+  claudeNativeMode,
+  codexNativeMode,
   opencodeSpawnSpec,
   type ManagerCommandInfo,
   type ManagerModelInfo,
@@ -21,7 +23,7 @@ import {
   type SpawnSpec
 } from './acpAdapter.js';
 import { createHeadlessBackend, vibeBackendSpec, agyBackendSpec, openhandsBackendSpec } from './headlessAdapter.js';
-import type { ChatTranscriptTurn, ChatUsage } from '@git-agent-harness/contracts';
+import type { ChatTranscriptTurn, ChatUsage, ManagerChatPermissionMode } from '@git-agent-harness/contracts';
 import type { PermissionAsk } from './permissionPolicy.js';
 import { runBackendInstanceRuntime } from '../gahCli.js';
 import { bindOpenCodeModels, instanceAcpSpawn, instanceHeadlessSpec } from './instanceLaunch.js';
@@ -60,6 +62,10 @@ export interface ManagerAdapter extends ManagerBackendInfo {
       /** Per-session reasoning effort (WP2 sessions); backends without the
        * control ignore it rather than failing the turn. */
       reasoningEffort?: string | null;
+      /** The chat's permission mode (undefined = supervised). Backends set
+       * their native permission setting from it, never looser; the server
+       * still decides every request they surface. */
+      permissionMode?: ManagerChatPermissionMode;
       /** Structured tool-call stream (slice 3). */
       onToolCall?: (tool: {
         toolCallId: string;
@@ -113,10 +119,11 @@ function acpManagerAdapter(
   id: string,
   displayName: string,
   spawnSpec: () => import('./acpAdapter.js').SpawnSpec,
-  options?: { consecutiveFailureReconnectThreshold?: number; workspaceEnvironment?: boolean }
+  options?: { consecutiveFailureReconnectThreshold?: number; workspaceEnvironment?: boolean; nativeMode?: (mode: ManagerChatPermissionMode) => string }
 ): ManagerAdapter {
   const backend = createAcpBackend(displayName, spawnSpec, {
     consecutiveFailureReconnectThreshold: options?.consecutiveFailureReconnectThreshold,
+    nativeMode: options?.nativeMode,
     ...(options?.workspaceEnvironment ? { environment: workspaceEnvironment } : {})
   });
   return { id, displayName, implemented: true, ...backend };
@@ -138,8 +145,8 @@ export function defaultClaudeSpawn(searchPath?: string): SpawnSpec & { bundledRu
 
 const DEFAULT_ADAPTERS: Record<string, () => ManagerAdapter> = {
   hermes: () => acpManagerAdapter('hermes', 'Hermes', hermesSpawnSpec, { workspaceEnvironment: true }),
-  codex: () => acpManagerAdapter('codex', 'Codex', codexSpawnSpec, { consecutiveFailureReconnectThreshold: 2, workspaceEnvironment: true }),
-  claude: () => acpManagerAdapter('claude', 'Claude', () => defaultClaudeSpawn(), { workspaceEnvironment: true }),
+  codex: () => acpManagerAdapter('codex', 'Codex', codexSpawnSpec, { consecutiveFailureReconnectThreshold: 2, workspaceEnvironment: true, nativeMode: codexNativeMode }),
+  claude: () => acpManagerAdapter('claude', 'Claude', () => defaultClaudeSpawn(), { workspaceEnvironment: true, nativeMode: claudeNativeMode }),
   opencode: () => acpManagerAdapter('opencode', 'OpenCode', opencodeSpawnSpec, { workspaceEnvironment: true }),
   vibe: () => ({ ...createHeadlessBackend(vibeBackendSpec(), { environment: workspaceEnvironment }) }) as ManagerAdapter,
   agy: () => ({ ...createHeadlessBackend(agyBackendSpec(), { environment: workspaceEnvironment }) }) as ManagerAdapter,
@@ -187,10 +194,10 @@ export async function resolveInstanceAdapter(profile: string, backendId: string,
   let adapter: ManagerAdapter;
   switch (runtime.runner_kind) {
     case 'codex':
-      adapter = acpManagerAdapter(backendId, label, () => instanceAcpSpawn(profile, runtime, codexSpawnSpec(runtime)), { consecutiveFailureReconnectThreshold: 2 });
+      adapter = acpManagerAdapter(backendId, label, () => instanceAcpSpawn(profile, runtime, codexSpawnSpec(runtime)), { consecutiveFailureReconnectThreshold: 2, nativeMode: codexNativeMode });
       break;
     case 'claude':
-      adapter = acpManagerAdapter(backendId, label, () => instanceAcpSpawn(profile, runtime, claudeSpawnSpec(runtime)));
+      adapter = acpManagerAdapter(backendId, label, () => instanceAcpSpawn(profile, runtime, claudeSpawnSpec(runtime)), { nativeMode: claudeNativeMode });
       break;
     case 'opencode':
       adapter = acpManagerAdapter(backendId, label, () => instanceAcpSpawn(profile, runtime, opencodeSpawnSpec(runtime)));

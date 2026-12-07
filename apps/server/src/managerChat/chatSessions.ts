@@ -23,6 +23,7 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import type { ChatProfileStorage, ChatSessionSummary, ProfileSummary } from '@git-agent-harness/contracts';
 import { appendEvents, readLog } from './sessionLog.js';
+import { parsePermissionMode } from './permissionPolicy.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -87,7 +88,9 @@ function readIndex(profile: string, opts?: ChatSessionStoreOptions): ChatSession
       outcome: session.outcome ?? (session.archivedAt === null ? 'live' : 'archived'),
       settledAt: session.settledAt ?? null,
       settledReason: session.settledReason ?? null,
-      backendInstance: session.backendInstance ?? null
+      backendInstance: session.backendInstance ?? null,
+      // An unrecognized stored mode fails closed instead of inheriting.
+      ...(session.permissionMode == null ? {} : { permissionMode: parsePermissionMode(session.permissionMode) ?? 'supervised' })
     }));
 }
 
@@ -327,7 +330,7 @@ export function getSession(profile: string, sessionId: string, opts?: ChatSessio
 export function updateSession(
   profile: string,
   sessionId: string,
-  patch: { backend?: string; backendInstance?: string | null; model?: string | null; reasoningEffort?: string | null; title?: string; titleSuggestion?: ChatSessionSummary['titleSuggestion']; quotaHandoff?: ChatSessionSummary['quotaHandoff'] },
+  patch: { backend?: string; backendInstance?: string | null; model?: string | null; reasoningEffort?: string | null; title?: string; titleSuggestion?: ChatSessionSummary['titleSuggestion']; quotaHandoff?: ChatSessionSummary['quotaHandoff']; permissionMode?: ChatSessionSummary['permissionMode'] },
   opts?: ChatSessionStoreOptions
 ): ChatSessionSummary {
   const sessions = readIndex(profile, opts);
@@ -339,6 +342,7 @@ export function updateSession(
   if (patch.backendInstance !== undefined) session.backendInstance = patch.backendInstance;
   if (patch.model !== undefined) session.model = patch.model;
   if (patch.reasoningEffort !== undefined) session.reasoningEffort = patch.reasoningEffort;
+  if (patch.permissionMode !== undefined) session.permissionMode = patch.permissionMode;
   if (patch.title !== undefined) {
     session.title = patch.title;
     session.titleSuggestion = patch.titleSuggestion;

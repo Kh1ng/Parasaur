@@ -6,6 +6,7 @@ import { useWebSocket } from '../ws/WebSocketContext.js';
 import { ExternalAnchor } from '../components/ExternalAnchor';
 import { useUiStore } from '../store/uiStore.js';
 import { ChatNodePicker } from '../components/ChatNodePicker.js';
+import { PermissionModePicker } from '../components/PermissionModePicker.js';
 import { useChatNodes } from '../hooks/useChatNodes.js';
 import { NewChatPanel, type ChatProfile } from '../components/NewChatPanel.js';
 import { toChatProfile } from '../hooks/useChatProfiles.js';
@@ -2113,6 +2114,11 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
             {composerPicker && <ProviderPicker {...composerPicker} />}
             <ChatNodePicker compact {...nodeSnapshot} value={chosenNode} disabled={turnBusy || !isConnected || backendChanging || modelChanging || reasoningEffortChanging || sessionSelectionChanging}
               onChange={nodeId => setNodeChoice({ profile, sessionId, nodeId })} />
+            {/* Changeable mid-turn: the next tool request uses the new mode. */}
+            {activeSession && (
+              <PermissionModePicker profile={profile} session={activeSession} remote={remoteSession} disabled={!isConnected}
+                onChanged={updated => setSessions(current => current.map(item => item.id === updated.id ? updated : item))} />
+            )}
             {skillBackend && (
               <SkillPicker
                 binding={skillBinding}

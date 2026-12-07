@@ -20,6 +20,7 @@ import {
   createWriteStream
 } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import { PERMISSION_MODE_LABELS } from '@git-agent-harness/contracts';
 import type {
   ChatSessionEvent,
   ChatSessionView,
@@ -423,6 +424,13 @@ export function foldSession(
         turns.push({
           role: 'system',
           text: `[skills · ${e.backend} · ${e.source}] ${e.skills.length > 0 ? e.skills.map((skill) => `${skill.id}@${skill.version}`).join(', ') : 'none'}`,
+          timestamp: e.timestamp
+        });
+        break;
+      case 'permission/mode':
+        turns.push({
+          role: 'system',
+          text: `[permission mode] ${PERMISSION_MODE_LABELS[e.effective]}${e.mode === null ? ' (inherited)' : ''}, set by ${e.actor === 'owner' ? 'the owner' : 'a paired device'}`,
           timestamp: e.timestamp
         });
         break;

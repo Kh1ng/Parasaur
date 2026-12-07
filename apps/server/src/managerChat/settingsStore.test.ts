@@ -16,7 +16,7 @@ test('a corrupt settings file is set aside and the conservative defaults apply',
     const torn = '{"defaultBackend":"hermes","permissionMode":"bypass","profileOverrides":{"gah":';
     writeFileSync(path, torn);
     const settings = readSettings();
-    assert.equal(settings.permissionMode, 'ask');
+    assert.equal(settings.permissionMode, 'supervised');
     assert.equal(settings.defaultBackend, DEFAULT_BACKEND_ID);
     assert.deepEqual(settings.profileOverrides, {});
     assert.equal(logged.mock.callCount(), 1);

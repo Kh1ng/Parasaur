@@ -5,7 +5,7 @@ import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 import type { ChatTranscriptTurn } from '@git-agent-harness/contracts';
 
-import { createAcpBackend } from './managerChat/acpAdapter.js';
+import { codexNativeMode, createAcpBackend } from './managerChat/acpAdapter.js';
 import { defaultClaudeSpawn, resolveAdapter, invalidateAgentModels } from './managerChat/registry.js';
 
 const FAKE_ACP_SOURCE = String.raw`
@@ -65,6 +65,22 @@ lines.on('line', (line) => {
       id: 'model', name: 'Model', type: 'select', category: 'model', currentValue: model,
       options: [{ value: model, name: model }] }] } });
     return;
+  }
+  if (mode === 'native-mode') {
+    // A Codex-like bridge: a 'mode' select whose value the prompt echoes.
+    globalThis.nativeMode ??= 'agent';
+    const options = () => [{ id: 'mode', name: 'Mode', type: 'select', category: 'mode', currentValue: globalThis.nativeMode,
+      options: ['read-only', 'agent', 'agent-full-access'].map((value) => ({ value, name: value })) }];
+    if (request.method === 'session/new') return respond({ jsonrpc: '2.0', id: request.id, result: { sessionId: 'fake-session', configOptions: options() } });
+    if (request.method === 'session/set_config_option') {
+      globalThis.nativeMode = request.params.value;
+      return respond({ jsonrpc: '2.0', id: request.id, result: { configOptions: options() } });
+    }
+    if (request.method === 'session/prompt') {
+      respond({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'fake-session',
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: globalThis.nativeMode } } } });
+      return respond({ jsonrpc: '2.0', id: request.id, result: { stopReason: 'end_turn' } });
+    }
   }
   if (request.method === 'session/new') {
     respond({ jsonrpc: '2.0', id: request.id, result: { sessionId: 'fake-session' } });
@@ -171,6 +187,22 @@ function fakeAcpScript(): { dir: string; path: string } {
   writeFileSync(scriptPath, FAKE_ACP_SOURCE);
   return { dir, path: scriptPath };
 }
+
+// The chat mode sets the bridge's own permission mode before each turn, and a
+// bridge that does not offer the required mode fails the turn instead of
+// running in its looser default.
+test('a chat permission mode sets the native ACP mode and fails closed when it is missing', async () => {
+  const fake = fakeAcpScript();
+  const codex = createAcpBackend('Codex', () => ({ command: process.execPath, args: [fake.path, 'native-mode'] }), { nativeMode: codexNativeMode });
+  const missing = createAcpBackend('Codex', () => ({ command: process.execPath, args: [fake.path, 'plain'] }), { nativeMode: codexNativeMode });
+  try {
+    const turn = (permissionMode?: 'supervised' | 'full-access') => codex.runTurn({ key: 'native', profile: 'fixture' }, { ...emptyTurnInput, permissionMode });
+    assert.equal((await turn()).reply, 'read-only', 'an unset mode is supervised');
+    assert.equal((await turn('full-access')).reply, 'agent-full-access');
+    assert.equal((await turn('supervised')).reply, 'read-only');
+    await assert.rejects(missing.runTurn({ key: 'missing', profile: 'fixture' }, emptyTurnInput), /does not offer its "read-only" permission mode/);
+  } finally { codex.dispose(); missing.dispose(); rmSync(fake.dir, { recursive: true, force: true }); }
+});
 
 test('ACP replies preserve cache and reasoning categories across real protocol turns', async () => {
   const fake = fakeAcpScript();

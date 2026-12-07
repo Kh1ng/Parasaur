@@ -1,5 +1,6 @@
 import { lstatSync, readlinkSync } from 'node:fs';
 import path from 'node:path';
+import { PERMISSION_MODES, permissionModeRank, type ManagerChatPermissionMode } from '@git-agent-harness/contracts';
 
 function isInside(child: string, parent: string): boolean {
   return child === parent || child.startsWith(parent + path.sep);
@@ -72,35 +73,49 @@ export interface PermissionAsk {
 const PATH_KINDS = new Set(['read', 'edit', 'delete', 'move', 'search']);
 /** rawInput keys that name a file or directory the tool acts on. */
 const PATH_KEYS = ['path', 'file_path', 'filePath', 'notebook_path', 'cwd', 'destination', 'target', 'old_path', 'new_path'];
-/** git subcommands that only change the local repository. An alias cannot
- * shadow a built-in name, so this allowlist also stops a `git p` alias. */
-const LOCAL_GIT = new Set([
-  'status', 'diff', 'log', 'show', 'add', 'commit', 'restore', 'checkout', 'switch', 'branch', 'stash',
-  'rev-parse', 'ls-files', 'blame', 'grep', 'merge-base', 'describe', 'reflog', 'mv', 'rm', 'reset',
-  'merge', 'rebase', 'cherry-pick', 'fetch'
-]);
-/** Programs that wrap another command or reach a remote host directly. */
-const NOT_LOCAL = new Set([
-  'env', 'sudo', 'su', 'doas', 'sh', 'bash', 'zsh', 'fish', 'dash', 'ksh', 'eval', 'exec', 'xargs', 'nohup',
-  'time', 'timeout', 'nice', 'command', 'builtin', 'watch', 'npx', 'ssh', 'scp', 'sftp', 'rsync', 'curl',
-  'wget', 'nc', 'ncat', 'telnet', 'ftp', 'gh', 'glab', 'hub', 'docker', 'podman', 'kubectl', 'helm', 'aws',
-  'gcloud', 'az', 'twine', 'terraform', 'vercel', 'netlify', 'flyctl', 'heroku', 'firebase', 'wrangler'
-]);
-/** Argument words that publish: `npm publish`, `cargo publish`, `docker push`. */
-const PUBLISH_WORDS = new Set(['push', 'publish', 'deploy', 'release', 'upload']);
+/** The 'auto' mode's whole command allow-list: read-only inspection and
+ * staging. Anything not here asks, including build and test runners,
+ * which execute code from the worktree and can reach the network, and
+ * `git commit`, whose hooks may live in the worktree (core.hooksPath). */
+const SAFE_PROGRAMS = new Set(['ls', 'cat', 'head', 'tail', 'wc', 'pwd', 'echo', 'grep', 'rg', 'diff', 'find', 'git']);
+const SAFE_GIT = new Set(['status', 'diff', 'log', 'show', 'blame', 'ls-files', 'rev-parse', 'grep', 'describe', 'add']);
+/** Flags that make an allow-listed program run another command or write a file. */
+const UNSAFE_FLAGS = /^(-exec|-execdir|-ok|-okdir|-delete|-fprint|-fprint0|-fprintf|-fls|--pre|--pre-glob|--output|--ext-diff|--exec)(=|$)/;
 const SHELLS = new Set(['sh', 'bash', 'zsh']);
 
+/** A stored or requested mode; legacy 'ask'/'bypass' map to their
+ * successors. Null for anything else, which callers treat fail-closed. */
+export function parsePermissionMode(value: unknown): ManagerChatPermissionMode | null {
+  if (value === 'ask') return 'supervised';
+  if (value === 'bypass') return 'full-access';
+  return (PERMISSION_MODES as readonly unknown[]).includes(value) ? value as ManagerChatPermissionMode : null;
+}
+
+/** Who may move a chat from `before` to `after`. Only the owner (the
+ * principal that may set the global default) may raise a chat's mode;
+ * anyone may lower it; nobody may exceed the project ceiling. */
+export function authorizeModeChange(
+  principal: 'owner' | 'device' | 'other',
+  before: ManagerChatPermissionMode,
+  after: ManagerChatPermissionMode,
+  ceiling: ManagerChatPermissionMode
+): 'ok' | 'owner_required' | 'above_ceiling' {
+  if (permissionModeRank(after) > permissionModeRank(ceiling)) return 'above_ceiling';
+  if (permissionModeRank(after) > permissionModeRank(before) && principal !== 'owner') return 'owner_required';
+  return 'ok';
+}
+
 /**
- * The option the 'bypass' permission mode picks without asking, or null to
- * ask the human. Null unless the request is an ordinary action inside the
- * session worktree: every location and path argument resolves inside it,
- * the tool kind is known, and a command neither publishes nor wraps another
- * command. Anything this cannot classify asks (issue #1382).
+ * The option a permission mode picks without asking, or null to ask the
+ * human. Only allow_once is ever chosen. Below full access, nothing runs
+ * unasked without a session worktree, and every location and path argument
+ * must physically resolve inside it. Anything unclassifiable asks.
  */
-export function autoApprovedOption(mode: string, request: PermissionAsk, worktree: string | undefined): string | null {
-  if (mode !== 'bypass' || !worktree || !path.isAbsolute(worktree)) return null;
+export function autoApprovedOption(mode: ManagerChatPermissionMode, request: PermissionAsk, worktree: string | undefined): string | null {
   const allow = request.options.find((option) => option.kind === 'allow_once');
   if (!allow) return null;
+  if (mode === 'full-access') return allow.optionId;
+  if ((mode !== 'auto-edits' && mode !== 'auto') || !worktree || !path.isAbsolute(worktree)) return null;
   const inside = (target: string) => isInsideWorkingDirectory(target, worktree);
   if (!request.locations.every(inside)) return null;
   const input = request.rawInput && typeof request.rawInput === 'object' ? request.rawInput as Record<string, unknown> : {};
@@ -109,9 +124,9 @@ export function autoApprovedOption(mode: string, request: PermissionAsk, worktre
     if (value !== undefined && (typeof value !== 'string' || !inside(value))) return null;
   }
   if (request.kind && PATH_KINDS.has(request.kind)) return request.locations.length > 0 ? allow.optionId : null;
-  if (request.kind === 'execute') {
+  if (mode === 'auto' && request.kind === 'execute') {
     const argv = commandArgv(input.command);
-    return argv && localCommand(argv, inside) ? allow.optionId : null;
+    return argv && safeCommand(argv, inside) ? allow.optionId : null;
   }
   return null;
 }
@@ -157,12 +172,16 @@ function splitCommand(script: string): string[] | null {
   return argv.length > 0 ? argv : null;
 }
 
-function localCommand(argv: string[], inside: (target: string) => boolean): boolean {
-  const program = path.basename(argv[0]);
-  if (NOT_LOCAL.has(program) || argv.some((arg) => PUBLISH_WORDS.has(arg))) return false;
-  if (program === 'git' && !LOCAL_GIT.has(argv[1] ?? '')) return false;
+/** Deny by default: the program must be a bare allow-listed name (a path
+ * could name a binary the agent wrote), no argument may turn it into a
+ * runner or writer, and every word must land inside the worktree. */
+function safeCommand(argv: string[], inside: (target: string) => boolean): boolean {
+  const [program, ...args] = argv;
+  if (program.includes('/') || !SAFE_PROGRAMS.has(program)) return false;
+  if (program === 'git' && !SAFE_GIT.has(args[0] ?? '')) return false;
+  if (args.some((arg) => UNSAFE_FLAGS.test(arg))) return false;
   // Any word may name a file (`cat escape/x`, `--dir=link/..`), so each
   // one, and the value after an `=`, must land inside the worktree when
   // read as a path. Text that is not a path lands inside trivially.
-  return argv.every((arg) => inside(arg) && (!arg.includes('=') || inside(arg.slice(arg.indexOf('=') + 1))));
+  return args.every((arg) => inside(arg) && (!arg.includes('=') || inside(arg.slice(arg.indexOf('=') + 1))));
 }

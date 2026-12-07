@@ -10,7 +10,8 @@ import { readFileSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { preserveCorruptFile, writeFileAtomic } from '../atomicFile.js';
 import { DEFAULT_BACKEND_ID } from './registry.js';
-import type { HelperRoutePreference, ChatSessionSummary, ManagerChatPermissionMode } from '@git-agent-harness/contracts';
+import type { HelperRoutePreference, ChatSessionSummary, ManagerChatPermissionMode, ProjectPermissionPolicy } from '@git-agent-harness/contracts';
+import { parsePermissionMode } from './permissionPolicy.js';
 
 export interface ManagerChatSettings {
   defaultBackend: string;
@@ -24,9 +25,19 @@ export interface ManagerChatSettings {
   /** Last ACP-advertised thought level picked per profile/backend. */
   reasoningEffortOverrides: Record<string, string>;
   helperRoutes: HelperRoutePreference[];
-  /** Issue #1382. Anything but the exact string 'bypass' reads as 'ask'. */
+  /** Global default chat mode. Legacy 'ask'/'bypass' (issue #1382) read as
+   * supervised/full-access; anything unrecognized reads as supervised. */
   permissionMode: ManagerChatPermissionMode;
+  /** Per-project default and ceiling. An unrecognized ceiling reads as
+   * supervised, never as no ceiling. */
+  projectPermissions: Record<string, ProjectPermissionPolicy>;
   quotaRoutes?: Record<string, { backend: string; backendInstance: string | null; model: string | null; original: NonNullable<ChatSessionSummary['quotaHandoff']> }>;
+}
+
+/** A malformed policy must not silently drop a ceiling: treat the whole
+ * file as corrupt, like unparseable JSON. */
+function invalid(field: string): never {
+  throw new SyntaxError(`${field} is malformed`);
 }
 
 function settingsPath(): string {
@@ -48,10 +59,11 @@ export function readSettings(): ManagerChatSettings {
             : {},
         quotaRoutes: data.quotaRoutes ?? {},
         helperRoutes: Array.isArray(data.helperRoutes) ? data.helperRoutes.filter(validHelperRoute) : [],
-        permissionMode: data.permissionMode === 'bypass' ? 'bypass' : 'ask'
+        permissionMode: parsePermissionMode(data.permissionMode) ?? 'supervised',
+        projectPermissions: data.projectPermissions === undefined ? {} : parseProjectPermissions(data.projectPermissions) ?? invalid('projectPermissions')
       };
     } catch (error) {
-      // Every default below is the conservative choice (permissionMode 'ask'),
+      // Every default below is the conservative choice (permissionMode 'supervised'),
       // so an unreadable file falls back to them rather than blocking manager
       // chat. Corrupt contents are moved aside once so the operator can
       // recover the lost preferences; a failed read leaves the file alone.
@@ -65,8 +77,27 @@ export function readSettings(): ManagerChatSettings {
     modelOverrides: {},
     reasoningEffortOverrides: {},
     helperRoutes: [],
-    permissionMode: 'ask'
+    permissionMode: 'supervised',
+    projectPermissions: {}
   };
+}
+
+/** Validates stored or requested project policies. Null when `value` is not
+ * an object of profile -> policy; a present but unknown mode fails closed
+ * to supervised. */
+export function parseProjectPermissions(value: unknown): Record<string, ProjectPermissionPolicy> | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const policies: Record<string, ProjectPermissionPolicy> = {};
+  for (const [profile, raw] of Object.entries(value)) {
+    if (!boundedText(profile, 128) || !raw || typeof raw !== 'object') return null;
+    const policy: ProjectPermissionPolicy = {};
+    for (const key of ['default', 'ceiling'] as const) {
+      const stored = (raw as Record<string, unknown>)[key];
+      if (stored !== undefined && stored !== null) policy[key] = parsePermissionMode(stored) ?? 'supervised';
+    }
+    policies[profile] = policy;
+  }
+  return policies;
 }
 
 function boundedId(value: unknown): value is string {

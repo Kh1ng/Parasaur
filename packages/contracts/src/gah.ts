@@ -1836,15 +1836,60 @@ export interface ManagerChatSettingsSummary {
   profileOverrides: Record<string, string>;
   availableBackends: ManagerBackendInfo[];
   helperRoutes: HelperRoutePreference[];
-  /** Always present; 'ask' when unset or unrecognized. */
+  /** Global default chat mode. Always present; 'supervised' when unset or
+   * unrecognized. Legacy 'ask' reads as 'supervised', 'bypass' as 'full-access'. */
   permissionMode: ManagerChatPermissionMode;
+  /** Per-project default and ceiling, keyed by profile. Absent = none. */
+  projectPermissions?: Record<string, ProjectPermissionPolicy>;
 }
 
-/** Manager Chat permission policy for this machine (issue #1382).
- * 'ask' (default) asks for every action. 'bypass' auto-approves ordinary
- * actions inside the session's worktree; pushes, actions outside the
- * worktree, and anything unclassifiable still ask. */
-export type ManagerChatPermissionMode = 'ask' | 'bypass';
+/** Manager Chat permission modes, strictest first. Server enforced per tool
+ * request for chats served on this machine:
+ * - supervised: ask before every tool request.
+ * - auto-edits: file reads and edits inside the session worktree run; everything else asks.
+ * - auto: also runs commands the policy classifies as safe inside the worktree.
+ * - full-access: never asks. */
+export const PERMISSION_MODES = ['supervised', 'auto-edits', 'auto', 'full-access'] as const;
+export type ManagerChatPermissionMode = typeof PERMISSION_MODES[number];
+
+export const PERMISSION_MODE_LABELS: Record<ManagerChatPermissionMode, string> = {
+  supervised: 'Supervised',
+  'auto-edits': 'Auto-accept edits',
+  auto: 'Auto',
+  'full-access': 'Full access'
+};
+
+/** A project's default chat mode and the ceiling no chat in it may exceed. */
+export interface ProjectPermissionPolicy {
+  default?: ManagerChatPermissionMode;
+  ceiling?: ManagerChatPermissionMode;
+}
+
+export function permissionModeRank(mode: ManagerChatPermissionMode): number {
+  return PERMISSION_MODES.indexOf(mode);
+}
+
+/** The mode a chat runs in: chat > project default > global, capped by the
+ * project ceiling. */
+export function effectivePermissionMode(
+  chat: ManagerChatPermissionMode | null | undefined,
+  project: ProjectPermissionPolicy | undefined,
+  global: ManagerChatPermissionMode
+): ManagerChatPermissionMode {
+  const chosen = chat ?? project?.default ?? global;
+  const ceiling = project?.ceiling ?? 'full-access';
+  return permissionModeRank(chosen) <= permissionModeRank(ceiling) ? chosen : ceiling;
+}
+
+/** What a backend cannot honour in a mode, shown next to the mode picker.
+ * The server always falls back to the stricter behaviour. Null = honoured. */
+export function permissionModeLimitation(backend: string, mode: ManagerChatPermissionMode): string | null {
+  if (mode === 'full-access') return null;
+  if (backend === 'codex') return 'Codex cannot ask before each edit or command. It runs them sandboxed to the worktree without network access and asks only to go beyond that.';
+  if (backend === 'agy') return 'Agy cannot ask per tool, so its tools are denied in every mode except Full access.';
+  if (backend === 'vibe') return 'Vibe cannot ask per tool in Parasaur, so tools that need approval are denied in every mode except Full access.';
+  return null;
+}
 
 export type HelperTaskKind = 'chat_title' | 'commit_message' | 'pr_summary' | 'price_table';
 
@@ -1948,7 +1993,10 @@ export interface ManagerChatSettingsUpdate {
   defaultBackend?: string;
   profileOverrides?: Record<string, string>;
   helperRoutes?: HelperRoutePreference[];
-  permissionMode?: ManagerChatPermissionMode;
+  /** Legacy 'ask'/'bypass' are accepted and stored as supervised/full-access. */
+  permissionMode?: ManagerChatPermissionMode | 'ask' | 'bypass';
+  /** Replaces every project's policy. */
+  projectPermissions?: Record<string, ProjectPermissionPolicy>;
 }
 
 /** A real slash command from the active backend's own command registry

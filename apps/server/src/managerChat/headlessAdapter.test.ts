@@ -241,15 +241,12 @@ printf 'gemini-3.8-flash-high\\tGemini 3.8 Flash (High)\\ngemini-3.8-flash-low\\
 
 test('AGY argv is fixed and content-free; the prompt travels over stdin as stream-json', () => {
   const spec = agyBackendSpec();
-  assert.deepEqual(spec.turnArgs(), [
-    'agy',
-    '--input-format',
-    'stream-json',
-    '--output-format',
-    'stream-json',
-    '--dangerously-skip-permissions',
-    '--sandbox'
-  ]);
+  const base = ['agy', '--input-format', 'stream-json', '--output-format', 'stream-json'];
+  // Agy cannot ask per tool: only full access skips its permission checks;
+  // every other mode falls back to denying tools.
+  assert.deepEqual(spec.turnArgs(), [...base, '--sandbox']);
+  for (const permissionMode of ['supervised', 'auto-edits', 'auto'] as const) assert.deepEqual(spec.turnArgs({ permissionMode }), [...base, '--sandbox']);
+  assert.deepEqual(spec.turnArgs({ permissionMode: 'full-access' }), [...base, '--dangerously-skip-permissions', '--sandbox']);
   assert.equal(
     spec.encodeStdin('three-turn remembered fact'),
     `${JSON.stringify({ event: 'user', message: { content: [{ type: 'text', text: 'three-turn remembered fact' }] } })}\n`
@@ -260,8 +257,10 @@ test('Vibe argv is fixed and content-free regardless of prompt; the prompt trave
   const spec = vibeBackendSpec({ resolveInterpreter: () => '/fake/python3' });
   const args = spec.turnArgs();
   assert.deepEqual(args.slice(0, 2), ['/fake/python3', '-c']);
-  assert.equal(args.length, 3, 'interpreter, -c, and one fixed bridge script — nothing else');
+  assert.deepEqual(args.slice(3), ['ask'], 'interpreter, -c, one fixed bridge script, and the Vibe agent — nothing else');
   assert.match(args[2], /sys\.argv/, 'the bridge sets sys.argv in-process rather than relying on exec argv');
+  assert.deepEqual(spec.turnArgs({ permissionMode: 'auto' }).slice(3), ['ask'], 'Vibe cannot ask per tool, so it denies them below full access');
+  assert.deepEqual(spec.turnArgs({ permissionMode: 'full-access' }).slice(3), ['auto-approve']);
   assert.equal(spec.encodeStdin('anything, arbitrarily large'), 'anything, arbitrarily large');
 });
 
@@ -338,7 +337,8 @@ echo '{"event":"result","result":{"status":"SUCCESS","response":"agy-fake-reply"
       onChunk: () => {},
       onToolResult: () => {},
       model: 'claude-sonnet-4.6-thinking',
-      reasoningEffort: 'high'
+      reasoningEffort: 'high',
+      permissionMode: 'full-access'
     });
 
     assert.equal(result.reply, 'agy-fake-reply');

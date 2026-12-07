@@ -1,0 +1,69 @@
+import { useEffect, useId, useState } from 'react';
+import { ShieldCheck } from 'lucide-react';
+import {
+  PERMISSION_MODES,
+  PERMISSION_MODE_LABELS,
+  effectivePermissionMode,
+  permissionModeLimitation,
+  permissionModeRank,
+  type ChatSessionSummary,
+  type ManagerChatPermissionMode,
+  type ManagerChatSettingsSummary
+} from '@git-agent-harness/contracts';
+import { gahApi } from '../api/client.js';
+
+/** Composer pill for one chat's permission mode. The server decides who may
+ * raise it and enforces the project ceiling; this only offers the choices
+ * and says where the chat's backend cannot honour the mode. */
+export function PermissionModePicker({ profile, session, remote, disabled = false, onChanged }: {
+  profile: string;
+  session: ChatSessionSummary;
+  /** The chat runs on another machine, which asks for every request. */
+  remote: boolean;
+  disabled?: boolean;
+  onChanged: (session: ChatSessionSummary) => void;
+}) {
+  const id = useId();
+  const [settings, setSettings] = useState<ManagerChatSettingsSummary | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let current = true;
+    gahApi.getManagerChatSettings().then(data => { if (current) setSettings(data); }).catch(() => undefined);
+    return () => { current = false; };
+  }, [profile]);
+
+  if (!settings) return null;
+  const project = settings.projectPermissions?.[profile];
+  const ceiling = project?.ceiling ?? 'full-access';
+  const mode = effectivePermissionMode(session.permissionMode, project, settings.permissionMode);
+  const note = error
+    ?? (remote ? 'This chat runs on another machine, so every request asks.' : permissionModeLimitation(session.backend, mode));
+
+  const change = async (next: ManagerChatPermissionMode) => {
+    setSaving(true);
+    setError(null);
+    try {
+      onChanged(await gahApi.updateChatSession(profile, session.id, { permissionMode: next }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return <span className="inline-flex min-w-0 items-center gap-1 text-xs">
+    <label htmlFor={id} className="relative inline-flex min-w-0 items-center" title={`Permission mode${session.permissionMode == null ? ' (inherited from the project or global default)' : ''}. Only the owner can raise it.`}>
+      <ShieldCheck size={13} className={`pointer-events-none absolute left-2 ${note ? 'text-warning' : 'text-muted'}`} aria-hidden="true" />
+      <select id={id} aria-label="Permission mode" aria-describedby={`${id}-note`} value={mode} disabled={disabled || saving}
+        onChange={event => void change(event.target.value as ManagerChatPermissionMode)}
+        className="max-w-[11rem] max-sm:min-h-11 max-sm:min-w-11 max-sm:max-w-[6.5rem] min-w-0 truncate rounded-md border border-subtle bg-raised py-2 pl-7 pr-2 text-xs text-secondary hover:bg-overlay/5 disabled:opacity-60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent">
+        {PERMISSION_MODES.map(option => <option key={option} value={option} disabled={permissionModeRank(option) > permissionModeRank(ceiling)}>
+          {PERMISSION_MODE_LABELS[option]}{permissionModeRank(option) > permissionModeRank(ceiling) ? ' · above project limit' : ''}
+        </option>)}
+      </select>
+    </label>
+    <span id={`${id}-note`} role="status" className={note ? 'text-warning' : 'sr-only'}>{note}</span>
+  </span>;
+}
