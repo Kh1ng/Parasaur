@@ -6,7 +6,7 @@ import { parseDispatchExecutionOptions } from './dispatchExecutionOptions.js';
  */
 
 import { WebSocket, WebSocketServer } from 'ws';
-import { requiresFleetAuthentication, trustedLanWebSocketMode, webSocketAccessValid, webSocketCanApprovePairing, webSocketAttachmentPrincipal } from './webSocketAuth.js';
+import { requiresFleetAuthentication, trustedLanWebSocketMode, webSocketAccessValid, webSocketCanApprovePairing, webSocketPrincipal, webSocketTerminalOwner, webSocketAttachmentPrincipal } from './webSocketAuth.js';
 import { listChatAttachments, mayUseAttachment } from './managerChat/chatAttachments.js';
 import { chatSessionStoreOptions } from './managerChat/chatSessions.js';
 import { SERVER_VERSION } from './server.js';
@@ -23,7 +23,8 @@ import { getCoordinatorIdentity } from './coordinatorIdentity.js';
 import { assertIssueNotManaged } from './managedIssues.js';
 import * as gahCli from './gahCli.js';
 import { defaultProfile } from './defaultProfile.js';
-import { sendManagerChatMessage, steerManagerChatTurn, cancelManagerChatTurn, getSessionView as getManagerChatSessionView, setChunkPublisher, setChatEventPublishers, setPreviewPublisher, listChatSessions, createChatSession, archiveChatSession, updateChatSession, respondManagerChatPermission } from './managerChat/ManagerChatManager.js';
+import { sendManagerChatMessage, steerManagerChatTurn, cancelManagerChatTurn, getSessionView as getManagerChatSessionView, setChunkPublisher, setChatEventPublishers, setPreviewPublisher, listChatSessions, createChatSession, archiveChatSession, updateChatSession, respondManagerChatPermission, resolveTerminalCwd, terminalSessionOpenable } from './managerChat/ManagerChatManager.js';
+import { invalidTerminalMessage, loadPty, terminalKey, terminals, type TerminalClient } from './terminals.js';
 import { generateRequestId, GAHError, createErrorResponse } from '@git-agent-harness/shared';
 import type {
   ServerMessage,
@@ -121,6 +122,7 @@ export function createWebSocketHandler(
     backgroundIntervalMs?: number;
   } = {}
 ) {
+  terminalsOnThisNode = deps.node?.role !== 'worker';
   const registryService = deps.registryService ?? new RegistryService(deps.node?.role === 'worker' ? null : undefined);
   const activityFeed = deps.activityFeed ?? new ActivityFeed();
   const loadEvents = deps.runEvents ?? gahCli.runEvents;
@@ -282,6 +284,11 @@ export function createWebSocketHandler(
         if (deps.node?.role === 'worker' && message.type.startsWith('manager.chat.')) {
           throw new GAHError('Manager chat is only available on the central node.', 'WORKER_ROLE_RESTRICTION');
         }
+        // A worker accepts only the coordinator token; it never hands out shells.
+        if (deps.node?.role === 'worker' && message.type.startsWith('terminal.')) {
+          return terminalError(ws, 'requestId' in message && typeof message.requestId === 'string' ? message.requestId : generateRequestId(),
+            'Terminals are only available on the central node.', 'WORKER_ROLE_RESTRICTION');
+        }
         if (requiresFleetAuthentication(ws, message.type)) {
           ws.send(JSON.stringify(createErrorResponse('requestId' in message ? message.requestId ?? generateRequestId() : generateRequestId(), new Error('A coordinator token is required for session operations. Trusted-LAN mode does not authorize fleet work.'))));
           return;
@@ -301,6 +308,8 @@ export function createWebSocketHandler(
     
     ws.on('close', () => {
       console.log('WebSocket client disconnected');
+      const terminalClient = terminalClients.get(ws);
+      if (terminalClient) terminals.detach(terminalClient);
       sessionStore.remove(ws);
       pendingProfiles.delete(ws);
     });
@@ -419,6 +428,14 @@ async function handleClientMessage(ws: WebSocket, message: ClientMessage) {
 
     case 'manager.chat.sessionArchive':
       await handleManagerChatSessionArchive(ws, message, requestId);
+      break;
+
+    case 'terminal.open':
+    case 'terminal.input':
+    case 'terminal.resize':
+    case 'terminal.close':
+    case 'terminal.detach':
+      await handleTerminal(ws, message, requestId);
       break;
 
     case 'ping':
@@ -685,6 +702,70 @@ async function handleManagerChatSessionArchive(ws: WebSocket, message: Extract<C
   }
 }
 
+/** Workers never hand out shells; set from the node role at startup. */
+let terminalsOnThisNode = true;
+
+/** Whether this socket may open a terminal; also sent in the welcome. */
+function terminalAllowed(ws: WebSocket): boolean {
+  return terminalsOnThisNode && webSocketTerminalOwner(ws) !== null && loadPty() !== null;
+}
+
+/** One terminal client per socket, so detach on close finds every attachment. */
+const terminalClients = new WeakMap<WebSocket, TerminalClient>();
+function terminalClient(ws: WebSocket): TerminalClient {
+  let client = terminalClients.get(ws);
+  if (!client) {
+    client = {
+      send: (message) => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message)); },
+      buffered: () => ws.bufferedAmount
+    };
+    terminalClients.set(ws, client);
+  }
+  return client;
+}
+
+function terminalError(ws: WebSocket, requestId: string, error: string, code: string) {
+  if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'error', requestId, error, code } satisfies ServerMessage));
+}
+
+async function handleTerminal(ws: WebSocket, message: Extract<ClientMessage, { type: `terminal.${string}` }>, requestId: string) {
+  // Owner-only, checked for every terminal message: the shell runs as the
+  // server's OS user with no chat permission step in between.
+  if (!webSocketTerminalOwner(ws)) {
+    return terminalError(ws, requestId, 'Terminals are available only to the owner (coordinator token or this machine).', 'TERMINAL_OWNER_ONLY');
+  }
+  const invalid = invalidTerminalMessage(message as unknown as Record<string, unknown>);
+  if (invalid) return terminalError(ws, requestId, invalid, 'INVALID_TERMINAL_MESSAGE');
+  const client = terminalClient(ws);
+  try {
+    switch (message.type) {
+      case 'terminal.open': {
+        const cwd = await resolveTerminalCwd(message.profile, message.sessionId);
+        // Resolution awaited: the socket may have closed, lost access, or the
+        // session may have started archiving. Recheck before spawning.
+        if (ws.readyState !== WebSocket.OPEN || !webSocketTerminalOwner(ws)) return;
+        if (!terminalSessionOpenable(message.profile, message.sessionId)) {
+          return terminalError(ws, requestId, 'Chat session is unavailable or archived.', 'TERMINAL_SESSION_UNAVAILABLE');
+        }
+        const opened = terminals.open(terminalKey(message.profile, message.sessionId), cwd, message.cols, message.rows, client);
+        console.log(`[terminal] open ${opened.terminalId} by ${webSocketPrincipal(ws)} in ${message.profile}/${message.sessionId}`);
+        ws.send(JSON.stringify({ type: 'terminal.opened', requestId, ...opened } satisfies ServerMessage));
+        break;
+      }
+      case 'terminal.input': terminals.input(message.terminalId, message.data, client); break;
+      case 'terminal.resize': terminals.resize(message.terminalId, message.cols, message.rows, client); break;
+      case 'terminal.detach': terminals.detachTerminal(message.terminalId, client); break;
+      case 'terminal.close':
+        terminals.close(message.terminalId, client);
+        console.log(`[terminal] close ${message.terminalId} by ${webSocketPrincipal(ws)}`);
+        break;
+    }
+  } catch (error) {
+    if (error instanceof GAHError) terminalError(ws, requestId, error.message, error.code);
+    else terminalError(ws, requestId, 'Terminal request failed.', 'TERMINAL_FAILED');
+  }
+}
+
 async function handleProviderRefresh(ws: WebSocket, message: Extract<ClientMessage, { type: 'provider.refresh' }>, requestId: string) {
   try {
     const providerRegistry = getProviderRegistry();
@@ -743,6 +824,7 @@ async function sendWelcomeMessage(ws: WebSocket) {
       type: 'server.welcome',
       serverVersion: SERVER_VERSION,
       trustedLanMode: trustedLanWebSocketMode(ws),
+      terminalAvailable: terminalAllowed(ws),
       serverProviderCatalog,
       sessions,
       providers,

@@ -469,9 +469,14 @@ export interface CoordinatorInfo {
 }
 
 // getRandomValues also works on explicitly enabled HTTP LAN hosts, where
-// randomUUID is unavailable. Each operator action gets one key; no blind retry.
+// randomUUID is unavailable.
+export function randomRequestKey(): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+// Each operator action gets one key; no blind retry.
 function mutationHeaders(): Record<string, string> {
-  const key = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+  const key = randomRequestKey();
   return { ...authHeaders(), 'Content-Type': 'application/json', 'Idempotency-Key': key };
 }
 

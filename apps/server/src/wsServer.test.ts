@@ -11,6 +11,9 @@ import { RegistryService } from './registryService.js';
 import { COORDINATOR_SCHEMA_DIGEST, getCoordinatorIdentity } from './coordinatorIdentity.js';
 import { createWebSocketHandler } from './wsServer.js';
 import { createAuthorizedWebSocketServer } from './webSocketAuth.js';
+import { DeviceAccess } from './deviceAccess.js';
+import { loadPty } from './terminals.js';
+import { GITLAB_IDENTITY_HEADER, GitLabIdentity } from './integrations/gitlab/identity.js';
 import { runEvents } from './gahCli.js';
 import type { ControllerEvent, NodeRoleStatus, ServerMessage } from '@git-agent-harness/contracts';
 import { ActivityFeed, activityFromController } from './activityFeed.js';
@@ -371,6 +374,10 @@ test('worker websocket authenticates execution handshake and rejects manager cha
       const response = await rejected;
       assert.equal(response.type, 'error');
       assert.match(response.error, /only available on the central node/);
+      // A worker never hands out a shell, even to the coordinator token.
+      const terminal = new Promise<ServerMessage>((resolve) => ws.once('message', (data) => resolve(JSON.parse(data.toString()))));
+      ws.send(JSON.stringify({ type: 'terminal.open', requestId: 'shell', profile: 'gah', sessionId: 's', cols: 80, rows: 24 }));
+      assert.deepEqual(await terminal, { type: 'error', requestId: 'shell', error: 'Terminals are only available on the central node.', code: 'WORKER_ROLE_RESTRICTION' });
     } finally { ws.close(); }
   }, { role: 'worker', central_url: 'https://central.test' });
   } finally {
@@ -404,6 +411,11 @@ test('trusted-LAN sockets receive a warning but cannot invoke session mutations'
       assert.equal(response.type, 'error');
       assert.match(JSON.stringify(response), /coordinator token is required/);
     }
+    // An unauthenticated LAN browser never gets a shell, and is not offered one.
+    assert.equal(welcome.terminalAvailable, false);
+    const terminal = new Promise<ServerMessage>(resolve => ws.once('message', data => resolve(JSON.parse(data.toString()))));
+    ws.send(JSON.stringify({ type: 'terminal.open', requestId: 'shell', profile: 'gah', sessionId: 's', cols: 80, rows: 24 }));
+    assert.deepEqual(await terminal, { type: 'error', requestId: 'shell', error: 'Terminals are available only to the owner (coordinator token or this machine).', code: 'TERMINAL_OWNER_ONLY' });
     assert.equal(start.mock.callCount(), 0);
     assert.equal(stop.mock.callCount(), 0);
     assert.equal(send.mock.callCount(), 0);
@@ -635,5 +647,61 @@ test('a failing events refresh logs one warning per transition, not one per poll
     failureLogs.mock.restore();
     recoveryLogs.mock.restore();
     await new Promise<void>((resolve) => wss.close(() => resolve()));
+  }
+});
+
+test('terminals are owner-only: paired-device and GitLab-identity sockets are refused for every terminal message', { timeout: 15000 }, async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'gah-terminal-owner-'));
+  const savedToken = process.env.COORDINATOR_TOKEN;
+  const savedHttp = process.env.PARASAUR_ALLOW_INSECURE_HTTP;
+  process.env.COORDINATOR_TOKEN = 'owner-token';
+  process.env.PARASAUR_ALLOW_INSECURE_HTTP = '1';
+  const access = new DeviceAccess(join(directory, 'devices.json'));
+  const gitLab = new GitLabIdentity({
+    authenticate: () => ({ id: paired.device.id, displayName: 'GitLab user', role: 'controller', expiresAt: new Date(Date.now() + 3_600_000).toISOString() })
+  }, access);
+  const server = http.createServer();
+  const wss = createAuthorizedWebSocketServer(server, 'central', access, Date.now, gitLab);
+  createWebSocketHandler(wss);
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as AddressInfo).port;
+  const origin = `http://127.0.0.1:${port}`;
+  const paired = access.redeem(access.create({ id: 'central', name: 'Central', origin }).code, 'central', origin, 'Phone');
+  const sockets: WebSocket[] = [];
+  const open = async (headers: Record<string, string>) => {
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws`, ['gah.v1'], { headers: { Origin: origin, ...headers } });
+    sockets.push(socket);
+    return { socket, welcome: await nextWelcome(socket) };
+  };
+  try {
+    const owner = await open({ Authorization: 'Bearer owner-token' });
+    // Offered to the owner whenever the optional addon is installed.
+    assert.equal(owner.welcome.terminalAvailable, loadPty() !== null, 'the owner is offered terminals');
+    for (const [name, headers] of [
+      ['device', { Cookie: `gah_device=${paired.token}` }],
+      ['gitlab', { [GITLAB_IDENTITY_HEADER]: 'assertion-token' }]
+    ] as const) {
+      const { socket, welcome } = await open(headers);
+      assert.equal(welcome.terminalAvailable, false, `${name} is not offered terminals`);
+      for (const message of [
+        { type: 'terminal.open', requestId: 'r', profile: 'gah', sessionId: 's', cols: 80, rows: 24 },
+        { type: 'terminal.input', terminalId: 't', data: 'id\n' },
+        { type: 'terminal.resize', terminalId: 't', cols: 80, rows: 24 },
+        { type: 'terminal.close', terminalId: 't' }
+      ]) {
+        const reply = new Promise<ServerMessage>(resolve => socket.once('message', data => resolve(JSON.parse(data.toString()))));
+        socket.send(JSON.stringify(message));
+        const response = await reply;
+        assert.equal(response.type, 'error', `${name} ${message.type}`);
+        assert.equal((response as { code?: string }).code, 'TERMINAL_OWNER_ONLY', `${name} ${message.type}`);
+      }
+    }
+  } finally {
+    for (const socket of sockets) socket.terminate();
+    await new Promise<void>(resolve => wss.close(() => resolve()));
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    if (savedToken === undefined) delete process.env.COORDINATOR_TOKEN; else process.env.COORDINATOR_TOKEN = savedToken;
+    if (savedHttp === undefined) delete process.env.PARASAUR_ALLOW_INSECURE_HTTP; else process.env.PARASAUR_ALLOW_INSECURE_HTTP = savedHttp;
+    rmSync(directory, { recursive: true, force: true });
   }
 });
