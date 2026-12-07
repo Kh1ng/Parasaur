@@ -78,8 +78,8 @@ export function parseFrontMatterFields(text: string): Record<string, string> {
 
 /** Builds the POST /api/skills body from an uploaded SKILL.md. The complete
  * file (front matter included) is preserved verbatim as `content`. Throws
- * `SkillFrontMatterError` when the front matter has no usable id -- that's a
- * validation error the caller should show inline, not send to the API. */
+ * `SkillFrontMatterError` when the front matter has no usable id or contains
+ * an invalid audience so the caller can show the validation error inline. */
 export function skillFromFrontMatter(fileName: string, content: string): SkillCreateData {
   const fields = parseFrontMatterFields(content);
   const id = unquote(fields.id ?? fields.name ?? '');
@@ -92,7 +92,12 @@ export function skillFromFrontMatter(fileName: string, content: string): SkillCr
   const displayName = unquote(fields.displayName ?? fields.name ?? '');
   const description = unquote(fields.description ?? '');
   const source = unquote(fields.source ?? '') || fileName;
-  const audience = unquote(fields.audience ?? '');
+  const audience = unquote(fields.audience ?? '') || undefined;
+  if (audience !== undefined && audience !== 'manager' && audience !== 'worker' && audience !== 'both') {
+    throw new SkillFrontMatterError(
+      `${fileName} has an invalid front matter audience ${JSON.stringify(audience)}. Use "manager", "worker", or "both".`
+    );
+  }
   return {
     id,
     version,
@@ -100,9 +105,7 @@ export function skillFromFrontMatter(fileName: string, content: string): SkillCr
     ...(displayName ? { displayName } : {}),
     ...(description ? { description } : {}),
     ...(fields.backends ? { backends: parseList(fields.backends) } : {}),
-    // #1730: optional; the server validates it and preserves the stored
-    // audience when an edit omits it.
-    ...(audience === 'manager' || audience === 'worker' || audience === 'both' ? { audience } : {}),
+    ...(audience ? { audience } : {}),
     source
   };
 }

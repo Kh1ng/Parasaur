@@ -163,6 +163,7 @@ fn delivery_boundary_refuses_a_manager_only_skill_handed_over_directly() {
 
     // A manager-only skill marked via the audience field is dropped too.
     let mut marked = manager_skill;
+    marked.id = "custom-manager".into();
     marked.audience = SkillAudience::Manager;
     let prompt = super::prompt(runner.as_ref(), task, &[marked]);
     assert_eq!(
