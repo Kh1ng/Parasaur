@@ -34,7 +34,6 @@ function draftFrom(task: ScheduledChatTask | null, profile: string): Draft {
   return {
     name: task?.name ?? '', prompt: task?.prompt ?? '', profile: task?.profile ?? profile, backend: task?.backend ?? 'claude',
     model: task?.model ?? null, nodeId: task?.target.kind === 'new' ? task.nodeId : null, target: task?.target ?? { kind: 'new' }, enabled: task?.enabled ?? true,
-    allowUnattendedTools: task?.allowUnattendedTools ?? false,
     kind: schedule?.kind ?? 'daily',
     at: schedule?.kind === 'once' ? localInput(schedule.at) : '',
     every: schedule?.kind === 'interval' ? schedule.every : 1,
@@ -69,7 +68,7 @@ export function ScheduledChatBanner({ profile, sessionId }: { profile: string; s
   useEffect(() => {
     let current = true;
     scheduledChatTasksApi.list().then(({ tasks }) => {
-      if (current) setNames((Array.isArray(tasks) ? tasks : []).filter(task => task.profile === profile && (task.target.kind === 'session' ? task.target.sessionId === sessionId : task.chats.includes(sessionId))).map(task => task.name));
+      if (current) setNames((Array.isArray(tasks) ? tasks : []).filter(task => task.profile === profile && (task.target.kind === 'session' ? task.target.sessionId === sessionId : task.chats.some(chat => chat.sessionId === sessionId))).map(task => task.name));
     }, () => { if (current) setNames([]); });
     return () => { current = false; };
   }, [profile, sessionId]);
@@ -158,7 +157,7 @@ export function ScheduledChatTasksSection({ configuredProfiles, onOpenChat }: { 
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h3 id="scheduled-tasks-title" className="text-sm font-semibold text-primary">Scheduled prompts</h3>
-          <p className="text-xs text-muted mt-1">Sends a prompt to manager chat on a schedule, on the backend and model you pick here. Unless a task allows unattended tool use, every permission request waits for you, even when the chat permission mode is Bypass, and a request left unanswered for 5 minutes cancels the run. A run stops after 60 minutes. Five failed or cancelled runs in a row pause the task.</p>
+          <p className="text-xs text-muted mt-1">Sends a prompt to manager chat on a schedule, on the backend and model you pick here. Every permission request in a scheduled run waits for you, even when the chat permission mode is Bypass, and a request left unanswered for 5 minutes cancels the run. A run stops after 60 minutes. Five failed or cancelled runs in a row pause the task.</p>
         </div>
         {!editing && <button type="button" className="btn-secondary px-3 py-1.5 text-xs" disabled={full || readOnly || configuredProfiles.length === 0} onClick={() => startEdit('new')}>New scheduled prompt</button>}
       </div>
@@ -189,7 +188,7 @@ export function ScheduledChatTasksSection({ configuredProfiles, onOpenChat }: { 
                 {(limits?.backends ?? Object.keys(BACKEND_NAMES)).map(id => <option key={id} value={id}>{BACKEND_NAMES[id] ?? id}</option>)}
               </select>
             </label>
-            <label className="block text-xs text-secondary">Model<input className={inputClass} value={draft.model ?? ''} placeholder="Backend default" maxLength={200} onChange={(event) => set({ model: event.target.value })} /></label>
+            <label className="block text-xs text-secondary">Model ID<input className={inputClass} value={draft.model ?? ''} placeholder="Required if the backend offers models" maxLength={200} onChange={(event) => set({ model: event.target.value })} /></label>
             {draft.target.kind === 'new'
               ? <label className="block text-xs text-secondary">Node
                 <select className={inputClass} value={draft.nodeId ?? ''} onChange={(event) => set({ nodeId: event.target.value || null })}>
@@ -226,13 +225,6 @@ export function ScheduledChatTasksSection({ configuredProfiles, onOpenChat }: { 
           </div>
           {draft.kind === 'interval' && <p className="text-xs text-muted">The shortest interval is {minimumMinutes} minutes{draft.target.kind === 'new' ? ', because each run opens a new chat and worktree' : ''}.</p>}
           {draft.target.kind === 'session' && <p className="text-xs text-muted">Each run replays only the chat's recent history.</p>}
-          <label className="flex items-start gap-2 text-sm text-primary">
-            <input type="checkbox" className="mt-1" checked={draft.allowUnattendedTools} onChange={(event) => set({ allowUnattendedTools: event.target.checked })} />
-            <span>
-              Allow unattended tool use
-              <span className="block text-xs text-muted">Off: every permission request waits for you, and one left unanswered for 5 minutes cancels the run. On: the chat permission mode applies as if you sent the prompt yourself. With Bypass on, runs approve edits inside the chat's own worktree and local commands with nobody watching.{draft.target.kind === 'session' ? ' A run is refused if anything else, including you, wrote to the chat since the last run; save the task again to accept the chat as it is.' : ''}</span>
-            </span>
-          </label>
           <label className="flex items-center gap-2 text-sm text-primary"><input type="checkbox" checked={draft.enabled} onChange={(event) => set({ enabled: event.target.checked })} />Enabled</label>
           <div className="flex gap-2">
             <button type="submit" className="btn-primary" disabled={saving}>{saving ? <Loader2 size={14} className="animate-spin" aria-label="Saving" /> : 'Save'}</button>
@@ -252,13 +244,13 @@ export function ScheduledChatTasksSection({ configuredProfiles, onOpenChat }: { 
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-sm font-medium text-primary break-words">{task.name}</span>
                   <span className="flex flex-wrap gap-1">
-                    {task.allowUnattendedTools && <StatusBadge tone="serious" label="Unattended tool use" />}
                     {task.suspendedReason ? <StatusBadge tone="critical" label="Suspended" /> : !task.enabled && <StatusBadge tone="unknown" label="Paused" />}
                   </span>
                 </div>
                 <p className="text-xs text-secondary">{task.profile} · {BACKEND_NAMES[task.backend] ?? task.backend}{task.model ? ` / ${task.model}` : ''} · {task.target.kind === 'new' ? 'new chat each run' : 'continues one chat'} · {describe(task.schedule)}</p>
                 {task.suspendedReason && <p className="text-xs text-critical break-words">{task.suspendedReason}</p>}
-                <p className="text-xs text-muted">Next run: {task.nextRunAt ? <time dateTime={task.nextRunAt}>{new Date(task.nextRunAt).toLocaleString()}</time> : 'none'}</p>
+                <p className="text-xs text-muted">Next run: {task.nextRunAt ? <time dateTime={task.nextRunAt}>{new Date(task.nextRunAt).toLocaleString()}</time> : 'none'}
+                  {task.retryAt && <> · retry after a failure: <time dateTime={task.retryAt}>{new Date(task.retryAt).toLocaleString()}</time></>}</p>
                 {last && <div className="flex flex-wrap items-center gap-2 text-xs text-muted">
                   Last run <time dateTime={last.startedAt}>{new Date(last.startedAt).toLocaleString()}</time>
                   <StatusBadge tone={OUTCOME_TONE[last.outcome]} label={last.outcome} />

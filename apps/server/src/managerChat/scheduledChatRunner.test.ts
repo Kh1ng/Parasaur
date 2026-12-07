@@ -12,11 +12,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
-import type { ScheduledChatTask, ScheduledChatTaskInput } from '@git-agent-harness/contracts';
-import { archiveChatSession, createChatSession, sendManagerChatMessage, updateChatSession } from './ManagerChatManager.js';
+import type { ScheduledChatTask } from '@git-agent-harness/contracts';
+import { archiveChatSession, cancelManagerChatTurn, createChatSession, sendManagerChatMessage, updateChatSession } from './ManagerChatManager.js';
 import { loadLog } from './sessionLog.js';
+import { chatSessionStoreOptions, getSession } from './chatSessions.js';
 import { scheduledChatDeps } from './scheduledChatRunner.js';
-import { ScheduledChatTargetError } from '../scheduledChatTasks.js';
 
 const fixtures = resolve(dirname(fileURLToPath(import.meta.url)), '../../tests/fixtures');
 const profile = 'scheduled-runner';
@@ -65,16 +65,18 @@ after(async () => {
   rmSync(stateDir, { recursive: true, force: true });
 });
 
-function task(input: Partial<ScheduledChatTaskInput> & Partial<ScheduledChatTask> = {}): ScheduledChatTask {
+function task(input: Partial<ScheduledChatTask> = {}): ScheduledChatTask {
   return {
-    name: 'Nightly', prompt: ask, profile, backend: 'hermes', model: null, nodeId: null,
-    schedule: { kind: 'interval', every: 1, unit: 'hours' }, target: { kind: 'new' }, enabled: true, allowUnattendedTools: false,
-    id: 'task-1', createdAt: '', updatedAt: '', nextRunAt: null, suspendedReason: null, consecutiveFailures: 0, runs: [], chats: [], chatSeq: null,
+    name: 'Nightly', prompt: ask, profile, backend: 'hermes', model: 'mock-default', nodeId: null,
+    schedule: { kind: 'interval', every: 1, unit: 'hours' }, target: { kind: 'new' }, enabled: true,
+    id: 'task-1', createdAt: '', updatedAt: '', nextRunAt: null, retryAt: null, suspendedReason: null, consecutiveFailures: 0, runs: [], chats: [],
     ...input
   };
 }
 
 const events = (sessionId: string) => (sessionId ? loadLog(profile, { sessionId }, false) : []);
+const hooks = (signal = new AbortController().signal) => ({ onSession: () => undefined, signal });
+const until = async (check: () => boolean) => { while (!check()) await new Promise(done => setTimeout(done, 20)); };
 
 test('an unanswered permission request cancels the whole scheduled turn, even under global bypass', { timeout: 30_000 }, async () => {
   let sessionId = '';
@@ -83,53 +85,83 @@ test('an unanswered permission request cancels the whole scheduled turn, even un
   assert.match(result.reason ?? '', /unanswered/);
   const log = events(sessionId);
   assert.ok(log.some(event => event.type === 'permission/request'), 'the request waited for a person');
-  assert.ok(!log.some(event => event.type === 'permission/decision' && event.autoApproved), 'nothing was auto-approved');
+  assert.ok(log.some(event => event.type === 'permission/decision' && event.optionId === 'cancelled' && !event.autoApproved), 'the timeout is journaled as the decision');
   assert.ok(!log.some(event => event.type === 'assistant/message'), 'the provider did not finish the turn');
   assert.ok(log.some(event => event.type === 'turn/end' && event.reason.kind === 'cancelled'));
-});
-
-test('a task that allows unattended tool use gets the global mode, as a person would', { timeout: 30_000 }, async () => {
-  let sessionId = '';
-  const result = await scheduledChatDeps({ permissionTimeoutMs: 10_000 }).run(task({ allowUnattendedTools: true }), { onSession: id => { sessionId = id; }, signal: new AbortController().signal });
-  assert.equal(result.cancelled, false);
-  assert.ok(events(sessionId).some(event => event.type === 'permission/decision' && event.autoApproved));
+  assert.equal(result.chat?.title, 'Nightly');
 });
 
 test('a continued chat runs on the pinned backend whatever the chat was switched to', { timeout: 30_000 }, async () => {
   const chat = await createChatSession(profile, 'hermes');
   // What any paired device can do through ordinary chat controls.
   updateChatSession(profile, chat.id, { backend: 'codex', model: 'injected-model' });
-  const pinned = task({ prompt: 'hello', target: { kind: 'session', sessionId: chat.id } });
-  const result = await scheduledChatDeps().run(pinned, { onSession: () => undefined, signal: new AbortController().signal });
+  const result = await scheduledChatDeps().run(task({ prompt: 'hello', model: 'mock-strong', target: { kind: 'session', sessionId: chat.id } }), hooks());
   assert.equal(result.cancelled, false);
   const reply = events(chat.id).filter(event => event.type === 'assistant/message').at(-1);
-  assert.equal(reply?.type === 'assistant/message' ? reply.backend : null, 'hermes');
+  assert.deepEqual(reply?.type === 'assistant/message' ? [reply.backend, reply.model] : null, ['hermes', 'mock-strong']);
 });
 
-test('targets are checked at save and at run: reserved, archived, foreign and moved chats', { timeout: 30_000 }, async () => {
+test('targets are checked at save and at run: project, node, model, reserved, foreign and archived chats', { timeout: 30_000 }, async () => {
   const deps = scheduledChatDeps();
   const permanent = { name: 'ScheduledChatTargetError', permanent: true };
   const chat = await createChatSession(profile, 'hermes');
-  const inspected = await deps.inspect(task({ target: { kind: 'session', sessionId: chat.id } }));
-  assert.equal(inspected.nodeId, null);
+  assert.deepEqual(await deps.inspect(task({ target: { kind: 'session', sessionId: chat.id } })), { nodeId: null });
   await assert.rejects(deps.inspect(task({ target: { kind: 'session', sessionId: 'default' } })), permanent);
   await assert.rejects(deps.inspect(task({ profile: otherProfile, target: { kind: 'session', sessionId: chat.id } })), permanent);
   await assert.rejects(deps.inspect(task({ target: { kind: 'session', sessionId: chat.id }, nodeId: 'some-worker' })), permanent);
   await assert.rejects(deps.inspect(task({ profile: 'no-such-project' })), permanent);
-  // A foreign write since the last run refuses unattended tool use.
-  const armed = task({ prompt: 'hello', allowUnattendedTools: true, target: { kind: 'session', sessionId: chat.id }, chatSeq: inspected.chatSeq });
-  await sendManagerChatMessage(profile, 'note from someone else', 'device-turn', chat.id);
-  await assert.rejects(deps.run(armed, { onSession: () => undefined, signal: new AbortController().signal }), (error: unknown) =>
-    error instanceof ScheduledChatTargetError && error.permanent && /wrote to this chat/.test(error.message));
+  await assert.rejects(deps.inspect(task({ nodeId: 'ghost-node' })), permanent);
+  await assert.rejects(deps.inspect(task({ model: 'no-such-model' })), permanent);
+  await assert.rejects(deps.inspect(task({ model: null })), permanent);
   await archiveChatSession(profile, chat.id);
-  await assert.rejects(deps.run(task({ prompt: 'hello', target: { kind: 'session', sessionId: chat.id } }), { onSession: () => undefined, signal: new AbortController().signal }), permanent);
+  await assert.rejects(deps.run(task({ prompt: 'hello', target: { kind: 'session', sessionId: chat.id } }), hooks()), permanent);
 });
 
 test('aborting a scheduled run stops its turn', { timeout: 30_000 }, async () => {
   const controller = new AbortController();
   let sessionId = '';
   const running = scheduledChatDeps({ permissionTimeoutMs: 60_000 }).run(task(), { onSession: id => { sessionId = id; }, signal: controller.signal });
-  while (!events(sessionId).some(event => event.type === 'permission/request')) await new Promise(done => setTimeout(done, 20));
+  await until(() => events(sessionId).some(event => event.type === 'permission/request'));
   controller.abort();
   assert.equal((await running).cancelled, true);
+});
+
+test('a scheduled run aborted while queued behind another turn never reaches the provider', { timeout: 30_000 }, async () => {
+  const chat = await createChatSession(profile, 'hermes');
+  const human = sendManagerChatMessage(profile, 'do a dangerous thing', 'human-turn', chat.id);
+  await until(() => events(chat.id).some(event => event.type === 'permission/request'));
+  const controller = new AbortController();
+  const scheduled = scheduledChatDeps().run(task({ prompt: 'scheduled hello', target: { kind: 'session', sessionId: chat.id } }), hooks(controller.signal));
+  await new Promise(done => setTimeout(done, 200));
+  controller.abort();
+  await cancelManagerChatTurn(profile, chat.id);
+  await human;
+  assert.equal((await scheduled).cancelled, true);
+  assert.ok(!events(chat.id).some(event => event.type === 'user/message' && event.text.includes('scheduled hello')));
+});
+
+test('a scheduled run blocked in a lookup still ends when aborted', { timeout: 30_000 }, async () => {
+  const controller = new AbortController();
+  const blocked = scheduledChatDeps({ resolveProject: () => new Promise(() => undefined) }).run(task(), hooks(controller.signal));
+  setTimeout(() => controller.abort(), 20);
+  assert.equal((await blocked).cancelled, true);
+});
+
+test('retention archives a chat only as its run left it; a renamed or used chat is the user\'s', { timeout: 30_000 }, async () => {
+  const deps = scheduledChatDeps();
+  const runOnce = async () => {
+    let sessionId = '';
+    const result = await deps.run(task({ prompt: 'hello' }), { onSession: id => { sessionId = id; }, signal: new AbortController().signal });
+    return { sessionId, title: result.chat!.title, seq: result.chat!.seq };
+  };
+  const untouched = await runOnce();
+  const renamed = await runOnce();
+  const used = await runOnce();
+  updateChatSession(profile, renamed.sessionId, { title: 'Mine now' });
+  await sendManagerChatMessage(profile, 'a follow-up', 'user-turn', used.sessionId);
+  assert.equal(await deps.retire(profile, untouched), 'archived');
+  assert.equal(await deps.retire(profile, renamed), 'kept');
+  assert.equal(await deps.retire(profile, used), 'kept');
+  const archived = (id: string) => getSession(profile, id, chatSessionStoreOptions)?.archivedAt !== null;
+  assert.deepEqual([archived(untouched.sessionId), archived(renamed.sessionId), archived(used.sessionId)], [true, false, false]);
 });

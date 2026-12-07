@@ -1,77 +1,108 @@
 /**
  * How a scheduled prompt (../scheduledChatTasks.ts) becomes a chat turn. It
  * takes the user's own path (createChatSession, sendManagerChatMessage), so
- * node routing and quota handoff behave as for a person, with these
- * unattended rules:
+ * node routing and quota handoff behave as for a person, with these rules:
  * - Every permission request waits for a person, whatever the global mode,
- *   unless the owner allowed unattended tool use on the task. An unanswered
- *   request cancels the whole turn.
- * - The task's backend and model are pinned; the chat's current choice,
- *   which a paired device can change, is ignored. A continued chat must still
- *   be on the node it was on at save time, and only recent history replays.
- * - With unattended tool use allowed on a continued chat, a run is refused
- *   when anything else wrote to the chat since the task last looked. The chat
- *   log does not record who wrote, so the owner's own messages count too;
- *   saving the task again accepts the chat as it is.
+ *   and an unanswered request cancels the whole turn. Unattended tool use is
+ *   deliberately out of scope.
+ * - The task's backend and model are pinned for routing, preparation and the
+ *   provider; the chat's current choice, which a paired device can change, is
+ *   ignored. The model must be one the backend offers, or null for a backend
+ *   that offers no choice, so nothing falls back to a mutable selection.
+ * - A continued chat must still be on the node it was on at save time, and
+ *   only recent history replays.
+ * - Lookups and preparation stop when the run is aborted, and a turn aborted
+ *   before it reaches the provider never reaches it.
  */
 
 import { randomUUID } from 'node:crypto';
 import type { ScheduledChatTask, ScheduledChatTaskInput } from '@git-agent-harness/contracts';
-import { runProfileList } from '../gahCli.js';
+import { chatNodes } from '../chatRouting.js';
+import { resolveChatProject } from '../projectCatalog.js';
 import { ScheduledChatTargetError, type ScheduledChatDeps } from '../scheduledChatTasks.js';
 import { getSession, chatSessionStoreOptions } from './chatSessions.js';
-import { archiveChatSession, createChatSession, lastChatSeq, publishChatUpdated, sendManagerChatMessage } from './ManagerChatManager.js';
+import { archiveChatSessionIf, createChatSession, lastChatSeq, listModelsForBackend, publishChatUpdated, sendManagerChatMessage } from './ManagerChatManager.js';
 
 export const SCHEDULED_PERMISSION_TIMEOUT_MS = 5 * 60_000;
 const SCHEDULED_HISTORY_LIMIT = 40;
 
 const refuse = (message: string) => new ScheduledChatTargetError(true, message);
+const cancelled = () => new Error('Scheduled run cancelled.');
 
-async function inspect(input: ScheduledChatTaskInput): Promise<{ nodeId: string | null; chatSeq: number | null }> {
-  if (!(await runProfileList()).some(profile => profile.name === input.profile)) throw refuse(`Project '${input.profile}' is not configured.`);
-  if (input.target.kind === 'new') return { nodeId: input.nodeId, chatSeq: null };
-  const { sessionId } = input.target;
-  if (sessionId === 'default') throw refuse('The default conversation cannot be scheduled; choose a named chat.');
-  const session = getSession(input.profile, sessionId, chatSessionStoreOptions);
-  if (!session) throw refuse(`The chat no longer exists in project '${input.profile}'.`);
-  if (session.archivedAt !== null) throw refuse('The chat is archived.');
-  const nodeId = session.nodeId ?? null;
-  // A node choice here would move the chat's workspace on every run.
-  if (input.nodeId !== null && input.nodeId !== nodeId) throw refuse("A task that continues a chat runs on that chat's own node.");
-  return { nodeId, chatSeq: lastChatSeq(input.profile, sessionId) };
+/** Settles with `work`, or rejects as soon as `signal` aborts. */
+function abortable<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return work;
+  if (signal.aborted) return Promise.reject(cancelled());
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(cancelled());
+    signal.addEventListener('abort', abort, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+  });
 }
 
-export function scheduledChatDeps(options: { permissionTimeoutMs?: number } = {}): ScheduledChatDeps {
+export function scheduledChatDeps(options: { permissionTimeoutMs?: number; resolveProject?: typeof resolveChatProject } = {}): ScheduledChatDeps {
+  const resolveProject = options.resolveProject ?? resolveChatProject;
+
+  /** Missing or invalid targets are permanent; an offline node is not. */
+  async function inspect(input: ScheduledChatTaskInput, signal?: AbortSignal): Promise<{ nodeId: string | null }> {
+    const project = await abortable(resolveProject(input.profile).catch((error: unknown) => {
+      throw refuse(error instanceof Error ? error.message : String(error));
+    }), signal);
+    if (!project) throw refuse(`Project '${input.profile}' is not in the project catalog.`);
+    let nodeId = input.nodeId;
+    if (input.target.kind === 'session') {
+      const { sessionId } = input.target;
+      if (sessionId === 'default') throw refuse('The default conversation cannot be scheduled; choose a named chat.');
+      const session = getSession(input.profile, sessionId, chatSessionStoreOptions);
+      if (!session) throw refuse(`The chat no longer exists in project '${input.profile}'.`);
+      if (session.archivedAt !== null) throw refuse('The chat is archived.');
+      // A node choice here would move the chat's workspace on every run.
+      if (input.nodeId !== null && input.nodeId !== (session.nodeId ?? null)) throw refuse("A task that continues a chat runs on that chat's own node.");
+      nodeId = session.nodeId ?? null;
+    } else if (nodeId !== null) {
+      const nodes = await abortable(chatNodes(input.profile, input.backend), signal);
+      if (!nodes.some(node => node.nodeId === nodeId)) throw refuse(`Node '${nodeId}' is not registered for this project.`);
+    }
+    // Only a backend with no model choice may run without a model.
+    const catalog = await abortable(listModelsForBackend(input.profile, input.backend, nodeId ?? undefined), signal)
+      .catch((error: unknown) => { throw new ScheduledChatTargetError(false, `Cannot list ${input.backend} models: ${error instanceof Error ? error.message : String(error)}`); });
+    if (input.model === null && catalog.models.length > 0) throw refuse(`Choose a ${input.backend} model; this backend offers ${catalog.models.length}.`);
+    if (input.model !== null && !catalog.models.some(model => model.id === input.model)) throw refuse(`${input.backend} does not offer the model '${input.model}'.`);
+    return { nodeId };
+  }
+
   return {
-    inspect,
+    inspect: (input) => inspect(input),
     async run(task: ScheduledChatTask, hooks) {
-      let sessionId: string;
-      if (task.target.kind === 'session') {
-        const current = await inspect({ ...task, nodeId: null });
+      try {
+        const current = await inspect({ ...task, nodeId: task.target.kind === 'session' ? null : task.nodeId }, hooks.signal);
         if (current.nodeId !== task.nodeId) throw refuse('The chat moved to another node since the task was saved.');
-        if (task.allowUnattendedTools && current.chatSeq !== task.chatSeq) {
-          throw refuse('Something else wrote to this chat since the last scheduled run, so it will not run with unattended tool use.');
-        }
-        sessionId = task.target.sessionId;
-      } else {
-        if (hooks.signal.aborted) return { cancelled: true };
-        sessionId = (await createChatSession(task.profile, task.backend, task.model, task.name, undefined, task.nodeId ?? undefined)).id;
+        const sessionId = task.target.kind === 'session'
+          ? task.target.sessionId
+          : (await abortable(createChatSession(task.profile, task.backend, task.model, task.name, undefined, task.nodeId ?? undefined), hooks.signal)).id;
+        hooks.onSession(sessionId);
+        let reason: string | undefined;
+        const timeoutMs = options.permissionTimeoutMs ?? SCHEDULED_PERMISSION_TIMEOUT_MS;
+        const requestId = `scheduled-${randomUUID()}`;
+        const result = await sendManagerChatMessage(task.profile, task.prompt, requestId, sessionId, undefined, task.nodeId ?? undefined, {
+          scheduled: {
+            permissionTimeoutMs: timeoutMs, backend: task.backend, model: task.model, historyLimit: SCHEDULED_HISTORY_LIMIT, signal: hooks.signal,
+            onPermissionTimeout: () => { reason = 'A permission request went unanswered, so the run was cancelled.'; }
+          }
+        }).finally(() => publishChatUpdated(task.profile, sessionId, requestId));
+        const session = getSession(task.profile, sessionId, chatSessionStoreOptions);
+        return { cancelled: result.cancelled, reason, chat: { title: session?.title ?? null, seq: lastChatSeq(task.profile, sessionId) } };
+      } catch (error) {
+        if (hooks.signal.aborted && !(error instanceof ScheduledChatTargetError)) return { cancelled: true };
+        throw error;
       }
-      hooks.onSession(sessionId);
-      let reason: string | undefined;
-      const timeoutMs = options.permissionTimeoutMs ?? SCHEDULED_PERMISSION_TIMEOUT_MS;
-      const requestId = `scheduled-${randomUUID()}`;
-      const { cancelled } = await sendManagerChatMessage(task.profile, task.prompt, requestId, sessionId, undefined, task.nodeId ?? undefined, {
-        scheduled: {
-          allowUnattendedTools: task.allowUnattendedTools, permissionTimeoutMs: timeoutMs, backend: task.backend, model: task.model,
-          historyLimit: SCHEDULED_HISTORY_LIMIT, signal: hooks.signal,
-          onPermissionTimeout: () => { reason = 'A permission request went unanswered, so the run was cancelled.'; }
-        }
-      }).finally(() => publishChatUpdated(task.profile, sessionId, requestId));
-      return { cancelled, reason, chatSeq: task.target.kind === 'session' ? lastChatSeq(task.profile, sessionId) : null };
     },
-    async retire(profile, sessionId) {
-      await archiveChatSession(profile, sessionId);
+    /** Archives only when the chat is exactly as its run left it, checked
+     * under the same exclusion as the archive. Otherwise it is the user's now. */
+    async retire(profile, chat) {
+      const archived = await archiveChatSessionIf(profile, chat.sessionId,
+        stored => !!stored && stored.archivedAt === null && stored.title === chat.title && lastChatSeq(profile, chat.sessionId) === chat.seq);
+      return archived ? 'archived' : 'kept';
     }
   };
 }

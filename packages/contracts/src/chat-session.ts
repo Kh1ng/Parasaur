@@ -510,7 +510,9 @@ export type ScheduledChatTarget = { kind: 'new' } | { kind: 'session'; sessionId
 
 /** The owner-editable fields of a scheduled chat prompt. `backend` and
  * `model` are pinned for every run, whatever the target chat currently
- * uses. A `session` target runs on that chat's node, fixed at save time. */
+ * uses; `model` is null only for a backend that offers no model choice. A
+ * `session` target runs on that chat's node, fixed at save time. Every
+ * permission request in a scheduled run waits for a person. */
 export interface ScheduledChatTaskInput {
   name: string;
   prompt: string;
@@ -521,10 +523,6 @@ export interface ScheduledChatTaskInput {
   schedule: ScheduledChatSchedule;
   target: ScheduledChatTarget;
   enabled: boolean;
-  /** Off (the default): every permission request waits for the owner and an
-   * unanswered one cancels the run. On: the global permission mode applies,
-   * so `bypass` auto-approves in-worktree actions with nobody watching. */
-  allowUnattendedTools: boolean;
 }
 
 export type ScheduledChatRunOutcome = 'running' | 'succeeded' | 'cancelled' | 'failed' | 'skipped';
@@ -543,17 +541,25 @@ export interface ScheduledChatTask extends ScheduledChatTaskInput {
   id: string;
   createdAt: string;
   updatedAt: string;
-  /** Null when paused, suspended, or when a one-off run has already happened. */
+  /** The regular slot. Null when paused, suspended, or when a one-off run has already happened. */
   nextRunAt: string | null;
+  /** An earlier or later retry after a failure; the regular slot keeps its cadence. */
+  retryAt: string | null;
   /** Why the scheduler stopped this task; cleared by an edit or resume. */
   suspendedReason: string | null;
   consecutiveFailures: number;
   /** Newest first, bounded. */
   runs: ScheduledChatRun[];
-  /** Chats a `new` target opened, newest first; older ones are archived. */
-  chats: string[];
-  /** Last chat-log sequence this task saw on a `session` target. */
-  chatSeq: number | null;
+  /** Chats a `new` target opened, newest first, with their title and log
+   * position when the run ended. Older ones are archived only if nobody has
+   * renamed or written to them since. */
+  chats: ScheduledChatOwnedChat[];
+}
+
+export interface ScheduledChatOwnedChat {
+  sessionId: string;
+  title: string | null;
+  seq: number;
 }
 
 export interface ScheduledChatTaskList {

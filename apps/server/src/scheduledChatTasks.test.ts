@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { createServer as httpServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { once } from 'node:events';
 import { test } from 'node:test';
 import type { ScheduledChatTask, ScheduledChatTaskInput } from '@git-agent-harness/contracts';
 import { nextScheduledRun, ScheduledChatTargetError, ScheduledChatTasks, type ScheduledChatDeps } from './scheduledChatTasks.js';
@@ -15,35 +18,43 @@ import { resetCachedCoordinatorIdentity } from './coordinatorIdentity.js';
 const iso = (ms: number | null) => (ms === null ? null : new Date(ms).toISOString());
 const at = (text: string) => Date.parse(text);
 const HOUR = 3_600_000;
+const MINUTE = 60_000;
 const settle = () => new Promise(done => setImmediate(done));
+const here = dirname(fileURLToPath(import.meta.url));
 
-type Outcome = { cancelled: boolean; reason?: string; chatSeq?: number | null } | Error;
+type Outcome = { cancelled: boolean; reason?: string; chat?: { title: string | null; seq: number } } | Error;
 
-function fixture(options: { start?: string; deadlineMs?: number } = {}) {
+function fixture(options: { start?: string; deadlineMs?: number; settleGraceMs?: number } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'gah-scheduled-chat-'));
   const path = join(directory, 'store', 'tasks.json');
   let clock = at(options.start ?? '2026-12-07T12:00:00Z');
   const calls: Array<{ task: ScheduledChatTask; signal: AbortSignal; finish: (outcome: Outcome) => void }> = [];
   const retired: string[] = [];
+  /** Chats someone renamed or wrote to after their run. */
+  const adopted = new Set<string>();
   const deps: ScheduledChatDeps = {
     inspect: async (input) => {
       if (input.target.kind === 'session' && input.target.sessionId === 'gone') throw new ScheduledChatTargetError(true, 'The chat no longer exists.');
-      return { nodeId: input.nodeId, chatSeq: input.target.kind === 'session' ? 7 : null };
+      return { nodeId: input.nodeId };
     },
     run: (task, hooks) => new Promise((resolve, reject) => {
       hooks.onSession(task.target.kind === 'session' ? task.target.sessionId : `chat-${calls.length + 1}`);
       calls.push({ task, signal: hooks.signal, finish: outcome => (outcome instanceof Error ? reject(outcome) : resolve(outcome)) });
     }),
-    retire: async (_profile, sessionId) => { retired.push(sessionId); }
+    retire: async (_profile, chat) => {
+      if (adopted.has(chat.sessionId)) return 'kept';
+      retired.push(chat.sessionId);
+      return 'archived';
+    }
   };
   const opened: ScheduledChatTasks[] = [];
-  const open = () => {
-    const tasks = new ScheduledChatTasks(deps, { now: () => clock, path, deadlineMs: options.deadlineMs });
+  const open = (extra: Partial<ScheduledChatDeps> = {}) => {
+    const tasks = new ScheduledChatTasks({ ...deps, ...extra }, { now: () => clock, path, deadlineMs: options.deadlineMs, settleGraceMs: options.settleGraceMs });
     opened.push(tasks);
     return tasks;
   };
   return {
-    directory, path, calls, retired, open,
+    directory, path, calls, retired, adopted, open,
     advance: (ms: number) => { clock += ms; },
     set: (ms: number) => { clock = ms; },
     now: () => clock,
@@ -57,7 +68,59 @@ function fixture(options: { start?: string; deadlineMs?: number } = {}) {
 }
 
 const hourly: ScheduledChatTaskInput = { name: 'Triage', prompt: 'Summarise new issues.', profile: 'parasaur', backend: 'claude', model: null, nodeId: null,
-  schedule: { kind: 'interval', every: 1, unit: 'hours' }, target: { kind: 'session', sessionId: 'chat-a' }, enabled: true, allowUnattendedTools: false };
+  schedule: { kind: 'interval', every: 1, unit: 'hours' }, target: { kind: 'session', sessionId: 'chat-a' }, enabled: true };
+const newChat: ScheduledChatTaskInput = { ...hourly, target: { kind: 'new' } };
+
+/** A scheduler in its own process, so the lock is tested across real PIDs. */
+async function otherProcess(path: string, hold: boolean): Promise<{ child: ChildProcess; unavailable: string | null }> {
+  const module = resolve(here, 'scheduledChatTasks.ts');
+  const code = `const { ScheduledChatTasks } = await import(${JSON.stringify(module)});
+    const tasks = new ScheduledChatTasks({ inspect: async () => ({ nodeId: null }), run: async () => ({ cancelled: false }), retire: async () => 'kept' }, { path: ${JSON.stringify(path)} });
+    console.log(JSON.stringify({ unavailable: tasks.list().unavailable }));
+    if (${hold}) process.stdin.resume(); else tasks.close();`;
+  const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', code], { cwd: resolve(here, '..'), stdio: ['pipe', 'pipe', 'inherit'] });
+  const [line] = await once(child.stdout!, 'data') as [Buffer];
+  return { child, unavailable: (JSON.parse(line.toString()) as { unavailable: string | null }).unavailable };
+}
+
+test('the store lock is held across processes, survives a dead holder, and is re-checked before every write', async () => {
+  const f = fixture();
+  try {
+    const owner = f.open();
+    await owner.create(hourly);
+    const blocked = await otherProcess(f.path, false);
+    await once(blocked.child, 'exit');
+    assert.match(blocked.unavailable ?? '', /Another Parasaur server \(process \d+\)/);
+    owner.close();
+    const holder = await otherProcess(f.path, true);
+    assert.equal(holder.unavailable, null);
+    assert.match(f.open().list().unavailable ?? '', new RegExp(`process ${holder.child.pid}`));
+    holder.child.kill('SIGKILL');
+    await once(holder.child, 'exit');
+    // The holder is gone: its lock is stale and is taken over.
+    const next = f.open();
+    assert.equal(next.list().unavailable, null);
+    // Someone else's lock replaced ours: the next write is refused, nothing is overwritten.
+    writeFileSync(`${f.path}.lock`, JSON.stringify({ pid: process.pid, start: null, token: 'someone-else' }));
+    await assert.rejects(next.create(hourly), { code: 'scheduled_tasks_unavailable' });
+    assert.equal(JSON.parse(readFileSync(f.path, 'utf8')).tasks.length, 1);
+    assert.match(next.list().unavailable ?? '', /lost its lock/);
+  } finally { f.cleanup(); }
+});
+
+test('a closed scheduler never writes again, even when a run settles afterwards', async () => {
+  const f = fixture();
+  try {
+    const tasks = f.open();
+    const { id } = await tasks.create(hourly);
+    const run = tasks.runNow(id);
+    tasks.close();
+    f.calls[0].finish({ cancelled: false });
+    await run;
+    assert.equal(JSON.parse(readFileSync(f.path, 'utf8')).tasks[0].runs[0].outcome, 'running');
+    assert.ok(!existsSync(`${f.path}.lock`));
+  } finally { f.cleanup(); }
+});
 
 test('daily runs keep their local time across both DST changes', () => {
   const daily = { kind: 'daily' as const, time: '09:00', timeZone: 'America/New_York' };
@@ -86,7 +149,7 @@ test('a task survives restart, a long downtime fires it once, and interval runs 
     assert.equal(started.length, 1);
     assert.equal(restarted.tick().length, 0);
     assert.equal(restarted.list().tasks[0].nextRunAt, '2026-12-07T18:00:00.000Z');
-    f.calls[0].finish({ cancelled: false, chatSeq: 9 });
+    f.calls[0].finish({ cancelled: false });
     await Promise.all(started);
     // A tick 20 s late does not push the next slot back by 20 s.
     f.advance(HOUR + 20_000);
@@ -98,42 +161,6 @@ test('a task survives restart, a long downtime fires it once, and interval runs 
   } finally { f.cleanup(); }
 });
 
-test('a due run that would overlap the previous one is skipped and recorded', async () => {
-  const f = fixture();
-  try {
-    const tasks = f.open();
-    const { id } = await tasks.create(hourly);
-    f.advance(HOUR);
-    const [first] = tasks.tick();
-    f.advance(HOUR);
-    assert.equal(tasks.tick().length, 0);
-    assert.throws(() => tasks.runNow(id), { code: 'scheduled_task_running' });
-    assert.equal(f.calls.length, 1);
-    assert.deepEqual(tasks.list().tasks[0].runs.map(run => run.outcome), ['skipped', 'skipped', 'running']);
-    f.calls[0].finish({ cancelled: false });
-    await first;
-    assert.equal(tasks.list().tasks[0].runs[2].outcome, 'succeeded');
-  } finally { f.cleanup(); }
-});
-
-test('a second scheduler on the same store neither schedules nor writes', async () => {
-  const f = fixture();
-  try {
-    const owner = f.open();
-    await owner.create(hourly);
-    const second = f.open();
-    assert.match(second.list().unavailable ?? '', /Another Parasaur server/);
-    await assert.rejects(second.create(hourly), { code: 'scheduled_tasks_unavailable' });
-    f.advance(HOUR);
-    assert.equal(second.tick().length, 0);
-    assert.equal(owner.tick().length, 1);
-    assert.equal(f.calls.length, 1);
-    f.calls[0].finish({ cancelled: false });
-    // Closing the owner releases the store to the next process.
-    owner.close();
-    assert.equal(f.open().list().unavailable, null);
-  } finally { f.cleanup(); }
-});
 
 test('a failed write changes nothing: a failed create never runs and a due slot is retried, not consumed', async () => {
   const f = fixture();
@@ -147,14 +174,60 @@ test('a failed write changes nothing: a failed create never runs and a due slot 
     assert.deepEqual(tasks.list().tasks.map(task => [task.name, task.enabled]), [['Triage', true]]);
     f.advance(HOUR);
     assert.doesNotThrow(() => tasks.start());
-    tasks.close();
+    tasks.stop();
     assert.equal(f.calls.length, 0);
     assert.equal(tasks.list().tasks[0].nextRunAt, '2026-12-07T13:00:00.000Z');
     assert.deepEqual(tasks.list().tasks[0].runs, []);
     f.readOnly(false);
     assert.equal(tasks.tick().length, 0, 'a failed dispatch write backs off');
-    f.advance(60_000);
+    f.advance(MINUTE);
     assert.equal(tasks.tick().length, 1);
+    f.calls[0].finish({ cancelled: false });
+  } finally { f.cleanup(); }
+});
+
+test('a result that cannot be written is kept pending, not adopted, and retention waits for it', async () => {
+  const f = fixture();
+  try {
+    const tasks = f.open();
+    const { id } = await tasks.create(newChat);
+    for (let index = 0; index < 5; index++) {
+      f.advance(HOUR);
+      const run = tasks.runNow(id);
+      f.calls.at(-1)!.finish({ cancelled: false, chat: { title: 'Triage', seq: 4 } });
+      await run;
+    }
+    f.advance(HOUR);
+    const run = tasks.runNow(id);
+    f.readOnly(true);
+    f.calls.at(-1)!.finish({ cancelled: false, chat: { title: 'Triage', seq: 4 } });
+    await run;
+    await settle();
+    assert.equal(tasks.list().tasks[0].runs[0].outcome, 'running', 'memory matches the file');
+    assert.deepEqual(f.retired, []);
+    f.readOnly(false);
+    tasks.tick();
+    await settle();
+    assert.equal(tasks.list().tasks[0].runs[0].outcome, 'succeeded');
+    assert.equal(JSON.parse(readFileSync(f.path, 'utf8')).tasks[0].runs[0].outcome, 'succeeded');
+    assert.deepEqual(f.retired, ['chat-1']);
+  } finally { f.cleanup(); }
+});
+
+test('restart recovery that cannot be written stays pending until it can', async () => {
+  const f = fixture();
+  try {
+    const first = f.open();
+    const { id } = await first.create(hourly);
+    void first.runNow(id);
+    first.close();
+    f.readOnly(true);
+    const restarted = f.open();
+    assert.equal(restarted.list().tasks[0].runs[0].outcome, 'running');
+    f.readOnly(false);
+    restarted.tick();
+    assert.equal(restarted.list().tasks[0].runs[0].outcome, 'failed');
+    assert.equal(JSON.parse(readFileSync(f.path, 'utf8')).tasks[0].runs[0].outcome, 'failed');
     f.calls[0].finish({ cancelled: false });
   } finally { f.cleanup(); }
 });
@@ -173,10 +246,14 @@ test('a corrupt file is moved aside; an unreadable or wrong-shape file is never 
     assert.match(refused.list().unavailable ?? '', /shape/);
     await assert.rejects(refused.create(hourly), { code: 'scheduled_tasks_unavailable' });
     assert.equal(readFileSync(f.path, 'utf8'), '{"tasks":"oops"}');
+    refused.close();
+    rmSync(f.path);
+    mkdirSync(f.path);
+    assert.match(f.open().list().unavailable ?? '', /Cannot read/);
   } finally { f.cleanup(); }
 });
 
-test('a bad stored entry is quarantined and does not stop the tasks after it, even at boot', async () => {
+test('a bad stored entry, including a bad timestamp, is quarantined and does not stop the tasks after it', async () => {
   const f = fixture();
   try {
     const first = f.open();
@@ -184,18 +261,19 @@ test('a bad stored entry is quarantined and does not stop the tasks after it, ev
     first.close();
     const stored = JSON.parse(readFileSync(f.path, 'utf8'));
     const broken = { ...stored.tasks[0], id: 'broken', schedule: { kind: 'daily', time: '09:00', timeZone: 'Mars/Olympus' } };
-    stored.tasks = [broken, { id: 'shapeless' }, ...stored.tasks];
+    const badTime = { ...stored.tasks[0], id: 'bad-time', nextRunAt: 'soon' };
+    stored.tasks = [broken, badTime, { id: 'shapeless' }, ...stored.tasks];
     writeFileSync(f.path, JSON.stringify(stored));
     f.advance(HOUR);
     const tasks = f.open();
-    assert.equal(tasks.list().quarantined, 2);
+    assert.equal(tasks.list().quarantined, 3);
     assert.deepEqual(tasks.list().tasks.map(task => task.id), [good.id]);
     assert.doesNotThrow(() => tasks.start());
-    tasks.close();
+    tasks.stop();
     assert.equal(f.calls.length, 1);
     f.calls[0].finish({ cancelled: false });
     await settle();
-    assert.equal(JSON.parse(readFileSync(f.path, 'utf8')).quarantined.length, 2, 'quarantined entries are kept for repair');
+    assert.equal(JSON.parse(readFileSync(f.path, 'utf8')).quarantined.length, 3, 'quarantined entries are kept for repair');
   } finally { f.cleanup(); }
 });
 
@@ -216,46 +294,112 @@ test('pausing or deleting a task cancels its run in flight and leaves no phantom
   } finally { f.cleanup(); }
 });
 
-test('a run past its deadline is cancelled and recorded as such', async () => {
-  const f = fixture({ deadlineMs: 20 });
+test('a run that ignores its deadline is still settled and frees its slot', async () => {
+  const f = fixture({ deadlineMs: 20, settleGraceMs: 20 });
   try {
-    const tasks = f.open();
+    // A runner stuck before it reaches the provider, deaf to the abort.
+    const tasks = f.open({ run: () => new Promise(() => undefined) });
     const { id } = await tasks.create(hourly);
-    const run = tasks.runNow(id);
-    while (!f.calls[0].signal.aborted) await new Promise(done => setTimeout(done, 5));
-    f.calls[0].finish({ cancelled: true });
-    await run;
-    assert.match(tasks.list().tasks[0].runs[0].error ?? '', /limit/);
+    // The scheduler's own timers are unref'd; keep this bare test's loop alive.
+    const keepAlive = setInterval(() => undefined, 10);
+    try { await tasks.runNow(id); } finally { clearInterval(keepAlive); }
+    const [run] = tasks.list().tasks[0].runs;
+    assert.equal(run.outcome, 'cancelled');
+    assert.match(run.error ?? '', /limit/);
+    assert.doesNotThrow(() => void tasks.runNow(id), 'the slot is free again');
   } finally { f.cleanup(); }
 });
 
-test('failures back off, repeated failures pause the task, and a broken target suspends it at once', async () => {
+test('failures back off without losing the cadence, then pause the task; a broken target suspends it at once', async () => {
   const f = fixture();
   try {
     const tasks = f.open();
-    const { id } = await tasks.create({ ...hourly, schedule: { kind: 'daily', time: '09:00', timeZone: 'UTC' } });
+    const { id } = await tasks.create({ ...hourly, schedule: { kind: 'interval', every: 5, unit: 'minutes' } });
+    const slot = tasks.list().tasks[0].nextRunAt;
     for (let failure = 1; failure <= 5; failure++) {
-      f.set(Date.parse(tasks.list().tasks[0].nextRunAt!));
+      const task = tasks.list().tasks[0];
+      f.set(Date.parse(task.retryAt ?? task.nextRunAt!));
       const started = tasks.tick();
       assert.equal(started.length, 1, `attempt ${failure}`);
       f.calls.at(-1)!.finish(new Error('node offline'));
       await Promise.all(started);
-      const task = tasks.list().tasks[0];
+      const after = tasks.list().tasks[0];
       if (failure < 5) {
-        assert.equal(Date.parse(task.nextRunAt!) - f.now(), 5 * 60_000 * 2 ** (failure - 1), 'retries sooner than tomorrow');
+        assert.equal(Date.parse(after.retryAt!) - f.now(), 5 * MINUTE * 2 ** (failure - 1));
+        // The regular slot, now passed, does not cut the backoff short.
+        f.set(Date.parse(after.retryAt!) - 1);
+        assert.equal(tasks.tick().length, 0);
       } else {
-        assert.deepEqual([task.enabled, task.nextRunAt], [false, null]);
-        assert.match(task.suspendedReason ?? '', /5 unsuccessful runs/);
+        assert.deepEqual([after.enabled, after.nextRunAt, after.retryAt], [false, null, null]);
+        assert.match(after.suspendedReason ?? '', /5 unsuccessful runs/);
       }
     }
+    assert.ok(slot);
     const resumed = tasks.setEnabled(id, true);
-    assert.deepEqual([resumed.suspendedReason, resumed.consecutiveFailures], [null, 0]);
+    assert.deepEqual([resumed.suspendedReason, resumed.consecutiveFailures, resumed.retryAt], [null, 0, null]);
     const run = tasks.runNow(id);
     f.calls.at(-1)!.finish(new ScheduledChatTargetError(true, 'The chat is archived.'));
     await run;
     const suspended = tasks.list().tasks[0];
     assert.equal(suspended.enabled, false);
     assert.match(suspended.suspendedReason ?? '', /archived/);
+  } finally { f.cleanup(); }
+});
+
+test('a retry keeps the interval cadence of the regular slot', async () => {
+  const f = fixture();
+  try {
+    const tasks = f.open();
+    await tasks.create(hourly);
+    f.advance(HOUR);
+    let started = tasks.tick();
+    f.calls[0].finish(new Error('provider error'));
+    await Promise.all(started);
+    f.advance(5 * MINUTE);
+    started = tasks.tick();
+    f.calls[1].finish({ cancelled: false });
+    await Promise.all(started);
+    assert.deepEqual([tasks.list().tasks[0].nextRunAt, tasks.list().tasks[0].retryAt], ['2026-12-07T14:00:00.000Z', null]);
+  } finally { f.cleanup(); }
+});
+
+test('a new chat per run never opens chats faster than the hourly floor, even when retrying', async () => {
+  const f = fixture();
+  try {
+    const tasks = f.open();
+    const { id } = await tasks.create(newChat);
+    f.advance(HOUR);
+    const started = tasks.tick();
+    f.calls[0].finish(new Error('provider error after the chat was created'));
+    await Promise.all(started);
+    f.advance(5 * MINUTE);
+    assert.equal(tasks.tick().length, 0);
+    assert.throws(() => tasks.runNow(id), { code: 'scheduled_task_too_soon' });
+    f.advance(55 * MINUTE);
+    assert.equal(tasks.tick().length, 1);
+    f.calls[1].finish({ cancelled: false });
+  } finally { f.cleanup(); }
+});
+
+test('a due run that would overlap is skipped and recorded, and skips never push out the running row', async () => {
+  const f = fixture();
+  try {
+    const tasks = f.open();
+    const { id } = await tasks.create({ ...hourly, schedule: { kind: 'interval', every: 5, unit: 'minutes' } });
+    f.advance(5 * MINUTE);
+    const [first] = tasks.tick();
+    for (let skip = 0; skip < 12; skip++) {
+      f.advance(5 * MINUTE);
+      assert.equal(tasks.tick().length, 0);
+    }
+    assert.throws(() => tasks.runNow(id), { code: 'scheduled_task_running' });
+    assert.equal(f.calls.length, 1);
+    const runs = tasks.list().tasks[0].runs;
+    assert.equal(runs.filter(run => run.outcome === 'skipped').length, 10);
+    assert.equal(runs.filter(run => run.outcome === 'running').length, 1);
+    f.calls[0].finish({ cancelled: false });
+    await first;
+    assert.ok(tasks.list().tasks[0].runs.some(run => run.outcome === 'succeeded'));
   } finally { f.cleanup(); }
 });
 
@@ -276,19 +420,22 @@ test('catch-up after downtime is staggered and concurrent runs are capped', asyn
   } finally { f.cleanup(); }
 });
 
-test('a new chat per run keeps the last five chats and archives older ones', async () => {
+test('a new chat per run keeps its last five chats, archives older ones, and lets go of chats people adopted', async () => {
   const f = fixture();
   try {
     const tasks = f.open();
-    const { id } = await tasks.create({ ...hourly, target: { kind: 'new' }, schedule: { kind: 'interval', every: 1, unit: 'hours' } });
-    for (let index = 0; index < 7; index++) {
+    const { id } = await tasks.create(newChat);
+    f.adopted.add('chat-2');
+    for (let index = 0; index < 8; index++) {
+      f.advance(HOUR);
       const run = tasks.runNow(id);
-      f.calls.at(-1)!.finish({ cancelled: false });
+      f.calls.at(-1)!.finish({ cancelled: false, chat: { title: 'Triage', seq: 4 } });
       await run;
       await settle();
     }
-    assert.deepEqual(tasks.list().tasks[0].chats, ['chat-7', 'chat-6', 'chat-5', 'chat-4', 'chat-3']);
-    assert.deepEqual(f.retired, ['chat-1', 'chat-2']);
+    assert.deepEqual(tasks.list().tasks[0].chats.map(chat => chat.sessionId), ['chat-8', 'chat-7', 'chat-6', 'chat-5', 'chat-4']);
+    assert.deepEqual(tasks.list().tasks[0].chats[0], { sessionId: 'chat-8', title: 'Triage', seq: 4 });
+    assert.deepEqual(f.retired, ['chat-1', 'chat-3']);
   } finally { f.cleanup(); }
 });
 
@@ -298,9 +445,9 @@ test('input is validated: intervals, backend, IANA zone, target, and a spent one
     const tasks = f.open();
     const invalid = { code: 'invalid_scheduled_task' };
     await assert.rejects(tasks.create({ ...hourly, schedule: { kind: 'interval', every: 4, unit: 'minutes' } }), invalid);
-    await assert.rejects(tasks.create({ ...hourly, target: { kind: 'new' }, schedule: { kind: 'interval', every: 30, unit: 'minutes' } }), invalid);
+    await assert.rejects(tasks.create({ ...newChat, schedule: { kind: 'interval', every: 30, unit: 'minutes' } }), invalid);
     await assert.rejects(tasks.create({ ...hourly, backend: 'hermes' }), invalid);
-    for (const timeZone of ['Mars/Olympus', 'EST', '+05:30', 'europe/london']) {
+    for (const timeZone of ['Mars/Olympus', 'EST', '+05:30', 'europe/london', 'Europe/LONDON']) {
       await assert.rejects(tasks.create({ ...hourly, schedule: { kind: 'daily', time: '09:00', timeZone } }), invalid, timeZone);
     }
     await assert.rejects(tasks.create({ ...hourly, target: { kind: 'session', sessionId: 'default' } }), invalid);

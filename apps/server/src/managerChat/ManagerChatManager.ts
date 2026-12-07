@@ -133,20 +133,20 @@ export interface ManagerChatTurnHooks {
   scheduled?: ScheduledTurn;
 }
 
-/** Rules for an unattended turn. They hold on every quota-handoff attempt. */
+/** Rules for an unattended turn. They hold on every quota-handoff attempt:
+ * every permission request waits for a person whatever the global mode. */
 export interface ScheduledTurn {
-  /** False: every permission request waits for a person whatever the global
-   * mode. True: the global mode applies, as for a person's own turn. */
-  allowUnattendedTools: boolean;
   /** An unanswered request cancels the whole turn after this long. */
   permissionTimeoutMs: number;
   onPermissionTimeout?: () => void;
-  /** Pinned by the task; the chat's current backend, account and model are ignored. */
+  /** Pinned by the task for routing, preparation and the provider; the
+   * chat's current backend, account, model and effort are ignored. */
   backend: string;
   model: string | null;
   /** Replay at most this many history entries. */
   historyLimit: number;
-  /** Aborting stops the turn, including one still queued or preparing. */
+  /** Aborting stops the turn, including one still queued or preparing:
+   * a turn aborted before it reaches the provider never reaches it. */
   signal: AbortSignal;
 }
 
@@ -372,11 +372,28 @@ export async function archiveChatSession(
   settlement?: { reason: 'merged' | 'closed' | 'delivered' },
   details?: SettleDetails
 ) {
+  return (await archiveChat(profile, sessionId, settlement, details))!;
+}
+
+/** Archives only when `onlyIf` holds, checked under the same exclusion as
+ * the archive itself; otherwise leaves the chat alone and returns null. */
+export function archiveChatSessionIf(profile: string, sessionId: string, onlyIf: NonNullable<Parameters<typeof archiveChat>[4]>) {
+  return archiveChat(profile, sessionId, undefined, undefined, onlyIf);
+}
+
+async function archiveChat(
+  profile: string,
+  sessionId: string,
+  settlement?: { reason: 'merged' | 'closed' | 'delivered' },
+  details?: SettleDetails,
+  onlyIf?: (stored: import('@git-agent-harness/contracts').ChatSessionSummary | null) => boolean
+) {
   if (activeProfiles.has(chatKey(profile, sessionId))) throw new Error('Stop this turn before archiving its workspaces.');
   const key = chatKey(profile, sessionId);
   activeProfiles.add(key);
   try {
   const stored = getSession(profile, sessionId, chatSessionStoreOptions);
+  if (onlyIf && !onlyIf(stored)) return null;
   await flushSession(profile);
   await releaseManagerConversation(key);
   if (stored?.workspaceNodes?.length) {
@@ -806,6 +823,8 @@ export async function runTurn(
             });
           }
         }
+        // Setup above awaits; a cancel during it must not still dispatch.
+        if (active.cancelled) throw new Error('Turn cancelled');
         const r = await adapter.runTurn({ key: context.key, profile }, {
           prompt: attemptPrompt,
           history,
@@ -831,7 +850,7 @@ export async function runTurn(
               return;
             }
             const writer = active.chunkWriter;
-            const mode = active.scheduled && !active.scheduled.allowUnattendedTools ? 'ask' : readSettings().permissionMode;
+            const mode = active.scheduled ? 'ask' : readSettings().permissionMode;
             const autoOption = context.route?.remote || !writer
               ? null
               : autoApprovedOption(mode, request, context.worktree);
@@ -868,6 +887,8 @@ export async function runTurn(
             const timeout = setTimeout(() => {
               if (active.pendingPermission?.permissionId === permissionId) {
                 console.warn(`[managerChat] permission ${permissionId} timed out unanswered -- cancelling`);
+                appendEvents(profile, [{ type: 'permission/decision', seq: ++active.seq, turn: active.turnNo, permissionId, optionId: 'cancelled', timestamp: Date.now() }],
+                  context.sessionId && context.sessionId !== 'default' ? { ...logOptions, sessionId: context.sessionId } : logOptions);
                 active.pendingPermission.resolve('cancelled');
                 // Unattended, the provider may carry on and ask again:
                 // the whole turn stops through the normal cancel path.
@@ -1041,6 +1062,16 @@ export function enqueueManagerWake(profile: string, backend: string, message: st
       .finally(() => updatedPublisher?.({ type: 'manager.chat.updated', requestId, profile })));
 }
 
+/** Settles with `work`, or rejects as soon as `signal` aborts. The work itself carries on unobserved. */
+function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(new Error('Scheduled run cancelled.'));
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(new Error('Scheduled run cancelled.'));
+    signal.addEventListener('abort', abort, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+  });
+}
+
 /** Clients refetch a chat that changed outside a client request. */
 export function publishChatUpdated(profile: string, sessionId: string, requestId: string): void {
   updatedPublisher?.({ type: 'manager.chat.updated', requestId, profile, sessionId });
@@ -1128,7 +1159,9 @@ export function sendManagerChatMessage(
       const original = session.quotaHandoff;
       session = updateSession(profile, sessionId, { backend: original.backend, backendInstance: original.backendInstance, model: original.model, reasoningEffort: original.reasoningEffort, quotaHandoff: null }, chatSessionStoreOptions);
     }
-    const route = await chatRoute(profile, nodeId ?? session.nodeId, session.backend);
+    // A scheduled turn routes and prepares on its pinned choice, never on what the chat was switched to.
+    const pinned = hooks.scheduled ? { ...session, backend: hooks.scheduled.backend, backendInstance: null, model: hooks.scheduled.model, reasoningEffort: null } : session;
+    const route = await chatRoute(profile, nodeId ?? session.nodeId, pinned.backend);
     if (!session.title && !message.trim().startsWith('/')) {
       const fallbackTitle = chatTitleFromText(message);
       if (fallbackTitle) {
@@ -1142,7 +1175,7 @@ export function sendManagerChatMessage(
     const moving = !!previousNode && !!route.nodeId && previousNode !== route.nodeId;
     const carried = moving ? await carryWorkspace(session, previousNode, route) : false;
     if (route.remote) {
-      const prepared = await route.remote.request<{ session: import('@git-agent-harness/contracts').ChatSessionSummary }>({ action: 'prepare', sessionId, branch: session.branch, backend: session.backend, backendInstance: session.backendInstance, model: session.model, reasoningEffort: session.reasoningEffort, title: session.title, syncBranch: carried });
+      const prepared = await route.remote.request<{ session: import('@git-agent-harness/contracts').ChatSessionSummary }>({ action: 'prepare', sessionId, branch: session.branch, backend: pinned.backend, backendInstance: pinned.backendInstance, model: pinned.model, reasoningEffort: pinned.reasoningEffort, title: session.title, syncBranch: carried });
       session = storeSession(rememberWorkspace({ ...session, branch: prepared.session.branch, worktreePath: prepared.session.worktreePath }, route), chatSessionStoreOptions);
       return { backend: session.backend, backendInstance: session.backendInstance, model: session.model, reasoningEffort: session.reasoningEffort, route };
     }
@@ -1173,10 +1206,12 @@ export function sendManagerChatMessage(
   const prior = turnQueueByProfile.get(key) ?? Promise.resolve();
   const stopScheduled = () => { void cancelManagerChatTurn(profile, sessionId); };
   const turn = prior.catch(() => undefined).then(async (): Promise<ManagerChatTurnResult> => {
+    // Aborted while queued: stop before touching the chat at all.
+    if (hooks.scheduled?.signal.aborted) throw new Error('Scheduled run cancelled before it started.');
     if (activeProfiles.has(key)) throw new Error('This conversation workspace is busy. Wait for its operation to finish.');
     activeProfiles.add(key);
     try {
-    const prepared = await prepareSession();
+    const prepared = hooks.scheduled ? await untilAborted(prepareSession(), hooks.scheduled.signal) : await prepareSession();
     const sessionContext = hooks.scheduled
       ? { ...prepared, backend: hooks.scheduled.backend, backendInstance: null, model: hooks.scheduled.model, reasoningEffort: null }
       : prepared;
