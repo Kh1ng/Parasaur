@@ -426,7 +426,9 @@ export interface GahDataSource {
   /** What rewinding to the start of user turn `turn` would discard. */
   previewChatRewind(profile: string, sessionId: string, turn: number): Promise<import('@git-agent-harness/contracts').ChatRewindPreview>;
   rewindChatSession(profile: string, sessionId: string, turn: number, files: boolean, stateToken: string | null): Promise<import('@git-agent-harness/contracts').ChatRewindResult>;
-  undoChatRewind(profile: string, sessionId: string): Promise<{ filesRestored: boolean }>;
+  /** What undoing the last rewind (or reversing the last undo) changes. */
+  previewChatUndo(profile: string, sessionId: string, action: 'undo' | 'redo'): Promise<import('@git-agent-harness/contracts').ChatRewindUndoPreview>;
+  undoChatRewind(profile: string, sessionId: string, action: 'undo' | 'redo', stateToken: string | null): Promise<{ filesRestored: boolean }>;
   bulkArchiveChatSessions(profile: string, sessionIds: string[]): Promise<{ sessions: ChatSessionSummary[] }>;
   getChatStorage(profile: string): Promise<ChatReclaimResult>;
   reclaimChatSessions(profile: string, dryRun: boolean): Promise<ChatReclaimResult>;
@@ -894,8 +896,11 @@ export const gahApi: GahDataSource = {
   rewindChatSession(profile, sessionId, turn, files, stateToken) {
     return postJson('/api/manager-chat/sessions/rewind', { profile, sessionId, turn, files, stateToken });
   },
-  undoChatRewind(profile, sessionId) {
-    return postJson('/api/manager-chat/sessions/rewind/undo', { profile, sessionId });
+  previewChatUndo(profile, sessionId, action) {
+    return getJson(`/api/manager-chat/sessions/rewind/${action}`, { profile, sessionId });
+  },
+  undoChatRewind(profile, sessionId, action, stateToken) {
+    return postJson(`/api/manager-chat/sessions/rewind/${action}`, { profile, sessionId, stateToken });
   },
   bulkArchiveChatSessions(profile, sessionIds) {
     return postJson<{ sessions: ChatSessionSummary[] }, { profile: string; sessionIds: string[] }>('/api/manager-chat/sessions/archive', { profile, sessionIds });

@@ -15,7 +15,7 @@ import { ProviderPicker, type ProviderSelection, type ProviderPickerProps } from
 import { ProjectRail } from '../components/ProjectRail.js';
 import { CommitPrDialog } from '../components/CommitPrDialog.js';
 import { ChatSessionDetailDrawer } from '../components/ChatSessionDetailDrawer.js';
-import { ChatRewindDialog } from '../components/ChatRewindDialog.js';
+import { ChatRewindDialog, ChatUndoDialog } from '../components/ChatRewindDialog.js';
 import { OpenLocalCheckout } from '../components/OpenLocalCheckout.js';
 import { gahApi } from '../api/client.js';
 import { useAutoRefresh } from '../hooks/useAutoRefresh.js';
@@ -494,6 +494,9 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   const [draft, setDraft] = useState('');
   const [rewindTurn, setRewindTurn] = useState<number | null>(null);
   const [rewindNotice, setRewindNotice] = useState<string | null>(null);
+  /** Server-reported: survives reloads and dismissing the notice. */
+  const [rewindAvailable, setRewindAvailable] = useState<{ undo: boolean; redo: boolean }>({ undo: false, redo: false });
+  const [undoAction, setUndoAction] = useState<'undo' | 'redo' | null>(null);
   const [pendingRequest, setPendingRequest] = useState<PendingRequest | null>(null);
   const [remoteTurnBusy, setRemoteTurnBusy] = useState(false);
   /** Live assistant turn (#959): a tee of the session log's chunks. The log
@@ -592,7 +595,9 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
     () => sessions.find((s) => s.id === sessionId) ?? null,
     [sessions, sessionId]
   );
-  useEffect(() => { setNodeChoice(null); setRewindTurn(null); setRewindNotice(null); }, [profile, sessionId]);
+  useEffect(() => {
+    setNodeChoice(null); setRewindTurn(null); setRewindNotice(null); setUndoAction(null); setRewindAvailable({ undo: false, redo: false });
+  }, [profile, sessionId]);
   const skillBackend = activeSession?.backend ?? activeBackendId;
   const skillSessionId = sessionId && sessionId !== 'default' ? sessionId : undefined;
   const nodeSnapshot = useChatNodes(profile, skillBackend, isConnected, nodesRefreshKey);
@@ -1034,6 +1039,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
         lastAppliedSeqRef.current = Math.max(lastAppliedSeqRef.current, last.cursor);
         setStreaming(last.streaming?.partialText ? { turn: last.streaming.turn, text: last.streaming.partialText } : null);
         setRemoteTurnBusy(Boolean(last.streaming));
+        setRewindAvailable(last.rewind ?? { undo: false, redo: false });
         setPermission(last.permission ? {
           permissionId: last.permission.permissionId,
           title: last.permission.title,
@@ -2077,14 +2083,24 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
               inputRef.current?.focus();
             }} />
         )}
-        {rewindNotice && activeSession && (
+        {undoAction && activeSession && (
+          <ChatUndoDialog profile={profile} sessionId={activeSession.id} action={undoAction} onClose={() => setUndoAction(null)}
+            onDone={() => { setUndoAction(null); setRewindNotice(null); }} />
+        )}
+        {activeSession && canRewind && (rewindNotice || rewindAvailable.undo || rewindAvailable.redo) && (
           <div role="status" className="mx-auto mt-2 flex w-full max-w-3xl flex-wrap items-start gap-2 rounded-lg border border-subtle bg-raised px-3 py-2 text-xs text-secondary">
-            <p className="min-w-0 flex-1">{rewindNotice}</p>
-            <button type="button" className="text-accent hover:underline disabled:opacity-50" disabled={turnBusy} onClick={() => {
-              gahApi.undoChatRewind(profile, activeSession.id)
-                .then(() => setRewindNotice(null), (cause) => setRewindNotice(`Undo failed: ${cause instanceof Error ? cause.message : String(cause)}`));
-            }}>Undo rewind</button>
-            <button type="button" className="text-muted hover:text-primary" onClick={() => setRewindNotice(null)} aria-label="Dismiss rewind notice"><X size={12} aria-hidden="true" /></button>
+            <p className="min-w-0 flex-1">
+              {rewindNotice ?? (rewindAvailable.undo ? 'The last rewind can be undone until you send a message.' : 'The last undo can be reversed until you send a message.')}
+            </p>
+            {rewindAvailable.undo && (
+              <button type="button" className="text-accent hover:underline disabled:opacity-50" disabled={turnBusy} onClick={() => setUndoAction('undo')}>Undo rewind</button>
+            )}
+            {rewindAvailable.redo && (
+              <button type="button" className="text-accent hover:underline disabled:opacity-50" disabled={turnBusy} onClick={() => setUndoAction('redo')}>Redo rewind</button>
+            )}
+            {rewindNotice && (
+              <button type="button" className="text-muted hover:text-primary" onClick={() => setRewindNotice(null)} aria-label="Dismiss rewind notice"><X size={12} aria-hidden="true" /></button>
+            )}
           </div>
         )}
         <div className="chat-composer relative mx-auto mt-2 w-full max-w-3xl shrink-0 rounded-xl border border-subtle bg-raised focus-within:border-accent/60">

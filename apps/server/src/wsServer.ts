@@ -584,7 +584,8 @@ async function handleManagerChatHistoryRequest(ws: WebSocket, message: Extract<C
     turns: view.turns,
     cursor: view.cursor,
     streaming: view.streaming,
-    permission: view.permission
+    permission: view.permission,
+    ...(view.rewind ? { rewind: view.rewind } : {})
   };
   ws.send(JSON.stringify(payload));
 }

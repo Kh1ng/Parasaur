@@ -1,26 +1,31 @@
 /**
  * Rewind a chat session to the start of one of its user messages: the
  * conversation, and optionally the worktree files from the checkpoint taken
- * before that message (chatCheckpoints.ts).
+ * before that message (chatCheckpoints.ts). A rewind can be undone, and an
+ * undo reversed (redo), until the next message is sent.
  *
- * Order of a files rewind, so a failure never loses work:
+ * Every files operation (rewind, undo, redo) runs the same way, so a failure
+ * never loses work:
  * 1. Refuse while a turn runs, and hold the conversation claim throughout.
- * 2. Retire the backend's live session before anything changes.
- * 3. Save the current files (and any path in the way) as a safety checkpoint.
- * 4. Append the `session/rewind` event naming that checkpoint. This is the
- *    durable recovery record, written before any file changes.
- * 5. Restore the files. On failure roll them back and cancel the rewind; if
- *    the rollback fails too, the rewind stays and Undo restores the files.
+ * 2. Require the token of the preview the user confirmed.
+ * 3. Retire the backend's live session before anything changes.
+ * 4. Save the current files (and any path in the way) as a safety checkpoint.
+ * 5. Append the log event naming that checkpoint. This is the durable
+ *    recovery record, written before any file changes.
+ * 6. Restore the files. On failure, revert only what the restore wrote and
+ *    record the operation as cancelled; if that revert fails too, the
+ *    operation stays recorded and its reversal puts the files back.
  * The log is append-only, so usage totals keep the hidden turns and turn and
  * sequence numbers keep increasing.
  */
 
-import type { ChatRewindPreview, ChatRewindResult, ChatSessionEvent, ChatSessionSummary, ChatUserMessage } from '@git-agent-harness/contracts';
+import type { ChatRewindPreview, ChatRewindResult, ChatRewindUndoPreview, ChatSessionEvent, ChatUserMessage } from '@git-agent-harness/contracts';
 import {
   CheckpointBlockedError,
   CheckpointDamagedError,
   CheckpointRestoreError,
   CheckpointStaleError,
+  checkpointStoreWasReset,
   prepareRestore,
   previewRestore,
   turnCheckpoint,
@@ -30,7 +35,7 @@ import {
 import { chatKey, chatSessionStoreOptions, checkpointDir, getSession, resolveSessionCwd } from './chatSessions.js';
 import { isChatSessionActive, localProfileInfo, publishChatUpdated, sessionLogOptions, tryClaimConversation } from './ManagerChatManager.js';
 import { releaseManagerConversation, resolveAdapter, type ManagerAdapter } from './registry.js';
-import { appendEvents, foldSession, loadLog, nextSeqAndTurn, undoableRewind, visibleEvents, type SessionLogOptions } from './sessionLog.js';
+import { appendEvents, checkpointsInUse, foldSession, loadLog, nextSeqAndTurn, rewindState, visibleEvents, type SessionLogOptions } from './sessionLog.js';
 
 const STATUS = {
   chat_rewind_busy: 409,
@@ -42,6 +47,7 @@ const STATUS = {
   chat_rewind_stale: 409,
   chat_rewind_damaged: 409,
   chat_rewind_nothing_to_undo: 409,
+  chat_rewind_nothing_to_redo: 409,
   chat_rewind_failed: 500,
   chat_rewind_incomplete: 500
 } as const;
@@ -60,9 +66,10 @@ export class ChatRewindError extends Error {
 }
 
 const BUSY = () => new ChatRewindError('chat_rewind_busy', 'Stop the running turn before rewinding.');
+const NEEDS_PREVIEW = () => new ChatRewindError('chat_rewind_stale', 'Open the dialog to see what changes in the files, then confirm it there.');
 
 interface Target {
-  session: ChatSessionSummary;
+  backend: string;
   store: CheckpointStore | null;
   logOpts: SessionLogOptions;
 }
@@ -78,7 +85,7 @@ async function target(profile: string, sessionId: string): Promise<Target> {
     if (profileInfo) worktree = (await resolveSessionCwd(profile, sessionId, profileInfo, chatSessionStoreOptions))?.session.worktreePath ?? null;
   }
   return {
-    session,
+    backend: session.backend,
     store: worktree ? { dir: checkpointDir(profile, sessionId, chatSessionStoreOptions), worktree } : null,
     logOpts: sessionLogOptions(sessionId)
   };
@@ -121,41 +128,26 @@ function logged(error: unknown, what: string): ChatRewindError {
   return new ChatRewindError('chat_rewind_failed', `${what}. Nothing was changed.`);
 }
 
-/** Says what rewinding to the start of user turn `turn` would do. Does not
- * claim the conversation, so messages are not refused meanwhile. */
-export async function previewChatRewind(profile: string, sessionId: string, turn: number): Promise<ChatRewindPreview> {
-  if (isChatSessionActive(profile, sessionId)) throw BUSY();
-  const { store, logOpts } = await target(profile, sessionId);
-  promptAt(loadLog(profile, logOpts, false), turn);
-  const turns = foldSession(profile, logOpts, false).turns;
-  const laterMessages = turns.length - turns.findIndex((entry) => entry.role === 'user' && entry.turn === turn);
-  const without = (filesUnavailable: string): ChatRewindPreview =>
-    ({ turn, laterMessages, fileChanges: null, filesUnavailable, notCovered: [], blocked: [], stateToken: null });
-  if (!store) return without('This conversation works in the project checkout, not its own worktree, so its files have no checkpoints.');
-  try {
-    return await withWorktreeLock(store.worktree, async () => {
-      const ref = await turnCheckpoint(store, turn);
-      if (!ref) return without('No file checkpoint was recorded before this message.');
-      const plan = await previewRestore(store, ref);
-      return { turn, laterMessages, fileChanges: plan.changes, filesUnavailable: null, notCovered: plan.notCovered, blocked: plan.blocked, stateToken: plan.stateToken };
-    });
-  } catch (error) {
-    if (error instanceof CheckpointDamagedError) return without('The checkpoint for this message is incomplete, so its files cannot be restored.');
-    throw logged(error, 'The checkpoint could not be read');
-  }
-}
-
 function append(profile: string, logOpts: SessionLogOptions, event: (seq: number) => ChatSessionEvent): void {
   appendEvents(profile, [event(nextSeqAndTurn(loadLog(profile, logOpts, false)).seq)], logOpts);
 }
 
 /** Restores `ref` under the worktree lock. `record` runs after the safety
- * checkpoint exists and before any file changes. */
-async function restoreFiles(store: CheckpointStore, ref: string, expectedState: string | null, record: (safetyRef: string) => void, incomplete: string): Promise<void> {
+ * checkpoint exists and before any file changes; `cancel` runs when the
+ * restore failed and every path it wrote was put back. */
+async function restoreFiles(
+  store: CheckpointStore,
+  ref: string,
+  stateToken: string,
+  keep: string[],
+  record: (safetyRef: string) => void,
+  cancel: () => void,
+  incomplete: string
+): Promise<void> {
   await withWorktreeLock(store.worktree, async () => {
     let prepared;
     try {
-      prepared = await prepareRestore(store, ref, expectedState);
+      prepared = await prepareRestore(store, ref, stateToken, keep);
     } catch (error) {
       if (error instanceof CheckpointDamagedError) throw new ChatRewindError('chat_rewind_damaged', 'A checkpoint is incomplete, so the files cannot be restored. Nothing was changed.');
       if (error instanceof CheckpointStaleError) throw new ChatRewindError('chat_rewind_stale', 'The files changed after you opened this dialog. Open it again to see the current changes.');
@@ -169,86 +161,134 @@ async function restoreFiles(store: CheckpointStore, ref: string, expectedState: 
       await prepared.apply();
     } catch (error) {
       console.error('[chatRewind] restore failed:', error);
-      if (error instanceof CheckpointRestoreError && error.rolledBack) throw new ChatRewindError('chat_rewind_failed', 'The files could not be rewound, so nothing was changed.');
+      if (error instanceof CheckpointRestoreError && error.rolledBack) {
+        cancel();
+        const left = error.leftAsIs.length > 0
+          ? ` These paths changed while it ran and were left as they are: ${error.leftAsIs.join(', ')}.`
+          : '';
+        throw new ChatRewindError('chat_rewind_failed', `The files could not be restored, so nothing was changed in them.${left}`);
+      }
       throw new ChatRewindError('chat_rewind_incomplete', incomplete);
     }
   });
 }
 
+/** Says what rewinding to the start of user turn `turn` would do. Does not
+ * claim the conversation, so messages are not refused meanwhile. */
+export async function previewChatRewind(profile: string, sessionId: string, turn: number): Promise<ChatRewindPreview> {
+  if (isChatSessionActive(profile, sessionId)) throw BUSY();
+  const { store, logOpts } = await target(profile, sessionId);
+  promptAt(loadLog(profile, logOpts, false), turn);
+  const turns = foldSession(profile, logOpts, false).turns;
+  const laterMessages = turns.length - turns.findIndex((entry) => entry.role === 'user' && entry.turn === turn);
+  const without = (filesUnavailable: string): ChatRewindPreview =>
+    ({ turn, laterMessages, fileChanges: null, filesUnavailable, notCovered: [], blocked: [], stateToken: null });
+  if (!store) return without('This conversation works in the project checkout, not its own worktree, so its files have no checkpoints.');
+  try {
+    const plan = await withWorktreeLock(store.worktree, async () => {
+      const ref = await turnCheckpoint(store, turn);
+      return ref ? previewRestore(store, ref) : null;
+    });
+    if (!plan) {
+      return without(checkpointStoreWasReset(store)
+        ? 'This session\'s earlier checkpoints were damaged and had to be discarded, so its files cannot be rewound to this message.'
+        : 'No file checkpoint was recorded before this message.');
+    }
+    return { turn, laterMessages, fileChanges: plan.changes, filesUnavailable: null, notCovered: plan.notCovered, blocked: plan.blocked, stateToken: plan.stateToken };
+  } catch (error) {
+    if (error instanceof CheckpointDamagedError) return without('The checkpoint for this message is incomplete, so its files cannot be restored.');
+    throw logged(error, 'The checkpoint could not be read');
+  }
+}
+
 /** Rewinds a session to the start of user turn `turn`: the conversation
- * always, the worktree files too when `files` is set. A files rewind is
- * refused when the files changed after the preview that gave `stateToken`. */
+ * always, the worktree files too when `files` is set. A files rewind needs
+ * the `stateToken` of the preview the user confirmed. */
 export async function rewindChatSession(profile: string, sessionId: string, turn: number, files: boolean, stateToken: string | null): Promise<ChatRewindResult> {
   const release = tryClaimConversation(profile, sessionId);
   if (!release) throw BUSY();
   try {
-    if (files && !stateToken) throw new ChatRewindError('chat_rewind_stale', 'Open the rewind dialog to see what a files rewind changes, then confirm it there.');
-    const { session, store, logOpts } = await target(profile, sessionId);
-    const prompt = promptAt(loadLog(profile, logOpts), turn);
-    const ref = files && store ? await turnCheckpoint(store, turn) : null;
+    if (files && !stateToken) throw NEEDS_PREVIEW();
+    const { backend, store, logOpts } = await target(profile, sessionId);
+    const events = loadLog(profile, logOpts);
+    const prompt = promptAt(events, turn);
+    const ref = files && store ? await withWorktreeLock(store.worktree, () => turnCheckpoint(store, turn)) : null;
     if (files && !ref) throw new ChatRewindError('chat_rewind_no_checkpoint', 'The files cannot be rewound to this message: no checkpoint was recorded before it.');
     await releaseManagerConversation(chatKey(profile, sessionId)).catch((error) => { throw logged(error, 'The backend session could not be closed'); });
-    let recorded = false;
-    const marker = (filesRef: string | null) => {
-      append(profile, logOpts, (seq) => ({ type: 'session/rewind', seq, turn: 0, fromTurn: turn, filesRef, timestamp: Date.now() }));
-      recorded = true;
-    };
+    const marker = (filesRef: string | null) => append(profile, logOpts, (seq) => ({ type: 'session/rewind', seq, turn: 0, fromTurn: turn, filesRef, timestamp: Date.now() }));
     if (!ref) {
       marker(null);
     } else {
-      try {
-        await restoreFiles(store!, ref, stateToken, marker,
-          'Some files could not be rewound. The conversation was rewound and the files from before are saved: choose Undo rewind to put them back.');
-      } catch (error) {
-        // Rolled back: the files are as they were, so cancel the rewind.
-        if (recorded && error instanceof ChatRewindError && error.code === 'chat_rewind_failed') {
-          append(profile, logOpts, (seq) => ({ type: 'session/rewind-undone', seq, turn: 0, timestamp: Date.now() }));
-        }
-        throw error;
-      }
+      await restoreFiles(store!, ref, stateToken!, checkpointsInUse(events), marker,
+        () => append(profile, logOpts, (seq) => ({ type: 'session/rewind-undone', seq, turn: 0, timestamp: Date.now() })),
+        'Some files could not be rewound. The conversation was rewound and the files from before are saved: choose Undo rewind to put them back.');
     }
     publishChatUpdated(profile, sessionId, `rewind-${sessionId}`);
-    return { text: prompt.text, notice: rewindNotice(session.backend), filesRestored: files };
+    return { text: prompt.text, notice: rewindNotice(backend), filesRestored: files };
   } finally {
     release();
   }
 }
 
-/** Undoes the last rewind, the hidden messages and the files it replaced,
- * as long as no message was sent after it. */
-export async function undoChatRewind(profile: string, sessionId: string): Promise<{ filesRestored: boolean }> {
+/** What the next undo (or, with `redo`, the reversal of the last undo)
+ * would restore, or why there is none. */
+function pending(events: ChatSessionEvent[], action: 'undo' | 'redo'): { ref: string | null; fromTurn: number } {
+  const state = rewindState(events);
+  if (action === 'undo') {
+    if (!state.undo) throw new ChatRewindError('chat_rewind_nothing_to_undo', 'There is no rewind to undo. A message was sent after it.');
+    return { ref: state.undo.filesRef, fromTurn: state.undo.fromTurn };
+  }
+  if (!state.redo) throw new ChatRewindError('chat_rewind_nothing_to_redo', 'There is no undo to reverse. A message was sent after it.');
+  return { ref: state.redo.rewind.filesRef === null ? null : state.redo.undone.filesRef ?? null, fromTurn: state.redo.rewind.fromTurn };
+}
+
+/** Says what undoing the last rewind, or reversing the last undo, does to
+ * the files. Does not claim the conversation. */
+export async function previewChatUndo(profile: string, sessionId: string, action: 'undo' | 'redo'): Promise<ChatRewindUndoPreview> {
+  if (isChatSessionActive(profile, sessionId)) throw BUSY();
+  const { store, logOpts } = await target(profile, sessionId);
+  const { ref } = pending(loadLog(profile, logOpts, false), action);
+  if (!ref) return { action, fileChanges: null, notCovered: [], blocked: [], stateToken: null };
+  if (!store) throw new ChatRewindError('chat_rewind_unavailable', 'The conversation worktree is not available, so its files cannot be restored.');
+  try {
+    const plan = await withWorktreeLock(store.worktree, () => previewRestore(store, ref));
+    return { action, fileChanges: plan.changes, notCovered: plan.notCovered, blocked: plan.blocked, stateToken: plan.stateToken };
+  } catch (error) {
+    if (error instanceof CheckpointDamagedError) throw new ChatRewindError('chat_rewind_damaged', 'A checkpoint is incomplete, so the files cannot be restored.');
+    throw logged(error, 'The checkpoint could not be read');
+  }
+}
+
+/** Undoes the last rewind (`undo`) or reverses the last undo (`redo`). When
+ * files change, `stateToken` must come from the matching preview. The files
+ * it replaces are saved, so the operation can itself be reversed. */
+export async function undoChatRewind(profile: string, sessionId: string, action: 'undo' | 'redo', stateToken: string | null): Promise<{ filesRestored: boolean }> {
   const release = tryClaimConversation(profile, sessionId);
   if (!release) throw BUSY();
   try {
     const { store, logOpts } = await target(profile, sessionId);
-    const rewind = undoableRewind(loadLog(profile, logOpts));
-    if (!rewind) throw new ChatRewindError('chat_rewind_nothing_to_undo', 'There is no rewind to undo. A message was sent after it.');
+    const events = loadLog(profile, logOpts);
+    const { ref, fromTurn } = pending(events, action);
+    if (ref && !stateToken) throw NEEDS_PREVIEW();
     await releaseManagerConversation(chatKey(profile, sessionId)).catch((error) => { throw logged(error, 'The backend session could not be closed'); });
-    const undone = () => append(profile, logOpts, (seq) => ({ type: 'session/rewind-undone', seq, turn: 0, timestamp: Date.now() }));
-    if (!rewind.filesRef) {
-      undone();
+    const state = rewindState(events);
+    // Undo cancels the rewind; redo records it again. When a restore is
+    // cancelled, the opposite event puts the log back where it was.
+    const undone = (filesRef: string | null) => append(profile, logOpts, (seq) => ({ type: 'session/rewind-undone', seq, turn: 0, filesRef, timestamp: Date.now() }));
+    const rewound = (filesRef: string | null) => append(profile, logOpts, (seq) => ({ type: 'session/rewind', seq, turn: 0, fromTurn, filesRef, timestamp: Date.now() }));
+    const forward = action === 'undo' ? undone : rewound;
+    const back = action === 'undo'
+      ? () => rewound(state.undo!.filesRef)
+      : () => undone(state.redo!.undone.filesRef ?? null);
+    if (!ref) {
+      forward(null);
     } else {
-      if (!store) throw new ChatRewindError('chat_rewind_unavailable', 'The conversation worktree is not available, so its files cannot be put back.');
-      // The undo is recorded before any file changes; if the files then
-      // cannot be put back, the rewind is recorded again so the transcript
-      // matches the files and Undo can be retried.
-      let recorded = false;
-      try {
-        await restoreFiles(store, rewind.filesRef, null, () => { undone(); recorded = true; },
-          'Some files could not be put back. The files from before this undo are saved, and the rewind is still in place: choose Undo rewind again to retry.');
-      } catch (error) {
-        if (recorded) {
-          try {
-            append(profile, logOpts, (seq) => ({ type: 'session/rewind', seq, turn: 0, fromTurn: rewind.fromTurn, filesRef: rewind.filesRef, timestamp: Date.now() }));
-          } catch (logError) {
-            console.error('[chatRewind] could not record the rewind again after a failed undo:', logError);
-          }
-        }
-        throw error;
-      }
+      if (!store) throw new ChatRewindError('chat_rewind_unavailable', 'The conversation worktree is not available, so its files cannot be restored.');
+      await restoreFiles(store, ref, stateToken!, checkpointsInUse(events), forward, back,
+        `Some files could not be restored. The files from before are saved and the ${action} is recorded: choose ${action === 'undo' ? 'Redo' : 'Undo'} to put them back.`);
     }
-    publishChatUpdated(profile, sessionId, `rewind-undo-${sessionId}`);
-    return { filesRestored: rewind.filesRef !== null };
+    publishChatUpdated(profile, sessionId, `rewind-${action}-${sessionId}`);
+    return { filesRestored: ref !== null };
   } finally {
     release();
   }

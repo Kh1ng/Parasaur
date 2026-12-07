@@ -981,15 +981,19 @@ async function checkpointBeforeTurn(profile: string, sessionId: string, worktree
   const timer = setTimeout(() => abort.abort(new Error('checkpoint timed out')), checkpointWaitMs());
   timer.unref?.();
   const store = { dir: checkpointDir(profile, sessionId, chatSessionStoreOptions), worktree };
-  const job = withWorktreeLock(worktree, () => recordTurnCheckpoint(store, turn, abort.signal));
+  let published = false;
+  const job = withWorktreeLock(worktree, () => recordTurnCheckpoint(store, turn, abort.signal, () => { published = true; }));
   job.catch(() => undefined); // settles after a timeout too; aborted work releases the lock
   const timedOut = new Promise<void>((resolve) => abort.signal.addEventListener('abort', () => resolve(), { once: true }));
   try {
     await Promise.race([job, timedOut]);
-    if (abort.signal.aborted) throw abort.signal.reason;
+    if (!published) throw abort.signal.reason ?? new Error('checkpoint was not recorded');
     return true;
   } catch (error) {
     abort.abort();
+    // Housekeeping after publication may still be running; the checkpoint
+    // exists if it was published, and the abort stops the rest.
+    if (published) return true;
     console.error(`[managerChat] checkpoint before turn ${turn} failed for ${chatKey(profile, sessionId)}: ${errorMessage(error)}`);
     return false;
   } finally {

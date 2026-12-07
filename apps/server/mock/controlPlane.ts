@@ -2352,7 +2352,9 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
     if (!bodyString(req.query.sessionId) || !Number.isSafeInteger(turn) || turn < 1) return jsonError(res, 400, 'invalid_request', 'sessionId and a positive integer turn are required.');
     res.json({ turn, laterMessages: 1, fileChanges: null, filesUnavailable: 'Sample data has no file checkpoints.', notCovered: [], blocked: [], stateToken: null } satisfies ChatRewindPreview);
   });
-  app.post(['/api/manager-chat/sessions/rewind', '/api/manager-chat/sessions/rewind/undo'], (_req, res) =>
+  app.get('/api/manager-chat/sessions/rewind/:action', (_req, res) =>
+    jsonError(res, 409, 'chat_rewind_nothing_to_undo', 'Sample data has no rewind to undo.'));
+  app.post(['/api/manager-chat/sessions/rewind', '/api/manager-chat/sessions/rewind/:action'], (_req, res) =>
     jsonError(res, 409, 'chat_rewind_unavailable', 'Rewind is not available with sample data.'));
   app.get('/api/manager-chat/preview', (req, res) => {
     const profile = bodyString(req.query.profile) ?? 'fixture';

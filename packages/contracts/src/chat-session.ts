@@ -277,6 +277,9 @@ export interface ChatSessionRewindUndone {
   type: 'session/rewind-undone';
   seq: number;
   turn: 0;
+  /** Checkpoint ref holding the files an undo replaced, so the undo can be
+   * reversed (redo). Absent when no files changed. */
+  filesRef?: string | null;
   timestamp: number;
 }
 
@@ -353,6 +356,9 @@ export interface ChatSessionView {
     options: { optionId: string; name: string; kind: string }[];
     locations: string[];
   } | null;
+  /** Whether the last rewind can be undone, or the last undo reversed,
+   * right now (neither survives the next message). */
+  rewind?: { undo: boolean; redo: boolean };
 }
 
 /**
@@ -552,6 +558,17 @@ export interface ChatRewindPreview {
   blocked: string[];
   /** Pass back to the rewind: a files rewind is refused when the worktree
    * changed after this preview. */
+  stateToken: string | null;
+}
+
+/** What undoing the last rewind, or reversing the last undo, does. */
+export interface ChatRewindUndoPreview {
+  action: 'undo' | 'redo';
+  /** What happens to each path; null when no files change. */
+  fileChanges: ChatRewindFileChange[] | null;
+  notCovered: string[];
+  blocked: string[];
+  /** Pass back to confirm; required when files change. */
   stateToken: string | null;
 }
 

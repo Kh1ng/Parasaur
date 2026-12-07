@@ -20,7 +20,7 @@
 
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { chmodSync, existsSync, lstatSync, mkdirSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 import type { ChatRewindFileChange } from '@git-agent-harness/contracts';
 
@@ -31,6 +31,11 @@ export const CHECKPOINT_LIMITS = { turn: 50, rewind: 10 } as const;
 /** Most bytes one session's checkpoint store may hold; past it the oldest
  * turn checkpoints are dropped. */
 export const CHECKPOINT_STORE_BUDGET_BYTES = 512 * 1024 * 1024;
+
+function budgetBytes(): number {
+  const raw = Number.parseInt(process.env.PARASAUR_CHAT_CHECKPOINT_BUDGET_BYTES ?? '', 10);
+  return Number.isFinite(raw) && raw > 0 ? raw : CHECKPOINT_STORE_BUDGET_BYTES;
+}
 type CheckpointKind = keyof typeof CHECKPOINT_LIMITS;
 const GIT_TIMEOUT_MS = 120_000;
 /** Paths per `git add`: each batch saves the index, so an interrupted
@@ -66,7 +71,11 @@ export class CheckpointDamagedError extends Error {}
 
 /** A restore failed. `rolledBack` says whether the files are as they were. */
 export class CheckpointRestoreError extends Error {
-  constructor(readonly rolledBack: boolean, readonly safetyRef: string, cause: unknown) {
+  /** Paths that changed while the restore ran, by someone else: neither as
+   * the restore wrote them nor as they were saved. Left as they are. */
+  leftAsIs: string[] = [];
+
+  constructor(public rolledBack: boolean, readonly safetyRef: string, cause: unknown) {
     super(`Restore failed${rolledBack ? ' and was rolled back' : ''}: ${cause instanceof Error ? cause.message : String(cause)}`);
   }
 }
@@ -148,13 +157,28 @@ async function ensureStore(store: CheckpointStore): Promise<void> {
   const alternates = join(store.dir, 'objects', 'info', 'alternates');
   if (existsSync(alternates)) {
     // A store from before checkpoints were self-contained: copy what it
-    // borrows, then stop borrowing.
-    await git(store, ['repack', '-a', '-d', '-q']);
-    rmSync(alternates, { force: true });
+    // borrows, then stop borrowing. If the borrowed objects are already
+    // gone, its checkpoints cannot be restored: start a fresh store and
+    // remember that earlier turns were lost.
+    const repacked = await git(store, ['repack', '-a', '-d', '-q']).then(() => true, () => false);
+    if (repacked) {
+      rmSync(alternates, { force: true });
+    } else {
+      rmSync(store.dir, { recursive: true, force: true });
+      await ensureStore(store);
+      writeFileSync(join(store.dir, 'info', 'reset'), `${new Date().toISOString()}\n`);
+      return;
+    }
   }
   // Only this process writes the store, under the worktree lock, so a lock
   // file left by a killed git is stale.
   rmSync(join(store.dir, 'index.lock'), { force: true });
+}
+
+/** True when this session's checkpoint store was found damaged and was
+ * started again, so checkpoints from before that are gone. */
+export function checkpointStoreWasReset(store: CheckpointStore): boolean {
+  return existsSync(join(store.dir, 'info', 'reset'));
 }
 
 interface Manifest {
@@ -236,16 +260,34 @@ async function readManifest(store: CheckpointStore, ref: string): Promise<Manife
   }
 }
 
-/** Regular-file paths of a tree with the mode each should have on disk. */
-async function fileModes(store: CheckpointStore, tree: string, manifest: Manifest): Promise<Map<string, number>> {
-  const modes = new Map<string, number>();
+/** Every blob of a tree (files and symlinks) by path, with its object id. */
+async function treeBlobs(store: CheckpointStore, tree: string): Promise<Map<string, { kind: string; oid: string }>> {
+  const blobs = new Map<string, { kind: string; oid: string }>();
   for (const entry of nul(await git(store, ['ls-tree', '-r', '-z', tree]))) {
-    const kind = entry.slice(0, 6);
+    const [kind, type, oid] = entry.slice(0, entry.indexOf('\t')).split(' ');
+    if (type === 'blob') blobs.set(entry.slice(entry.indexOf('\t') + 1), { kind, oid });
+  }
+  return blobs;
+}
+
+/** Regular-file paths of a tree with the mode each should have on disk. */
+function fileModes(blobs: Map<string, { kind: string }>, manifest: Manifest): Map<string, number> {
+  const modes = new Map<string, number>();
+  for (const [path, { kind }] of blobs) {
     if (kind !== '100644' && kind !== '100755') continue;
-    const path = entry.slice(entry.indexOf('\t') + 1);
     modes.set(path, manifest.modes[path] ?? (kind === '100755' ? 0o755 : 0o644));
   }
   return modes;
+}
+
+/** The object id git would give a path's bytes on disk, or null when it is
+ * absent or a directory. */
+function diskBlob(store: CheckpointStore, path: string, algorithm: string): string | null {
+  const found = stat(store, path);
+  if (!found || found.isDirectory()) return null;
+  const full = join(store.worktree, path);
+  const bytes = found.isSymbolicLink() ? Buffer.from(readlinkSync(full)) : readFileSync(full);
+  return createHash(algorithm).update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
 }
 
 /** Fails unless every object `ref` needs is in the store. */
@@ -269,21 +311,24 @@ async function storeBytes(store: CheckpointStore): Promise<number> {
   return ((counts.size ?? 0) + (counts['size-pack'] ?? 0)) * 1024;
 }
 
-/** Keeps the per-kind count cap and the store's byte budget. The newest
- * turn checkpoint and the rewind checkpoints under their cap are kept. */
-async function retain(store: CheckpointStore, kind: CheckpointKind): Promise<void> {
-  const stale = (await refs(store, kind)).slice(CHECKPOINT_LIMITS[kind]);
-  for (const { ref } of stale) await git(store, ['update-ref', '-d', ref]);
+/** Keeps the per-kind count cap, never dropping a ref in `keep`. With
+ * `budget`, also keeps the store under its byte budget by dropping the
+ * oldest turn checkpoints (the newest always stays); safety checkpoints are
+ * never dropped for bytes. Never runs during a restore. */
+async function retain(store: CheckpointStore, kind: CheckpointKind, options: { keep?: Set<string>; budget?: boolean; signal?: AbortSignal } = {}): Promise<void> {
+  const { keep = new Set<string>(), signal } = options;
+  const stale = (await refs(store, kind)).filter(({ ref }) => !keep.has(ref)).slice(Math.max(0, CHECKPOINT_LIMITS[kind] - keep.size));
+  for (const { ref } of stale) await git(store, ['update-ref', '-d', ref], { signal });
   let collect = stale.length > 0;
-  for (let round = 0; round < 4 && await storeBytes(store) > CHECKPOINT_STORE_BUDGET_BYTES; round++) {
+  for (let round = 0; options.budget && round < 4 && await storeBytes(store) > budgetBytes(); round++) {
     const turns = await refs(store, 'turn');
     const oldest = turns.slice(Math.max(1, Math.ceil(turns.length / 2)));
-    for (const { ref } of oldest) await git(store, ['update-ref', '-d', ref]);
-    await git(store, ['gc', '--quiet', '--prune=now']);
+    for (const { ref } of oldest) await git(store, ['update-ref', '-d', ref], { signal });
+    await git(store, ['gc', '--quiet', '--prune=now'], { signal });
     collect = false;
     if (oldest.length === 0) break;
   }
-  if (collect) await git(store, ['gc', '--quiet', '--prune=now']).catch(() => undefined);
+  if (collect) await git(store, ['gc', '--quiet', '--prune=now'], { signal }).catch(() => undefined);
 }
 
 /** Brings the store's index and objects up to date while the session is
@@ -296,7 +341,7 @@ export async function warmCheckpointStore(store: CheckpointStore, signal?: Abort
 /** Records the worktree's state before user turn `turn`. Any checkpoint
  * for this turn number or a later one is removed first, so a turn whose
  * snapshot fails or is aborted has none. Caller holds the worktree lock. */
-export async function recordTurnCheckpoint(store: CheckpointStore, turn: number, signal?: AbortSignal): Promise<void> {
+export async function recordTurnCheckpoint(store: CheckpointStore, turn: number, signal?: AbortSignal, published?: () => void): Promise<void> {
   if (existsSync(join(store.dir, 'HEAD'))) {
     for (const { ref, n } of await refs(store, 'turn')) if (n >= turn) await git(store, ['update-ref', '-d', ref]);
   }
@@ -304,7 +349,10 @@ export async function recordTurnCheckpoint(store: CheckpointStore, turn: number,
   const id = await commit(store, tree, manifest, `gah chat checkpoint: before turn ${turn}`, signal);
   signal?.throwIfAborted();
   await git(store, ['update-ref', refName('turn', turn), id]);
-  await retain(store, 'turn');
+  published?.();
+  // Housekeeping only: the checkpoint already exists, so a failure or an
+  // abort here does not take it away.
+  await retain(store, 'turn', { budget: true, signal }).catch(() => undefined);
 }
 
 /** The checkpoint ref recorded before `turn`, or null when none exists. */
@@ -316,6 +364,7 @@ export async function turnCheckpoint(store: CheckpointStore, turn: number): Prom
 
 interface RestorePlan {
   targetTree: string;
+  targetBlobs: Map<string, { kind: string; oid: string }>;
   current: Snapshot;
   /** Target file modes; applied to every path the plan changes. */
   targetModes: Map<string, number>;
@@ -356,12 +405,12 @@ async function pathsInTheWay(store: CheckpointStore, created: string[]): Promise
 
 /** Everything a stale check must notice: the tree, modes, exclusions, and
  * each path in the way with its size, mode and change time. */
-function fingerprint(store: CheckpointStore, current: Snapshot, inTheWay: string[], blocked: string[]): string {
+function fingerprint(store: CheckpointStore, targetTree: string, current: Snapshot, inTheWay: string[], blocked: string[]): string {
   const obstructions = [...inTheWay, ...blocked].map((path) => {
     const found = stat(store, path);
     return [path, found?.size ?? null, found?.mtimeMs ?? null, found?.mode ?? null];
   });
-  return createHash('sha256').update(JSON.stringify([current.tree, current.modes, current.notCovered, obstructions])).digest('hex');
+  return createHash('sha256').update(JSON.stringify([targetTree, current.tree, current.modes, current.notCovered, obstructions])).digest('hex');
 }
 
 async function plan(store: CheckpointStore, targetRef: string): Promise<RestorePlan> {
@@ -370,7 +419,8 @@ async function plan(store: CheckpointStore, targetRef: string): Promise<RestoreP
   const current = await snapshot(store);
   const targetTree = (await git(store, ['rev-parse', `${targetRef}^{tree}`])).trim();
   const target = await readManifest(store, targetRef);
-  const targetModes = await fileModes(store, targetTree, target);
+  const targetBlobs = await treeBlobs(store, targetTree);
+  const targetModes = fileModes(targetBlobs, target);
   const entries = nul(await git(store, ['diff', '-z', '--no-renames', '--name-status', current.tree, targetTree]));
   const changes: ChatRewindFileChange[] = [];
   for (let index = 0; index + 1 < entries.length; index += 2) {
@@ -385,9 +435,9 @@ async function plan(store: CheckpointStore, targetRef: string): Promise<RestoreP
   changes.sort((a, b) => a.path.localeCompare(b.path));
   const { inTheWay, blocked } = await pathsInTheWay(store, changes.filter((change) => change.action === 'create').map((change) => change.path));
   return {
-    targetTree, current, targetModes, changes, inTheWay, blocked,
+    targetTree, targetBlobs, current, targetModes, changes, inTheWay, blocked,
     notCovered: [...new Set([...current.notCovered, ...target.notCovered])].sort(),
-    stateToken: fingerprint(store, current, inTheWay, blocked)
+    stateToken: fingerprint(store, targetTree, current, inTheWay, blocked)
   };
 }
 
@@ -413,12 +463,14 @@ export interface PreparedRestore {
 }
 
 /** Saves the worktree as a `rewind` checkpoint, including any path in the
- * way of the restore, ignored or not. Nothing in the worktree changes until
- * `apply`, so the caller can record the safety ref durably in between.
- * Refuses when the worktree no longer matches `expectedState`, when a path
- * in the way cannot be saved, or when either checkpoint lacks an object.
- * Caller holds the worktree lock throughout. */
-export async function prepareRestore(store: CheckpointStore, targetRef: string, expectedState?: string | null): Promise<PreparedRestore> {
+ * way of the restore, ignored or not; an identical existing one is reused.
+ * Nothing in the worktree changes until `apply`, so the caller can record
+ * the safety ref durably in between. Refuses when the worktree no longer
+ * matches `expectedState`, when a path in the way cannot be saved, or when
+ * either checkpoint lacks an object. The count cap never drops the target,
+ * the safety ref or a ref in `keep`, and no budget pass runs here. Caller
+ * holds the worktree lock throughout. */
+export async function prepareRestore(store: CheckpointStore, targetRef: string, expectedState?: string | null, keep: string[] = []): Promise<PreparedRestore> {
   const restore = await plan(store, targetRef);
   if (expectedState && restore.stateToken !== expectedState) throw new CheckpointStaleError('The files changed after the preview.');
   if (restore.blocked.length > 0) throw new CheckpointBlockedError(restore.blocked);
@@ -428,44 +480,63 @@ export async function prepareRestore(store: CheckpointStore, targetRef: string, 
     safetyTree = (await git(store, ['write-tree'])).trim();
   }
   const safety: Manifest = { modes: await unusualModes(store), notCovered: restore.current.notCovered };
-  const safetyRef = refName('rewind', Date.now());
-  await git(store, ['update-ref', safetyRef, await commit(store, safetyTree, safety, 'gah chat checkpoint: before rewind')]);
+  let safetyRef: string | null = null;
+  for (const { ref } of await refs(store, 'rewind')) {
+    const sameTree = (await git(store, ['rev-parse', `${ref}^{tree}`])).trim() === safetyTree;
+    if (sameTree && JSON.stringify(await readManifest(store, ref)) === JSON.stringify(safety)) { safetyRef = ref; break; }
+  }
+  const createdRef = safetyRef === null;
+  if (safetyRef === null) {
+    safetyRef = refName('rewind', Date.now());
+    await git(store, ['update-ref', safetyRef, await commit(store, safetyTree, safety, 'gah chat checkpoint: before rewind')]);
+  }
   await assertComplete(store, safetyRef);
-  await retain(store, 'rewind');
-  const safetyModes = await fileModes(store, safetyTree, safety);
+  await retain(store, 'rewind', { keep: new Set([...keep, safetyRef, targetRef]) });
+  const safetyBlobs = await treeBlobs(store, safetyTree);
+  const safetyModes = fileModes(safetyBlobs, safety);
+  const algorithm = (await git(store, ['rev-parse', '--show-object-format'])).trim() === 'sha256' ? 'sha256' : 'sha1';
   const touched = restore.changes.map((change) => change.path);
-  // Paths the restore creates that did not exist before (anything in the
-  // way was saved above). Rollback removes exactly these.
-  const saved = new Set(restore.inTheWay);
-  const created = restore.changes.filter((change) => change.action === 'create' && !saved.has(change.path)).map((change) => change.path);
+  const ref = safetyRef;
   return {
-    safetyRef,
+    safetyRef: ref,
     async apply() {
       try {
         // The index holds the safety tree and matches the worktree, so a
-        // two-tree switch touches only the paths that differ.
+        // two-tree switch touches only the paths that differ. Git refuses,
+        // changing nothing, if one of them changed since the snapshot.
         await git(store, ['read-tree', '-m', '-u', safetyTree, restore.targetTree]);
         setModes(store, touched, restore.targetModes);
       } catch (error) {
-        let rolledBack = false;
+        const failure = new CheckpointRestoreError(false, ref, error);
         try {
-          // Remove what the restore created first, before any original
-          // symlink comes back, and never through a symlinked parent.
-          for (const path of created) {
-            if (!insideWorktree(store, path)) continue;
-            const found = stat(store, path);
-            if (found && !found.isDirectory()) unlinkSync(join(store.worktree, path));
+          // Undo only what the restore wrote: a path whose bytes are exactly
+          // the target's. A path still as saved was not touched; anything
+          // else changed meanwhile and is left as it is.
+          const created: string[] = [];
+          const rewritten: string[] = [];
+          for (const path of touched) {
+            const disk = diskBlob(store, path, algorithm);
+            const saved = safetyBlobs.get(path)?.oid ?? null;
+            const target = restore.targetBlobs.get(path)?.oid ?? null;
+            if (disk === saved) continue;
+            if (disk === target) (saved === null ? created : rewritten).push(path);
+            else failure.leftAsIs.push(path);
           }
-          // Then put back only what differs from the safety tree; git does
-          // not write through symlinked leading paths.
+          // Remove created paths before any original symlink comes back,
+          // without following links and never through a symlinked parent.
+          for (const path of created) {
+            if (insideWorktree(store, path) && !stat(store, path)?.isDirectory()) unlinkSync(join(store.worktree, path));
+          }
           await git(store, ['read-tree', safetyTree]);
-          await git(store, ['update-index', '-q', '--refresh']).catch(() => undefined);
-          const differ = nul(await git(store, ['diff-files', '--name-only', '-z']));
-          if (differ.length > 0) await git(store, ['checkout-index', '-f', '-z', '--stdin'], { input: differ.join('\0') });
-          setModes(store, new Set([...differ, ...touched]), safetyModes);
-          rolledBack = true;
+          if (rewritten.length > 0) await git(store, ['checkout-index', '-f', '-z', '--stdin'], { input: rewritten.join('\0') });
+          // Modes the restore set on paths whose content it left alone.
+          const modeOnly = touched.filter((path) => !rewritten.includes(path) && !failure.leftAsIs.includes(path)
+            && (stat(store, path)?.mode ?? 0) % 0o10000 === restore.targetModes.get(path));
+          setModes(store, [...rewritten, ...modeOnly], safetyModes);
+          failure.rolledBack = true;
+          if (createdRef) await git(store, ['update-ref', '-d', ref]).catch(() => undefined);
         } catch { /* the safety ref still holds everything */ }
-        throw new CheckpointRestoreError(rolledBack, safetyRef, error);
+        throw failure;
       }
     }
   };

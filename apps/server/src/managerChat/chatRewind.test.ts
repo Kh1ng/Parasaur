@@ -17,11 +17,12 @@ import { resolveAdapter } from './registry.js';
 import {
   archiveChatSession,
   createChatSession,
+  getSessionView,
   sendManagerChatMessage,
   setChatSessionStoreOptions,
   setSessionLogOptions
 } from './ManagerChatManager.js';
-import { ChatRewindError, previewChatRewind, rewindChatSession, undoChatRewind } from './chatRewind.js';
+import { ChatRewindError, previewChatRewind, previewChatUndo, rewindChatSession, undoChatRewind } from './chatRewind.js';
 import { checkpointDir } from './chatSessions.js';
 import { appendEvents, foldSession, readLog, seedOpeningMessage } from './sessionLog.js';
 import { withWorktreeLock } from './chatCheckpoints.js';
@@ -109,6 +110,9 @@ function withSession(run: (env: Env) => Promise<void>): () => Promise<void> {
 
 const code = (expected: string) => (error: unknown) => error instanceof ChatRewindError && error.code === expected;
 const kept = (env: Env) => readFileSync(join(env.worktree, 'kept.txt'), 'utf8');
+/** An undo (or redo) as the dialog does it: preview, then confirm its token. */
+const undoWithPreview = async (env: Env, action: 'undo' | 'redo' = 'undo') =>
+  undoChatRewind(profile, env.session.id, action, (await previewChatUndo(profile, env.session.id, action)).stateToken);
 /** A files rewind as the dialog does it: preview, then confirm its token. */
 const rewindFiles = async (env: Env, turn: number) =>
   rewindChatSession(profile, env.session.id, turn, true, (await previewChatRewind(profile, env.session.id, turn)).stateToken);
@@ -118,7 +122,7 @@ test('a rewind and its undo are refused while a turn runs', { timeout: 30_000 },
   const running = await env.startTurn('second');
   await assert.rejects(rewindChatSession(profile, env.session.id, 1, true, 'a'.repeat(64)), code('chat_rewind_busy'));
   await assert.rejects(previewChatRewind(profile, env.session.id, 1), code('chat_rewind_busy'));
-  await assert.rejects(undoChatRewind(profile, env.session.id), code('chat_rewind_busy'));
+  await assert.rejects(undoChatRewind(profile, env.session.id, 'undo', null), code('chat_rewind_busy'));
   await running.finish();
   assert.deepEqual(env.userTexts(), ['first', 'second']);
 }));
@@ -141,10 +145,10 @@ test('a files rewind restores the checkpoint, keeps the log append-only, and can
   assert.deepEqual(raw.slice(0, before.length), before, 'the rewind only appends');
   assert.equal(raw.filter((event) => event.type === 'assistant/message').length, 2, 'usage of the hidden turn stays in the log');
 
-  assert.deepEqual(await undoChatRewind(profile, env.session.id), { filesRestored: true });
+  assert.deepEqual(await undoWithPreview(env), { filesRestored: true });
   assert.equal(kept(env), 'second\n');
   assert.deepEqual(env.userTexts(), ['first', 'second']);
-  await assert.rejects(undoChatRewind(profile, env.session.id), code('chat_rewind_nothing_to_undo'));
+  await assert.rejects(undoChatRewind(profile, env.session.id, 'undo', null), code('chat_rewind_nothing_to_undo'));
 }));
 
 test('sending a message after a rewind ends the undo, and turn and sequence numbers keep increasing', { timeout: 30_000 }, withSession(async (env) => {
@@ -153,7 +157,7 @@ test('sending a message after a rewind ends the undo, and turn and sequence numb
   const highest = Math.max(...readLog(profile, { stateDir: env.stateDir, sessionId: env.session.id }).map((event) => event.seq));
   await rewindChatSession(profile, env.session.id, 2, false, null);
   await env.turn('second, edited');
-  await assert.rejects(undoChatRewind(profile, env.session.id), code('chat_rewind_nothing_to_undo'));
+  await assert.rejects(undoChatRewind(profile, env.session.id, 'undo', null), code('chat_rewind_nothing_to_undo'));
   assert.deepEqual(env.userTexts(), ['first', 'second, edited']);
   const events = readLog(profile, { stateDir: env.stateDir, sessionId: env.session.id });
   const replacement = events.find((event) => event.type === 'user/message' && event.text === 'second, edited')!;
@@ -186,7 +190,7 @@ test('a file ignored after the checkpoint survives a files rewind and its undo',
   writeFileSync(join(env.worktree, '.env.local'), 'NEW=real-secret\n');
   await rewindFiles(env, 1);
   assert.equal(readFileSync(join(env.worktree, '.env.local'), 'utf8'), 'OLD=1\n');
-  await undoChatRewind(profile, env.session.id);
+  await undoWithPreview(env);
   assert.equal(readFileSync(join(env.worktree, '.env.local'), 'utf8'), 'NEW=real-secret\n');
 }));
 
@@ -204,7 +208,7 @@ test('a files rewind that fails part way changes neither the files nor the conve
   assert.equal(kept(env), 'first\n', 'the path restored before the failure was rolled back');
   assert.equal(readFileSync(join(env.worktree, 'zz', 'locked.txt'), 'utf8'), 'z2\n');
   assert.deepEqual(env.userTexts(), ['first']);
-  await assert.rejects(undoChatRewind(profile, env.session.id), code('chat_rewind_nothing_to_undo'), 'the cancelled rewind is not undoable');
+  await assert.rejects(undoChatRewind(profile, env.session.id, 'undo', null), code('chat_rewind_nothing_to_undo'), 'the cancelled rewind is not undoable');
 }));
 
 test('the opening message of a seeded chat cannot be rewound to', { timeout: 30_000 }, withSession(async (env) => {
@@ -249,7 +253,9 @@ test('the rewind routes validate input and return stable codes', { timeout: 30_0
     const { stateToken } = await (await fetch(`${base}?profile=${profile}&sessionId=${sessionId}&turn=2`)).json() as { stateToken: string };
     const rewound = await post('', { profile, sessionId, turn: 2, files: true, stateToken });
     assert.equal(rewound.status, 200);
-    assert.equal((await post('/undo', { profile, sessionId })).status, 200);
+    assert.equal((await post('/undo', { profile, sessionId })).status, 409, 'an undo that changes files needs its preview token');
+    const undoPreview = await (await fetch(`${base}/undo?profile=${profile}&sessionId=${sessionId}`)).json() as { stateToken: string };
+    assert.equal((await post('/undo', { profile, sessionId, stateToken: undoPreview.stateToken })).status, 200);
     const again = await post('/undo', { profile, sessionId });
     assert.equal(again.status, 409);
     assert.equal((await again.json() as { error: string }).error, 'chat_rewind_nothing_to_undo');
@@ -266,13 +272,13 @@ test('an undo whose log write fails leaves files and transcript consistent', { t
   const log = join(env.stateDir, `project-${profile}`, `session-${env.session.id}`, 'session.jsonl');
   chmodSync(log, 0o444);
   try {
-    await assert.rejects(undoChatRewind(profile, env.session.id));
+    await assert.rejects(undoWithPreview(env));
   } finally {
     chmodSync(log, 0o644);
   }
   assert.equal(kept(env), 'first\n', 'files stay rewound because the transcript does');
   assert.deepEqual(env.userTexts(), ['first']);
-  await undoChatRewind(profile, env.session.id);
+  await undoWithPreview(env);
   assert.equal(kept(env), 'second\n');
   assert.deepEqual(env.userTexts(), ['first', 'second']);
 }));
@@ -323,4 +329,44 @@ test('observed skills ignore turns hidden by a rewind', { timeout: 30_000 }, wit
     server.closeAllConnections();
     await new Promise<void>((done) => server.close(() => done()));
   }
+}));
+
+test('undo previews what it replaces, can itself be reversed, and its controls come from the session view', { timeout: 30_000 }, withSession(async (env) => {
+  await env.turn('first');
+  await env.turn('second');
+  await rewindFiles(env, 2);
+  writeFileSync(join(env.worktree, 'kept.txt'), 'hand edit after the rewind\n');
+  assert.deepEqual(getSessionView(profile, env.session.id).rewind, { undo: true, redo: false });
+
+  const preview = await previewChatUndo(profile, env.session.id, 'undo');
+  assert.deepEqual(preview.fileChanges, [{ action: 'replace', path: 'kept.txt' }]);
+  await assert.rejects(undoChatRewind(profile, env.session.id, 'undo', null), code('chat_rewind_stale'), 'an undo that changes files needs its preview');
+  await undoChatRewind(profile, env.session.id, 'undo', preview.stateToken);
+  assert.equal(kept(env), 'second\n');
+  assert.deepEqual(env.userTexts(), ['first', 'second']);
+  assert.deepEqual(getSessionView(profile, env.session.id).rewind, { undo: false, redo: true });
+
+  await undoWithPreview(env, 'redo');
+  assert.equal(kept(env), 'hand edit after the rewind\n', 'the edit the undo replaced is back');
+  assert.deepEqual(env.userTexts(), ['first']);
+  assert.deepEqual(getSessionView(profile, env.session.id).rewind, { undo: true, redo: false });
+}));
+
+test('failed undo attempts never evict the files from before the rewind', { timeout: 60_000, skip: process.getuid?.() === 0 && 'root ignores file permissions' }, withSession(async (env) => {
+  await env.turn('first');
+  await env.turn('second');
+  await rewindFiles(env, 2);
+  const log = join(env.stateDir, `project-${profile}`, `session-${env.session.id}`, 'session.jsonl');
+  for (let attempt = 0; attempt < 11; attempt++) {
+    writeFileSync(join(env.worktree, 'kept.txt'), `attempt ${attempt}\n`);
+    const { stateToken } = await previewChatUndo(profile, env.session.id, 'undo');
+    chmodSync(log, 0o444);
+    try {
+      await assert.rejects(undoChatRewind(profile, env.session.id, 'undo', stateToken));
+    } finally {
+      chmodSync(log, 0o644);
+    }
+  }
+  await undoWithPreview(env);
+  assert.equal(kept(env), 'second\n');
 }));

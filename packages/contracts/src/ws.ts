@@ -386,6 +386,8 @@ export type ServerMessage =
       streaming: ChatSessionView['streaming'];
       /** Actionable permission still blocking the live turn, if any. */
       permission: ChatSessionView['permission'];
+      /** Undo and redo availability for the last rewind; absent from older servers. */
+      rewind?: ChatSessionView['rewind'];
     }
   | {
       /** Signals clients to reload one profile after its active turn ends. */

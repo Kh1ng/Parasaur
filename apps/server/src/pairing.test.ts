@@ -148,6 +148,7 @@ test('real HTTP/WS pairing confirms access, rejects CSRF and owner exports, and 
       ['POST', '/api/manager-chat/reclaim', { profile: 'paired-test', dryRun: false }],
       ['POST', '/api/manager-chat/sessions/rewind', { profile: 'paired-test', sessionId: 'abc123', turn: 1, files: true }],
       ['POST', '/api/manager-chat/sessions/rewind/undo', { profile: 'paired-test', sessionId: 'abc123' }],
+      ['POST', '/api/manager-chat/sessions/rewind/redo', { profile: 'paired-test', sessionId: 'abc123' }],
       ['POST', '/api/skills', { id: 'paired-skill', version: '1.0.0', content: '# Unsafe edit' }],
       ['DELETE', '/api/skills/gah-manager', {}],
       ['POST', '/api/admin/update', {}],
@@ -159,6 +160,10 @@ test('real HTTP/WS pairing confirms access, rejects CSRF and owner exports, and 
     }
     const rewindPreview = await fetch(base + '/api/manager-chat/sessions/rewind?profile=paired-test&sessionId=abc123&turn=1', { headers: paired });
     assert.equal(rewindPreview.status, 403, 'Paired devices cannot preview a files rewind either');
+    for (const action of ['undo', 'redo']) {
+      const undoPreview = await fetch(base + `/api/manager-chat/sessions/rewind/${action}?profile=paired-test&sessionId=abc123`, { headers: paired });
+      assert.equal(undoPreview.status, 403, `Paired devices cannot preview a ${action}`);
+    }
     assert.equal(JSON.stringify(registry.getNodes()), originalRegistry, 'Paired requests cannot add, revoke, or change worker credentials');
     assert.equal(readFileSync(process.env.PARASAUR_GATEWAY_SETTINGS_PATH, 'utf8'), gatewaySettings, 'Paired requests cannot redirect the retained gateway key');
     const switchHarness = await post('/api/manager-chat/backend', { profile: 'paired-test', backendId: 'codex' }, paired);

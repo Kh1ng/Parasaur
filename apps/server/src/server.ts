@@ -134,7 +134,7 @@ import {
   startSeededChat,
   enqueueManagerWake as enqueueManagerChatWake
 } from './managerChat/ManagerChatManager.js';
-import { ChatRewindError, previewChatRewind, rewindChatSession, undoChatRewind } from './managerChat/chatRewind.js';
+import { ChatRewindError, previewChatRewind, previewChatUndo, rewindChatSession, undoChatRewind } from './managerChat/chatRewind.js';
 import { withWorktreeLock } from './managerChat/chatCheckpoints.js';
 import { PreviewTargetRefusedError } from './managerChat/previewProxy.js';
 import { reclaimChatSessions } from './managerChat/chatMaintenance.js';
@@ -790,7 +790,7 @@ export function createServer(
   app.post([
     '/api/dispatch', '/api/git/suggest', '/api/git/pr', '/api/loop/start',
     '/api/manager-chat/sessions', '/api/manager-chat/sessions/archive', '/api/manager-chat/sessions/restore',
-    '/api/manager-chat/sessions/rewind', '/api/manager-chat/sessions/rewind/undo',
+    '/api/manager-chat/sessions/rewind', '/api/manager-chat/sessions/rewind/undo', '/api/manager-chat/sessions/rewind/redo',
     '/api/manager-chat/issues/start', '/api/manager-chat/prs/start'
   ], processLimiter);
   // Preview, skill-binding and session metadata edits (rename, backend or
@@ -2546,11 +2546,23 @@ export function createServer(
     }
     try { res.json(await rewindChatSession(profile, sessionId, turn, req.body.files, req.body.files ? stateToken : null)); } catch (error) { rewindFailure(res, error); }
   });
-  app.post('/api/manager-chat/sessions/rewind/undo', requireOwner, async (req, res) => {
-    const { profile, sessionId } = rewindTarget(req.body);
-    if (!sessionId) return void res.status(400).json({ error: 'invalid_request', message: 'sessionId is required.' });
-    try { res.json(await undoChatRewind(profile, sessionId)); } catch (error) { rewindFailure(res, error); }
-  });
+  // Undo the last rewind, or reverse the last undo (redo). The GET says what
+  // changes in the files; the POST needs its token when files change.
+  for (const action of ['undo', 'redo'] as const) {
+    app.get(`/api/manager-chat/sessions/rewind/${action}`, processLimiter, requireOwner, async (req, res) => {
+      const { profile, sessionId } = rewindTarget(req.query as Record<string, unknown>);
+      if (!sessionId) return void res.status(400).json({ error: 'invalid_request', message: 'sessionId is required.' });
+      try { res.json(await previewChatUndo(profile, sessionId, action)); } catch (error) { rewindFailure(res, error); }
+    });
+    app.post(`/api/manager-chat/sessions/rewind/${action}`, requireOwner, async (req, res) => {
+      const { profile, sessionId } = rewindTarget(req.body);
+      const stateToken = req.body?.stateToken;
+      if (!sessionId || (stateToken !== undefined && stateToken !== null && (typeof stateToken !== 'string' || !/^[0-9a-f]{64}$/.test(stateToken)))) {
+        return void res.status(400).json({ error: 'invalid_request', message: 'sessionId is required, and stateToken must come from the preview.' });
+      }
+      try { res.json(await undoChatRewind(profile, sessionId, action, stateToken ?? null)); } catch (error) { rewindFailure(res, error); }
+    });
+  }
 
   // Issue → chat (issue-to-workflow): open issues for the project's repo,
   // and grab one into a chat -- branch for it, mark in progress, seed the

@@ -111,20 +111,44 @@ export function visibleEvents(events: ChatSessionEvent[]): ChatSessionEvent[] {
   return visible;
 }
 
-/** The rewind an undo would reverse: the latest one still in force, as long
- * as no turn has started since. */
-export function undoableRewind(events: ChatSessionEvent[]): Extract<ChatSessionEvent, { type: 'session/rewind' }> | null {
-  let depth = 0;
-  for (let index = events.length - 1; index >= 0; index--) {
-    const event = events[index];
-    if (event.type === 'turn/start' && depth === 0) return null;
-    if (event.type === 'session/rewind-undone') depth++;
-    else if (event.type === 'session/rewind') {
-      if (depth === 0) return event;
-      depth--;
+type Rewind = Extract<ChatSessionEvent, { type: 'session/rewind' }>;
+type RewindUndone = Extract<ChatSessionEvent, { type: 'session/rewind-undone' }>;
+
+/** Where a session's rewinds stand. `inForce` are the rewinds not undone;
+ * `undo` is the latest of them if no turn started since; `redo` is the last
+ * undo if nothing came after it, with the rewind it cancelled. */
+export function rewindState(events: ChatSessionEvent[]): {
+  inForce: Rewind[];
+  undo: Rewind | null;
+  redo: { undone: RewindUndone; rewind: Rewind } | null;
+} {
+  const inForce: Rewind[] = [];
+  let sealed = 0;
+  let last: { undone: RewindUndone; rewind: Rewind } | Rewind | null = null;
+  for (const event of events) {
+    if (event.type === 'turn/start') {
+      sealed = inForce.length;
+      last = null;
+    } else if (event.type === 'session/rewind') {
+      inForce.push(event);
+      last = event;
+    } else if (event.type === 'session/rewind-undone') {
+      const rewind = inForce.pop();
+      sealed = Math.min(sealed, inForce.length);
+      last = rewind ? { undone: event, rewind } : null;
     }
   }
-  return null;
+  const redo = last && 'undone' in last && (last.rewind.filesRef === null || !!last.undone.filesRef) ? last : null;
+  return { inForce, undo: inForce.length > sealed ? inForce[inForce.length - 1] : null, redo };
+}
+
+/** Safety checkpoints that an undo or redo may still need. */
+export function checkpointsInUse(events: ChatSessionEvent[]): string[] {
+  const state = rewindState(events);
+  return [
+    ...state.inForce.map((rewind) => rewind.filesRef),
+    state.redo?.undone.filesRef ?? null
+  ].filter((ref): ref is string => !!ref);
 }
 
 /** Opens a new session's log with `text` as its first, already-answered user
@@ -481,7 +505,8 @@ export function foldSession(
     streaming = { turn: openTurn, partialText };
   }
 
-  return { profile, cursor, turns, streaming, permission };
+  const rewind = rewindState(raw);
+  return { profile, cursor, turns, streaming, permission, rewind: { undo: rewind.undo !== null, redo: rewind.redo !== null } };
 }
 
 function permissionDecisionText(event: Extract<ChatSessionEvent, { type: 'permission/decision' }>): string {

@@ -10,6 +10,7 @@ import {
   CheckpointRestoreError,
   CheckpointStaleError,
   checkpointGit,
+  checkpointStoreWasReset,
   prepareRestore,
   previewRestore,
   recordTurnCheckpoint,
@@ -161,9 +162,8 @@ test('a restore that fails part way is rolled back', { skip: process.getuid?.() 
     assert.equal(read(join(worktree, 'a.txt')), 'a2\n', 'the path restored before the failure is put back');
     assert.equal(read(join(worktree, 'zz', 'locked.txt')), 'z2\n');
     assert.equal(read(join(worktree, 'b.txt')), 'b2\n');
-    // The safety checkpoint stays usable.
-    await restore(store, prepared.safetyRef);
-    assert.equal(read(join(worktree, 'a.txt')), 'a2\n');
+    // Rolled back, so nothing needs the safety checkpoint any more.
+    assert.throws(() => git(worktree, '--git-dir', store.dir, 'rev-parse', '--verify', prepared.safetyRef));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -321,6 +321,128 @@ test('git stdin errors reject the call instead of crashing the process', async (
     assert.deepEqual(crashes, []);
   } finally {
     process.off('uncaughtException', onCrash);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('when git refuses the restore, rollback leaves edits made meanwhile alone', async () => {
+  const { root, worktree, store } = fixture();
+  try {
+    writeFileSync(join(worktree, 'new.txt'), 'checkpoint\n');
+    await recordTurnCheckpoint(store, 1);
+    const ref = (await turnCheckpoint(store, 1))!;
+    writeFileSync(join(worktree, 'kept.txt'), 'agent\n');
+    rmSync(join(worktree, 'new.txt'));
+    const prepared = await prepareRestore(store, ref);
+    // Saved by the user after the safety snapshot, before the restore.
+    await new Promise((settle) => setTimeout(settle, 20));
+    writeFileSync(join(worktree, 'kept.txt'), 'user edit on a restored path\n');
+    writeFileSync(join(worktree, 'gone.txt'), 'user edit elsewhere\n');
+    writeFileSync(join(worktree, 'new.txt'), 'user created\n');
+    await assert.rejects(prepared.apply(), (error: unknown) => error instanceof CheckpointRestoreError && error.rolledBack);
+    assert.equal(read(join(worktree, 'kept.txt')), 'user edit on a restored path\n');
+    assert.equal(read(join(worktree, 'gone.txt')), 'user edit elsewhere\n');
+    assert.equal(read(join(worktree, 'new.txt')), 'user created\n');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a partial restore reverts only what it wrote', { skip: process.getuid?.() === 0 && 'root ignores directory permissions' }, async () => {
+  const { root, worktree, store } = fixture();
+  try {
+    mkdirSync(join(worktree, 'zz'));
+    writeFileSync(join(worktree, 'zz', 'locked.txt'), 'z1\n');
+    await recordTurnCheckpoint(store, 1);
+    const ref = (await turnCheckpoint(store, 1))!;
+    writeFileSync(join(worktree, 'kept.txt'), 'agent\n');
+    writeFileSync(join(worktree, 'zz', 'locked.txt'), 'z2\n');
+    const prepared = await prepareRestore(store, ref);
+    writeFileSync(join(worktree, 'gone.txt'), 'edited meanwhile\n');
+    chmodSync(join(worktree, 'zz'), 0o555);
+    try {
+      await assert.rejects(prepared.apply(), (error: unknown) => error instanceof CheckpointRestoreError && error.rolledBack);
+    } finally {
+      chmodSync(join(worktree, 'zz'), 0o755);
+    }
+    assert.equal(read(join(worktree, 'kept.txt')), 'agent\n', 'the path the restore wrote is reverted');
+    assert.equal(read(join(worktree, 'gone.txt')), 'edited meanwhile\n', 'a path the restore never wrote keeps its edit');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('safety checkpoints an undo still needs are never evicted, and identical retries reuse one', async () => {
+  const { root, worktree, store } = fixture();
+  try {
+    await recordTurnCheckpoint(store, 1);
+    const ref = (await turnCheckpoint(store, 1))!;
+    writeFileSync(join(worktree, 'kept.txt'), 'before the rewind\n');
+    const first = await prepareRestore(store, ref);
+    const retry = await prepareRestore(store, ref, null, [first.safetyRef]);
+    assert.equal(retry.safetyRef, first.safetyRef, 'the same state reuses its safety checkpoint');
+    for (let attempt = 0; attempt < 12; attempt++) {
+      writeFileSync(join(worktree, 'kept.txt'), `attempt ${attempt}\n`);
+      await prepareRestore(store, ref, null, [first.safetyRef]);
+    }
+    await restore(store, first.safetyRef);
+    assert.equal(read(join(worktree, 'kept.txt')), 'before the rewind\n');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the byte budget never prunes the checkpoint being restored', async () => {
+  const { root, worktree, store } = fixture();
+  const saved = process.env.PARASAUR_CHAT_CHECKPOINT_BUDGET_BYTES;
+  try {
+    writeFileSync(join(worktree, 'kept.txt'), 'turn one\n');
+    await recordTurnCheckpoint(store, 1);
+    writeFileSync(join(worktree, 'kept.txt'), 'turn two\n');
+    await recordTurnCheckpoint(store, 2);
+    const ref = (await turnCheckpoint(store, 1))!;
+    writeFileSync(join(worktree, 'kept.txt'), 'now\n');
+    process.env.PARASAUR_CHAT_CHECKPOINT_BUDGET_BYTES = '1';
+    await restore(store, ref);
+    assert.equal(read(join(worktree, 'kept.txt')), 'turn one\n');
+  } finally {
+    if (saved === undefined) delete process.env.PARASAUR_CHAT_CHECKPOINT_BUDGET_BYTES;
+    else process.env.PARASAUR_CHAT_CHECKPOINT_BUDGET_BYTES = saved;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a preview token only confirms the target it was made for', async () => {
+  const { root, worktree, store } = fixture();
+  try {
+    await recordTurnCheckpoint(store, 1);
+    writeFileSync(join(worktree, 'kept.txt'), 'two\n');
+    await recordTurnCheckpoint(store, 2);
+    writeFileSync(join(worktree, 'kept.txt'), 'now\n');
+    const { stateToken } = await previewRestore(store, (await turnCheckpoint(store, 2))!);
+    await assert.rejects(prepareRestore(store, (await turnCheckpoint(store, 1))!, stateToken), CheckpointStaleError);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a store that already lost borrowed objects is reset instead of failing every turn', async () => {
+  const { root, worktree, store } = fixture();
+  try {
+    await recordTurnCheckpoint(store, 1);
+    // What a store from the borrowing build looks like after the user's gc:
+    // an alternates file and a checkpoint whose objects are gone.
+    const objects = join(store.dir, 'objects');
+    const blob = git(worktree, '--git-dir', store.dir, 'rev-parse', `${(await turnCheckpoint(store, 1))!}:kept.txt`);
+    rmSync(join(objects, blob.slice(0, 2), blob.slice(2)));
+    mkdirSync(join(root, 'empty-objects'));
+    writeFileSync(join(objects, 'info', 'alternates'), `${join(root, 'empty-objects')}\n`);
+
+    await recordTurnCheckpoint(store, 2);
+    assert.equal(await turnCheckpoint(store, 1), null);
+    assert.ok(await turnCheckpoint(store, 2));
+    assert.equal(checkpointStoreWasReset(store), true);
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
