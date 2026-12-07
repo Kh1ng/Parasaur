@@ -2,7 +2,6 @@ use crate::backend_kind::BackendKind;
 use crate::ledger::{AttemptRecord, LedgerUsage};
 use crate::routing::RouteDecision;
 use time::format_description::well_known::Rfc3339;
-use time::OffsetDateTime;
 
 // agy-main/agy-second are legacy instance strings, not kinds (see
 // backend_kind.rs); fold them locally before dispatching on the kind.
@@ -200,11 +199,7 @@ pub(crate) fn normalize_attempt_usage(
     }
     if backend_kind_of(attribution.backend) == Some(BackendKind::Agy) && usage.observed_at.is_none()
     {
-        usage.observed_at = Some(
-            OffsetDateTime::now_utc()
-                .format(&Rfc3339)
-                .unwrap_or_default(),
-        );
+        usage.observed_at = Some(crate::clock::now_utc().format(&Rfc3339).unwrap_or_default());
     }
     if launched && usage.requests_count.is_none() {
         usage.requests_count = Some(1);

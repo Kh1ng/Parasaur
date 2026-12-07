@@ -5,6 +5,7 @@ import { coordinatorTokenMatches, isLocalAddress, isTrustedLocalRequest, sameOri
 import { deviceCookie, type DeviceAccess } from './deviceAccess.js';
 import { GITLAB_IDENTITY_HEADER, type GitLabIdentity, type GitLabSession } from './integrations/gitlab/identity.js';
 import type { PermissionActor } from './managerChat/permissionPolicy.js';
+import type { ChatAttachmentPrincipal } from './managerChat/chatAttachments.js';
 
 const compatibilityClients = new WeakSet<WebSocket>();
 const compatibilityWarnings = new WeakSet<WebSocket>();
@@ -23,6 +24,17 @@ export function webSocketPrincipal(ws: WebSocket): PermissionActor {
   if (device) return { kind: 'device', id: device.id };
   if (compatibilityClients.has(ws)) return { kind: 'device', id: 'trusted-lan' };
   return { kind: 'owner' };
+}
+
+/** The principal a chat attachment action acts as. A GitLab identity
+ * session is registered as its mapped paired controller (deviceClients),
+ * so it is bound to that id like a device, never the owner. `null` when
+ * the socket's access was revoked -- callers fail closed on that. */
+export function webSocketAttachmentPrincipal(ws: WebSocket): ChatAttachmentPrincipal | null {
+  if (!webSocketAccessValid(ws)) return null;
+  if (compatibilityClients.has(ws)) return { kind: 'credentialless' };
+  const device = deviceClients.get(ws);
+  return device ? { kind: 'device', id: device.id } : { kind: 'owner' };
 }
 
 /** Approval alerts follow the same live delegation as HTTP review actions. */

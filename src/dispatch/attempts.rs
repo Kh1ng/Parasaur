@@ -269,7 +269,12 @@ pub(super) fn external_env_vars_for_work_item(
     let Some(work_id) = work_id else {
         return Vec::new();
     };
-    let Ok(entries) = ledger::read_entries(cfg) else {
+    // Without declared scopes the filter below keeps every variable, so the
+    // ledger cannot change the result.
+    if profile.external_credential_scopes.is_empty() {
+        return env_path.map(runner::load_env_file).unwrap_or_default();
+    }
+    let Ok(entries) = ledger::read_external_approval_entries(cfg) else {
         return Vec::new();
     };
     let allowed = ledger::active_external_approval_env_vars_from_entries(

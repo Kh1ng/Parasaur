@@ -32,6 +32,8 @@ export type ChatSessionEvent =
   | ChatHandoff
   | ChatSkillsApplied
   | ChatSessionSettled
+  | ChatSessionRewind
+  | ChatSessionRewindUndone
   | ChatCompactionStart
   | ChatCompactionSummary
   | ChatCompactionEnd;
@@ -61,6 +63,40 @@ export interface ChatTurnEnd {
 
 export type ChatUserMessageSource = 'prompt' | 'inject' | 'steer';
 
+/**
+ * One file attached to a chat message. The bytes live in the chat session's
+ * own storage on the node that runs the chat (see the server's
+ * chatAttachments.ts); the descriptor travels with the message so every
+ * surface (transcript, history reload, replay) can show the attachment
+ * again. `kind` decides the ACP content block: `image` (PNG, JPEG, GIF or
+ * WebP by magic bytes) rides an image block, `file` (UTF-8 text) an
+ * embedded text resource. No node-local path is ever part of delivery.
+ */
+/** Backends that receive attachments (over ACP, as content blocks). Every
+ * other backend refuses a send with attachments and the composer says so;
+ * headless backends (Vibe, AGY, OpenHands) have no content channel yet. */
+export const CHAT_ATTACHMENT_BACKENDS: readonly string[] = ['claude', 'codex'];
+
+/** The stable refusal for a send with attachments to another backend. */
+export function chatAttachmentsUnsupportedMessage(backend: string): string {
+  return `Attachments are not supported on the ${backend} backend yet. Switch this chat to Claude or Codex, or remove the files.`;
+}
+
+export interface ChatAttachment {
+  /** Server-assigned id, unique within the session's attachment store. */
+  id: string;
+  /** Original file name (validated: no path components, no control chars). */
+  name: string;
+  mimeType: string | null;
+  /** Stored size in bytes. */
+  size: number;
+  kind: 'image' | 'file';
+  /** History rendering only: the stored bytes are gone (reclaimed), so the
+   * chip shows as unavailable instead of as a usable file. Absent = the
+   * bytes were readable when the descriptor was served. */
+  unavailable?: boolean;
+}
+
 /** A user-role message: a turn prompt, injected context, or mid-turn steer. */
 export interface ChatUserMessage {
   type: 'user/message';
@@ -69,11 +105,17 @@ export interface ChatUserMessage {
   text: string;
   source: ChatUserMessageSource;
   timestamp: number;
+  /** Files attached to this prompt (absent = none). Only meaningful on
+   * source: 'prompt' events; carried into the folded transcript. */
+  attachments?: ChatAttachment[];
   /** #961: provenance for injected context -- the policy and budget in force
    * when this context was injected, plus whether the budget truncated it.
    * Only present on source: 'inject' events. */
   policy?: { budgetChars?: number; tiers?: string[] };
   truncated?: boolean;
+  /** The opening message of a PR, issue or planning chat. A rewind cannot
+   * return to it, because the chat would lose its context. */
+  seed?: true;
 }
 
 /** Raw assistant stream chunk -- token-level replay/typing fidelity. */
@@ -274,6 +316,26 @@ export interface ChatSessionSettled {
   timestamp: number;
 }
 
+/** Rewind: hides every earlier event of turn `fromTurn` and later from the
+ * transcript and the model history. The events stay in the log, so usage
+ * totals keep them and the rewind can be undone. Turn and seq numbers keep
+ * increasing after it. */
+export interface ChatSessionRewind {
+  type: 'session/rewind';
+  seq: number;
+  turn: 0;
+  fromTurn: number;
+  timestamp: number;
+}
+
+/** Cancels the latest rewind still in force (undo). */
+export interface ChatSessionRewindUndone {
+  type: 'session/rewind-undone';
+  seq: number;
+  turn: 0;
+  timestamp: number;
+}
+
 /** Delimits one backend context-compaction operation. */
 export interface ChatCompactionStart {
   type: 'compaction/start';
@@ -303,6 +365,9 @@ export interface ChatTranscriptTurn {
   role: 'user' | 'assistant' | 'system' | 'tool';
   text: string;
   timestamp: number;
+  /** Present on a turn's opening user prompt: the log turn it starts, which
+   * names the point a rewind returns to. */
+  turn?: number;
   nodeId?: string;
   nodeName?: string;
   /** Present on assistant turns: which backend + model produced this reply. */
@@ -320,6 +385,9 @@ export interface ChatTranscriptTurn {
     locations: string[];
     summary: string | null;
   };
+  /** Present on user turns: the files attached to this prompt, so the
+   * transcript reload and replay show them again. */
+  attachments?: ChatAttachment[];
 }
 
 /** The folded view the chat UI renders from the log. */
@@ -344,6 +412,9 @@ export interface ChatSessionView {
     options: { optionId: string; name: string; kind: string }[];
     locations: string[];
   } | null;
+  /** Whether the last rewind can be undone right now (not after the next
+   * message). */
+  rewind?: { undo: boolean };
 }
 
 /**
@@ -523,4 +594,11 @@ export interface ChatPrStartResult {
   /** True when a live session for this PR already existed and was
    * returned as-is (idempotent open). */
   existing: boolean;
+}
+
+export interface ChatRewindResult {
+  /** The rewound user message, returned to the composer for editing. */
+  text: string;
+  /** What happened to the backend's context, in words for the user. */
+  notice: string;
 }

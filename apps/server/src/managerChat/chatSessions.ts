@@ -24,6 +24,7 @@ import { promisify } from 'node:util';
 import type { ChatProfileStorage, ChatSessionSummary, ProfileSummary } from '@git-agent-harness/contracts';
 import { appendEvents, readLog } from './sessionLog.js';
 import { parsePermissionMode } from './permissionPolicy.js';
+import { removeChatAttachments } from './chatAttachments.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -146,12 +147,13 @@ export function worktreeDirName(repoId: string, sessionId: string): string {
   return `gah-chat-${repoId}-${sessionId}`;
 }
 
-const SESSION_ID = /^[a-zA-Z0-9_-]{1,128}$/;
+/** The session id shape shared by every surface that names a chat session. */
+export const CHAT_SESSION_ID = /^[a-zA-Z0-9_-]{1,128}$/;
 
 /** A session's worktree directory, resolved and checked to sit inside
  * worktree_base, so a session identity can never name a path elsewhere. */
 export function sessionWorktreePath(worktreeBase: string, repoId: string, sessionId: string): string {
-  if (!SESSION_ID.test(sessionId)) throw new Error('Invalid chat session identity');
+  if (!CHAT_SESSION_ID.test(sessionId)) throw new Error('Invalid chat session identity');
   const prefix = join(resolve(worktreeBase), sep);
   const path = resolve(prefix, worktreeDirName(repoId, sessionId));
   if (!path.startsWith(prefix)) throw new Error('Chat session worktree must be inside worktree_base');
@@ -229,7 +231,7 @@ export async function createSession(input: CreateSessionInput, opts?: ChatSessio
     throw new Error(`Profile checkout not found at ${profileInfo.local_path}; cannot start a chat session`);
   }
   const sessionId = input.sessionId ?? newSessionId();
-  if (!SESSION_ID.test(sessionId)) throw new Error('Invalid chat session identity');
+  if (!CHAT_SESSION_ID.test(sessionId)) throw new Error('Invalid chat session identity');
   if (getSession(profile, sessionId, opts)) throw new Error('Chat session already exists');
   const now = Date.now();
   const record: ChatSessionSummary = {
@@ -460,6 +462,10 @@ export async function archiveSession(
     }
     await git(profileInfo.local_path, 'worktree', 'remove', '--force', session.worktreePath);
   }
+  // Reclaim removes the session's stored attachments with its workspace:
+  // the descriptors survive in the event log (the transcript still shows
+  // the chips), but the uploaded bytes are prompt input, not archive.
+  removeChatAttachments(profile, sessionId, opts);
 
   const completedAt = settlement?.at ?? Date.now();
   session.archivedAt = completedAt;

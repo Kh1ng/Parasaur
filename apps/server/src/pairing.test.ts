@@ -147,6 +147,8 @@ test('real HTTP/WS pairing confirms access, rejects CSRF and owner exports, and 
       ['POST', '/api/manager-chat/settings', { defaultBackend: 'codex' }],
       ['POST', '/api/manager-chat/settings', { permissionMode: 'bypass' }],
       ['POST', '/api/manager-chat/reclaim', { profile: 'paired-test', dryRun: false }],
+      ['POST', '/api/manager-chat/sessions/rewind', { profile: 'paired-test', sessionId: 'abc123', turn: 1 }],
+      ['POST', '/api/manager-chat/sessions/rewind/undo', { profile: 'paired-test', sessionId: 'abc123' }],
       ['POST', '/api/skills', { id: 'paired-skill', version: '1.0.0', content: '# Unsafe edit' }],
       ['DELETE', '/api/skills/gah-manager', {}],
       ['POST', '/api/admin/update', {}],

@@ -23,7 +23,7 @@ import {
   type SpawnSpec
 } from './acpAdapter.js';
 import { createHeadlessBackend, vibeBackendSpec, agyBackendSpec, openhandsBackendSpec } from './headlessAdapter.js';
-import type { ChatTranscriptTurn, ChatUsage, ManagerChatPermissionMode } from '@git-agent-harness/contracts';
+import type { ChatAttachment, ChatTranscriptTurn, ChatUsage, ManagerChatPermissionMode } from '@git-agent-harness/contracts';
 import type { PermissionAsk } from './permissionPolicy.js';
 import { runBackendInstanceRuntime } from '../gahCli.js';
 import { bindOpenCodeModels, instanceAcpSpawn, instanceHeadlessSpec } from './instanceLaunch.js';
@@ -33,6 +33,10 @@ import { createCliRouterModelRefresher } from '../cliRouter.js';
 import { workspaceEnvironment } from './workspaceEnvironment.js';
 
 export type { ManagerCommandInfo, ManagerModelInfo, ManagerReasoningEffortInfo };
+
+/** One attachment a turn carries, with its bytes (never a path). Only ACP
+ * backends in CHAT_ATTACHMENT_BACKENDS receive these (acpAdapter). */
+export type ManagerAttachment = ChatAttachment & { data: Buffer };
 
 export interface ManagerBackendInfo {
   id: string;
@@ -66,6 +70,12 @@ export interface ManagerAdapter extends ManagerBackendInfo {
        * their native permission setting from it, never looser; the server
        * still decides every request they surface. */
       permissionMode?: ManagerChatPermissionMode;
+      /** Files attached to this turn. Absent = a text-only turn. Never
+       * carries a slash command. */
+      attachments?: ManagerAttachment[];
+      /** Loads earlier turns' attachments for a cold replay, authorized
+       * for the sender; ids it may not use or that are gone are omitted. */
+      loadHistoryAttachments?: (ids: string[]) => { attachments: ManagerAttachment[]; omitted: string[] };
       /** Structured tool-call stream (slice 3). */
       onToolCall?: (tool: {
         toolCallId: string;

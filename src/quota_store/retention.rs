@@ -190,7 +190,7 @@ fn compact_with_export(
         .iter()
         .filter_map(|line| line.record.clone())
         .collect();
-    let cutoff = OffsetDateTime::now_utc()
+    let cutoff = crate::clock::now_utc()
         .checked_sub(policy.max_age)
         .unwrap_or(time::Date::MIN.midnight().assume_utc());
     let keep = plan_retention(&records, cutoff);

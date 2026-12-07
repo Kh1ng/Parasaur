@@ -529,6 +529,12 @@ pub(super) fn prepare_external_approval(
     Ok(())
 }
 
+/// Every approval derivation ignores records without `external_approval`, so
+/// dispatch workers retain only those instead of the whole ledger (#1681).
+pub(crate) fn read_external_approval_entries(cfg: &GahConfig) -> anyhow::Result<Vec<LedgerEntry>> {
+    super::read_matching_entries(cfg, |entry| entry.external_approval.is_some())
+}
+
 pub fn active_external_approval_env_vars_from_entries(
     entries: &[LedgerEntry],
     profile_name: &str,
@@ -572,7 +578,7 @@ pub fn record_external_approval_consumption_for_work_item(
     let Some(work_id) = work_id else {
         return Ok(0);
     };
-    let entries = match super::jsonl::read_entries(cfg) {
+    let entries = match read_external_approval_entries(cfg) {
         Ok(entries) => entries,
         Err(_) => return Ok(0),
     };
@@ -639,7 +645,7 @@ pub fn complete_external_approvals_for_work_item(
         return Ok(0);
     };
     let snapshots = external_approval_snapshots_from_entries(
-        &super::jsonl::read_entries(cfg)?,
+        &read_external_approval_entries(cfg)?,
         profile_name,
         &profile.repo_id,
     );
