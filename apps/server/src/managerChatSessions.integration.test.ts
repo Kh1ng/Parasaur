@@ -11,6 +11,7 @@ import { test } from 'node:test';
 import { WebSocket, WebSocketServer } from 'ws';
 import type { ClientMessage, ServerMessage } from '@git-agent-harness/contracts';
 import { createWebSocketHandler } from './wsServer.js';
+import { terminals } from './terminals.js';
 import { previewProxy } from './managerChat/previewProxy.js';
 import { createServer } from './server.js';
 import { delayPermissionWrite } from './permissionWriteHold.js';
@@ -125,6 +126,7 @@ test('a chat session runs its turn inside its worktree and archives safely', { t
   process.env.PATH = `${join(fixtures, 'hermes')}:${process.env.PATH}`;
   process.env.PARASAUR_BINARY = join(fixtures, 'gah', 'gah');
   process.env.PARASAUR_FIXTURE_PROFILE_LIST = profileListPath;
+  process.env.SHELL = '/bin/sh';
   process.env.PARASAUR_CHAT_STATE_DIR = join(stateDir, 'chat');
   process.env.PARASAUR_GATEWAY_SETTINGS_PATH = join(stateDir, 'gateway.json');
   process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH = join(stateDir, 'manager-chat.json');
@@ -170,11 +172,66 @@ test('a chat session runs its turn inside its worktree and archives safely', { t
     } satisfies ClientMessage);
     assert.ok(history.turns.some((turn) => turn.text === session.worktreePath), 'history from the session log');
 
-    // Uncommitted work is preserved as a patch on archive; branch survives.
+    // The session's terminal opens in its worktree on this node.
     writeFileSync(join(session.worktreePath!, 'uncommitted.txt'), 'in flight\n');
+    let terminalOutput = '';
+    const terminalExited = new Promise<void>((done) => ws.on('message', (raw) => {
+      const message = JSON.parse(raw.toString()) as ServerMessage;
+      if (message.type === 'terminal.output') terminalOutput += message.data;
+      if (message.type === 'terminal.exited') done();
+    }));
+    const terminal = await request(ws, 'terminal.opened', 'shell', {
+      type: 'terminal.open', requestId: 'shell', profile, sessionId: session.id, cols: 80, rows: 24
+    } satisfies ClientMessage);
+    ws.send(JSON.stringify({ type: 'terminal.input', terminalId: terminal.terminalId, data: 'cat uncommitted.txt\n' } satisfies ClientMessage));
+    for (const deadline = Date.now() + 10_000; !terminalOutput.includes('in flight') && Date.now() < deadline;) await new Promise((r) => setTimeout(r, 20));
+    assert.match(terminalOutput, /in flight/, 'the shell runs in the session worktree');
+
+    // A second owner socket cannot drive the shell before attaching to it.
+    const other = await connect(wsUrl, profile);
+    const refused = new Promise<ServerMessage>((done) => other.on('message', (raw) => {
+      const message = JSON.parse(raw.toString()) as ServerMessage;
+      if (message.type === 'error') done(message);
+    }));
+    other.send(JSON.stringify({ type: 'terminal.input', terminalId: terminal.terminalId, data: 'touch hijacked\n' } satisfies ClientMessage));
+    assert.equal((await refused as { code?: string }).code, 'TERMINAL_NOT_ATTACHED');
+
+    // It can reattach, getting the scrollback. Hiding its panel (detach)
+    // stops its stream while its socket stays connected.
+    const hidden = await request(other, 'terminal.opened', 'hidden', {
+      type: 'terminal.open', requestId: 'hidden', profile, sessionId: session.id, cols: 80, rows: 24
+    } satisfies ClientMessage);
+    assert.equal(terminals.clientCount(hidden.terminalId), 2);
+    other.send(JSON.stringify({ type: 'terminal.detach', terminalId: hidden.terminalId } satisfies ClientMessage));
+    for (const deadline = Date.now() + 5_000; terminals.clientCount(hidden.terminalId) !== 1 && Date.now() < deadline;) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(terminals.clientCount(hidden.terminalId), 1, 'a hidden panel is detached while its socket stays open');
+
+    // Reattach again; closing the socket detaches it from the shell.
+    const reattached = await request(other, 'terminal.opened', 'shell2', {
+      type: 'terminal.open', requestId: 'shell2', profile, sessionId: session.id, cols: 80, rows: 24
+    } satisfies ClientMessage);
+    assert.equal(reattached.terminalId, terminal.terminalId);
+    assert.match(reattached.scrollback, /in flight/);
+    assert.equal(terminals.clientCount(terminal.terminalId), 2);
+    other.close();
+    await once(other, 'close');
+    for (const deadline = Date.now() + 5_000; terminals.clientCount(terminal.terminalId) !== 1 && Date.now() < deadline;) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(terminals.clientCount(terminal.terminalId), 1, 'a closed socket is detached from the shell');
+
+    // A shell that ignores SIGHUP: archive must wait for it to be gone
+    // (SIGKILL) before it snapshots and removes the worktree.
+    ws.send(JSON.stringify({ type: 'terminal.input', terminalId: terminal.terminalId, data: "trap '' HUP; echo PID=$$\n" } satisfies ClientMessage));
+    for (const deadline = Date.now() + 10_000; !/PID=\d+/.test(terminalOutput) && Date.now() < deadline;) await new Promise((r) => setTimeout(r, 20));
+    const shellPid = Number(/PID=(\d+)/.exec(terminalOutput)![1]);
+
+    // Uncommitted work is preserved as a patch on archive; branch survives.
+    // An already-closing shell still has to exit before archive completes.
+    ws.send(JSON.stringify({ type: 'terminal.close', terminalId: terminal.terminalId } satisfies ClientMessage));
+    await terminalExited;
     const archived = await request(ws, 'manager.chat.sessionArchived', 'archive', {
       type: 'manager.chat.sessionArchive', requestId: 'archive', profile, sessionId: session.id
     } satisfies ClientMessage);
+    assert.throws(() => process.kill(shellPid, 0), /ESRCH/, 'the shell exited before archive replied');
     assert.ok(archived.session.archivedAt !== null);
     assert.ok(!existsSync(session.worktreePath!), 'worktree removed on archive');
     const branches = execFileSync('git', ['branch', '--list', session.branch], { cwd: checkout, encoding: 'utf8' });
@@ -193,6 +250,22 @@ test('a chat session runs its turn inside its worktree and archives safely', { t
       /Chat session is unavailable or archived/
     );
 
+    // A terminal open that rematerializes a pruned worktree races an
+    // archive sent right behind it: the archive must still leave no worktree.
+    const pruned = (await request(ws, 'manager.chat.sessionCreated', 'create2', {
+      type: 'manager.chat.sessionCreate', requestId: 'create2', profile
+    } satisfies ClientMessage)).session;
+    execFileSync('git', ['worktree', 'remove', '--force', pruned.worktreePath!], { cwd: checkout });
+    const racingOpen = request(ws, 'terminal.opened', 'race-open', {
+      type: 'terminal.open', requestId: 'race-open', profile, sessionId: pruned.id, cols: 80, rows: 24
+    } satisfies ClientMessage).catch((error: Error) => error);
+    const racingArchive = request(ws, 'manager.chat.sessionArchived', 'race-archive', {
+      type: 'manager.chat.sessionArchive', requestId: 'race-archive', profile, sessionId: pruned.id
+    } satisfies ClientMessage);
+    await Promise.all([racingOpen, racingArchive]);
+    await new Promise((r) => setTimeout(r, 200));
+    assert.ok(!existsSync(pruned.worktreePath!), 'no worktree survives an archive that raced a terminal open');
+
     ws.close();
     await once(ws, 'close');
   } finally {
@@ -200,6 +273,7 @@ test('a chat session runs its turn inside its worktree and archives safely', { t
     wss.close();
     await closeServer(server);
     await closeServer(gateway);
+    await terminals.closeAll();
     execFileSync('git', ['worktree', 'prune'], { cwd: checkout });
     process.env = savedEnv;
     rmSync(stateDir, { recursive: true, force: true });

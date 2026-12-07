@@ -928,6 +928,20 @@ Legacy `--skills` values in
 `hermes_args` and `openhands_args` are ignored with a warning; configure the
 central binding instead.
 
+Every skill record carries an `audience` — `manager`, `worker`, or `both`
+(default `both`, also assumed for banks written before the field existed). The
+built-in `gah-manager` skill is `manager`-only, and its id is always treated as
+manager-only even on old banks, caches, and servers. Resolvers filter by
+audience after label resolution: the manager chat resolves as `manager`, while
+`/api/skills/resolve` (used by worker dispatch) resolves as `worker`, so a
+manager-only skill never reaches a worker job whatever label scope it is bound
+at — canonical, instance, profile, or session. The CLI applies the same filter
+to fetched and cached responses, and its prompt-delivery boundary drops
+manager-only skills as a last resort, so a new CLI is safe against an old
+server and a pre-upgrade cache. An old CLI against a new server gets the
+worker-filtered set on its next successful fetch; until then its old cache can
+still deliver the manager skill during an outage.
+
 ## Review Gate
 
 Review mode now produces:

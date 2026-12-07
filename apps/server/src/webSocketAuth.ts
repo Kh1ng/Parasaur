@@ -49,6 +49,24 @@ export function requiresFleetAuthentication(ws: WebSocket, messageType: string):
   return compatibilityClients.has(ws) && messageType.startsWith('session.');
 }
 
+/** Terminals are an owner capability: a shell runs as the server's OS user,
+ * outside every chat permission prompt. Paired devices, GitLab identities and
+ * credential-less trusted-LAN browsers are refused; only coordinator-token and
+ * trusted-local sockets qualify. Returns the principal to log, or null. */
+export function webSocketTerminalOwner(ws: WebSocket): 'owner' | null {
+  if (!webSocketAccessValid(ws)) return null;
+  return compatibilityClients.has(ws) || deviceClients.has(ws) || gitLabClients.has(ws) ? null : 'owner';
+}
+
+/** Who a socket is, for audit lines. Never includes credentials. */
+export function webSocketPrincipal(ws: WebSocket): string {
+  const gitLab = gitLabClients.get(ws);
+  if (gitLab) return `gitlab:${gitLab.id}`;
+  const device = deviceClients.get(ws);
+  if (device) return `device:${device.id}`;
+  return compatibilityClients.has(ws) ? 'trusted-lan' : 'owner';
+}
+
 /** An explicit deployment mode, never inferred from permission to use plain HTTP. */
 export function trustedLanWebSocketMode(ws: WebSocket): boolean {
   return compatibilityWarnings.has(ws);

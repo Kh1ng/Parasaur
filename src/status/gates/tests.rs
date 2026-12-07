@@ -242,6 +242,32 @@ fn open_mr_gate_is_projected_without_a_dispatchable_source_ticket_for_both_provi
 }
 
 #[test]
+fn native_review_route_gate_projects_for_its_selected_generation() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = make_test_cfg(&tmp);
+    let profile = &cfg.profiles["test"];
+    let mut gate = LedgerEntry::new("test", profile, "auto", "review", "#155", None, None);
+    gate.work_id = Some("#155".into());
+    gate.branch = Some("gah/review-155".into());
+    gate.dispatch_reason = Some("review".into());
+    gate.human_required = true;
+    gate.human_required_reason_code = Some("native_route_unavailable".into());
+    gate.review_contract_version = Some(ledger::REVIEW_CONTRACT_VERSION);
+    gate.review_generation = Some("generation-1".into());
+    let mut mr = test_mr(Some("#155"), "gah/review-155");
+    mr.review_generation = Some("generation-1".into());
+
+    let mut blockers = Vec::new();
+    project_effective_mr_gates(&cfg, "test", profile, &[gate], &[mr], &mut blockers);
+
+    assert_eq!(blockers.len(), 1);
+    assert_eq!(
+        blockers[0].reason_code.as_deref(),
+        Some("native_route_unavailable")
+    );
+}
+
+#[test]
 fn mr_gate_projection_is_idempotent_when_ticket_projection_already_added_it() {
     let tmp = TempDir::new().unwrap();
     let cfg = make_test_cfg(&tmp);

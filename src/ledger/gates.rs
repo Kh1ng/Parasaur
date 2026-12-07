@@ -151,6 +151,21 @@ fn effective_human_gate_for_scope<'a>(
                 }
                 continue;
             }
+            "route_gate_release" => {
+                if gate.as_ref().is_some_and(|gate: &EffectiveHumanGate| {
+                    matches!(
+                        gate.reason_code.as_deref(),
+                        Some(
+                            "route_unavailable"
+                                | "native_route_unavailable"
+                                | "native_handoff_unconfirmed"
+                        )
+                    )
+                }) {
+                    gate = None;
+                }
+                continue;
+            }
             "claim"
             | "external_approval_request"
             | "external_approval_consume"
@@ -265,6 +280,14 @@ pub fn launched_no_backend(entry: &LedgerEntry) -> bool {
         entry.validation_result.as_deref(),
         Some("deferred_capacity") | Some(CLAIM_LOST)
     )
+}
+
+/// A route refusal recorded before any backend started: it ran nothing, so
+/// it is not a repair attempt and charges no issue budget.
+pub fn refused_before_start(entry: &LedgerEntry) -> bool {
+    launched_no_backend(entry)
+        || (entry.failure_stage.as_deref() == Some(super::FailureStage::Route.as_str())
+            && entry.attempts_started == Some(0))
 }
 
 /// Native tracker issues use their provider-visible `#123` identity. Older
