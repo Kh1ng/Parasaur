@@ -18,7 +18,7 @@ import { spawn, type ChildProcessByStdio } from 'child_process';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { readFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { Writable, Readable } from 'node:stream';
 import * as acp from '@agentclientprotocol/sdk';
 import type { Writable as NodeWritable, Readable as NodeReadable } from 'node:stream';
@@ -268,6 +268,9 @@ interface ProfileConnection {
   currentReasoningEffortId: string | null;
   reasoningConfigId: string | null;
   steeringSupported: boolean;
+  /** The agent's explicit image-prompt opt-in (`promptCapabilities.image`
+   * at initialize). Without it, images are delivered as resource links. */
+  imagePromptsSupported: boolean;
   knownHistory: ChatTranscriptTurn[];
   consecutiveFailures: number;
   stderrTail: Buffer;
@@ -284,27 +287,26 @@ export function resumePrompt(prompt: string, history: ChatTranscriptTurn[]): str
 }
 
 /**
- * ACP's native form for attachments: images become image content blocks
- * (base64 payload), every other file becomes a resource_link naming its
- * stored path -- the baseline blocks every ACP agent must support in a
- * prompt. Never silently drops: an attachment whose kind is neither image
- * nor file fails the turn with an actionable error instead.
+ * ACP's native form for attachments. Whether an image may ride as an image
+ * content block is the AGENT's call -- ACP makes image prompts an explicit
+ * opt-in (`promptCapabilities.image` at initialize), so an agent that did
+ * not opt in gets the image as a resource_link instead (every ACP agent
+ * must support text and resource_link). The text block is omitted for an
+ * attachment-only turn: a leading empty block is rejected by some APIs.
  */
-export function acpAttachmentBlocks(
+export async function acpAttachmentBlocks(
   label: string,
   prompt: string,
   attachments: ManagerAttachment[],
-  readFile: (path: string) => Buffer = (attachmentPath) => readFileSync(attachmentPath)
-): acp.ContentBlock[] {
-  const blocks: acp.ContentBlock[] = [{ type: 'text', text: prompt }];
+  options: { imagePromptsSupported: boolean; readFile?: (path: string) => Promise<Buffer> }
+): Promise<acp.ContentBlock[]> {
+  const readAttachmentFile = options.readFile ?? ((path: string) => readFile(path));
+  const blocks: acp.ContentBlock[] = prompt.length > 0 ? [{ type: 'text', text: prompt }] : [];
   for (const attachment of attachments) {
-    if (attachment.kind !== 'image' && attachment.kind !== 'file') {
-      throw new Error(`${label} cannot deliver "${attachment.name}": unknown attachment kind.`);
-    }
-    if (attachment.kind === 'image') {
+    if (attachment.kind === 'image' && options.imagePromptsSupported) {
       blocks.push({
         type: 'image',
-        data: readFile(attachment.path).toString('base64'),
+        data: (await readAttachmentFile(attachment.path)).toString('base64'),
         mimeType: attachment.mimeType ?? 'application/octet-stream'
       });
     } else {
@@ -315,6 +317,9 @@ export function acpAttachmentBlocks(
         mimeType: attachment.mimeType ?? null,
         size: attachment.size
       });
+      if (attachment.kind === 'image') {
+        console.warn(`[managerChat] ${label} did not advertise image prompts; "${attachment.name}" was linked as a file instead`);
+      }
     }
   }
   return blocks;
@@ -603,6 +608,7 @@ export function createAcpBackend(
       currentReasoningEffortId: null,
       reasoningConfigId: null,
       steeringSupported: false,
+      imagePromptsSupported: false,
       knownHistory: [],
       consecutiveFailures: 0,
       stderrTail: Buffer.alloc(0),
@@ -641,6 +647,9 @@ export function createAcpBackend(
         });
         const steering = initialized._meta?.steering as { supported?: unknown } | undefined;
         state.steeringSupported = steering?.supported === true;
+        // ACP makes image prompts an explicit opt-in; only an agent that
+        // advertised the capability receives image content blocks.
+        state.imagePromptsSupported = initialized.agentCapabilities?.promptCapabilities?.image === true;
         await startSession(state);
       })(),
       spawnFailed
@@ -739,9 +748,17 @@ export function createAcpBackend(
     const prompt = slashCommand ? input.prompt : resumePrompt(input.prompt, missingHistory);
     // Attachments ride the current prompt as ACP content blocks; slash
     // commands never carry any (the manager rejects that combination).
+    // An agent without the image-prompt opt-in gets images as file links,
+    // surfaced to the user through the tool-result channel.
+    const imagesNeedingFallback = !slashCommand && input.attachments
+      ? input.attachments.filter((attachment) => attachment.kind === 'image' && !state.imagePromptsSupported)
+      : [];
     const promptBlocks = !slashCommand && input.attachments && input.attachments.length > 0
-      ? acpAttachmentBlocks(label, prompt, input.attachments)
+      ? await acpAttachmentBlocks(label, prompt, input.attachments, { imagePromptsSupported: state.imagePromptsSupported })
       : ([{ type: 'text', text: prompt }] as acp.ContentBlock[]);
+    if (imagesNeedingFallback.length > 0) {
+      input.onToolResult?.('attachments', `${label} does not accept image prompts; ${imagesNeedingFallback.length} image${imagesNeedingFallback.length > 1 ? 's were' : ' was'} linked as a file instead: ${imagesNeedingFallback.map((attachment) => attachment.name).join(', ')}`);
+    }
     state.client.onReplyChunk = input.onChunk;
     state.client.onToolResult = input.onToolResult;
     state.client.usageUpdate = null;

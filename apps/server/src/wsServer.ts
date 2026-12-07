@@ -6,7 +6,9 @@ import { parseDispatchExecutionOptions } from './dispatchExecutionOptions.js';
  */
 
 import { WebSocket, WebSocketServer } from 'ws';
-import { requiresFleetAuthentication, trustedLanWebSocketMode, webSocketAccessValid, webSocketCanApprovePairing } from './webSocketAuth.js';
+import { requiresFleetAuthentication, trustedLanWebSocketMode, webSocketAccessValid, webSocketCanApprovePairing, webSocketAttachmentPrincipal } from './webSocketAuth.js';
+import { attachmentOwners } from './managerChat/chatAttachments.js';
+import { chatSessionStoreOptions } from './managerChat/chatSessions.js';
 import { SERVER_VERSION } from './server.js';
 import { createServerPushBus } from './serverPushBus.js';
 import type { AuthHealthMonitor } from './authHealth.js';
@@ -507,8 +509,36 @@ async function handleSendCommand(ws: WebSocket, message: Extract<ClientMessage, 
   }
 }
 
+/** The single access rule for using attachment ids over the WS: bound to
+ * the uploading principal, refused outright for credentialless
+ * trusted-LAN sockets. Returns a user-safe denial or null when allowed. */
+function attachmentUseDenied(ws: WebSocket, profile: string, sessionId: string | undefined, ids: string[]): string | null {
+  const principal = webSocketAttachmentPrincipal(ws);
+  if (!principal) return 'This connection is no longer authorized.';
+  if (principal.kind === 'credentialless') {
+    return 'Attachments require a paired or owner session. Trusted-LAN access cannot use uploaded files.';
+  }
+  if (principal.kind === 'owner') return null;
+  const owners = attachmentOwners(profile, sessionId ?? 'default', chatSessionStoreOptions);
+  for (const id of ids) {
+    if (owners.has(id) && owners.get(id) !== principal.id) {
+      return `Attachment "${id}" was uploaded by another session principal.`;
+    }
+  }
+  return null;
+}
+
 async function handleManagerChatSend(ws: WebSocket, message: Extract<ClientMessage, { type: 'manager.chat.send' }>, requestId: string) {
   try {
+    // Attachment access policy: ids are bound to the uploading principal
+    // (see webSocketAuth.ts and chatAttachments.ts). A credentialless
+    // trusted-LAN client cannot reference uploads at all; a device or
+    // GitLab identity only its own. Missing ids fall through to the send
+    // boundary's clear "no longer available" error.
+    if (message.attachments && message.attachments.length > 0) {
+      const denial = attachmentUseDenied(ws, message.profile, message.sessionId, message.attachments);
+      if (denial) throw new Error(denial);
+    }
     const { turn, cancelled } = await sendManagerChatMessage(message.profile, message.message, requestId, message.sessionId, undefined, message.nodeId, {}, message.attachments);
 
     // Send a reply for both outcomes: a cancelled turn reports its partial
@@ -576,12 +606,17 @@ async function handleManagerChatSteer(ws: WebSocket, message: Extract<ClientMess
 
 async function handleManagerChatHistoryRequest(ws: WebSocket, message: Extract<ClientMessage, { type: 'manager.chat.historyRequest' }>, requestId: string) {
   const view = getManagerChatSessionView(message.profile, message.sessionId);
+  // The same attachment access rule as send: a credentialless trusted-LAN
+  // socket does not see other clients' upload descriptors at all.
+  const turns = webSocketAttachmentPrincipal(ws)?.kind === 'credentialless'
+    ? view.turns.map((turn) => turn.attachments && turn.attachments.length > 0 ? { ...turn, attachments: undefined } : turn)
+    : view.turns;
   const payload: ServerMessage = {
     type: 'manager.chat.history',
     requestId,
     profile: message.profile,
     ...(message.sessionId ? { sessionId: message.sessionId } : {}),
-    turns: view.turns,
+    turns,
     cursor: view.cursor,
     streaming: view.streaming,
     permission: view.permission

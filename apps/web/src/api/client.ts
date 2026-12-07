@@ -424,6 +424,8 @@ export interface GahDataSource {
   /** Uploads one file as a chat attachment of the session and returns the
    * stored descriptor whose id the send message echoes back. */
   uploadChatAttachment(profile: string, sessionId: string, file: File): Promise<import('@git-agent-harness/contracts').ChatAttachment>;
+  /** Discards an unsent attachment (chip removed, draft discarded). */
+  deleteChatAttachment(profile: string, sessionId: string, id: string): Promise<{ deleted: boolean }>;
   bulkArchiveChatSessions(profile: string, sessionIds: string[]): Promise<{ sessions: ChatSessionSummary[] }>;
   getChatStorage(profile: string): Promise<ChatReclaimResult>;
   reclaimChatSessions(profile: string, dryRun: boolean): Promise<ChatReclaimResult>;
@@ -912,6 +914,9 @@ export const gahApi: GahDataSource = {
       profile, sessionId, name: file.name, ...(file.type ? { mime: file.type } : {})
     })}`;
     return postRaw<import('@git-agent-harness/contracts').ChatAttachment>(path, file);
+  },
+  deleteChatAttachment(profile, sessionId, id) {
+    return deleteJson<{ deleted: boolean }>(`/api/manager-chat/attachments/${encodeURIComponent(id)}`, { profile, sessionId });
   },
   bulkArchiveChatSessions(profile, sessionIds) {
     return postJson<{ sessions: ChatSessionSummary[] }, { profile: string; sessionIds: string[] }>('/api/manager-chat/sessions/archive', { profile, sessionIds });

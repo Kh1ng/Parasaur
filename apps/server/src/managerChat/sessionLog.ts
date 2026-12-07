@@ -21,12 +21,41 @@ import {
 } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import type {
+  ChatAttachment,
   ChatSessionEvent,
   ChatSessionView,
   ChatTranscriptTurn,
   ChatTurnEnd,
   ChatUserMessage
 } from '@git-agent-harness/contracts';
+
+/** What replay needs from one attachment's stored bytes: the display name,
+ * its kind, and where the model can read it on this node. */
+export interface AttachmentReplay {
+  name: string;
+  kind: 'image' | 'file';
+  path: string;
+}
+
+/**
+ * The model-facing note for a message's attachments. Attached once, at
+ * send, and rebuilt on replay through a resolver: present files replay as
+ * readable paths, reclaimed ones are named as unavailable -- an
+ * attachment-only turn never replays as an empty message, and the bytes a
+ * backend is pointed at are always the bytes that still exist.
+ */
+export function attachmentPromptNote(
+  attachments: ChatAttachment[],
+  resolve: (id: string) => AttachmentReplay | null
+): string {
+  const lines = attachments.map((attachment) => {
+    const stored = resolve(attachment.id);
+    return stored
+      ? `- ${attachment.name}${attachment.kind === 'image' ? ' (image)' : ''}: ${stored.path}`
+      : `- ${attachment.name}: no longer available (the uploaded file was reclaimed)`;
+  });
+  return `Attached files (stored on this machine; read them at these paths):\n${lines.join('\n')}`;
+}
 
 export interface SessionLogOptions {
   /** Override the state directory (tests). Default: $XDG_STATE_HOME/gah/chat, else ~/.local/state/gah/chat. */
@@ -182,15 +211,32 @@ export function loadLog(
   return repaired;
 }
 
-/** Derive the exact user and assistant messages used to resume a model. */
-export function deriveModelHistory(events: ChatSessionEvent[]): ChatTranscriptTurn[] {
+/** Derive the exact user and assistant messages used to resume a model.
+ * `resolveAttachment` makes prompt attachments replayable: a resolved id
+ * appends the readable stored path to the user text, an unresolved one is
+ * marked unavailable. Absent, attachment turns replay text-only (the
+ * pre-attachment behavior). */
+export function deriveModelHistory(
+  events: ChatSessionEvent[],
+  resolveAttachment?: (id: string) => AttachmentReplay | null
+): ChatTranscriptTurn[] {
   events = events.slice(completedCompactionBoundary(events));
   const prompts = new Map<number, ChatUserMessage>();
+  const attachmentsByTurn = new Map<number, NonNullable<ChatUserMessage['attachments']>>();
   for (const event of events) {
-    if (event.type === 'user/message' && (event.source === 'inject' || !prompts.has(event.turn))) {
-      prompts.set(event.turn, event);
+    if (event.type === 'user/message') {
+      if (event.source === 'inject' || !prompts.has(event.turn)) prompts.set(event.turn, event);
+      if (event.source === 'prompt' && event.attachments && event.attachments.length > 0) {
+        attachmentsByTurn.set(event.turn, event.attachments);
+      }
     }
   }
+  const withAttachmentNote = (turn: number, text: string): string => {
+    const attachments = attachmentsByTurn.get(turn);
+    if (!attachments || !resolveAttachment) return text;
+    const note = attachmentPromptNote(attachments, resolveAttachment);
+    return text.length > 0 ? `${text}\n\n${note}` : note;
+  };
 
   const history: ChatTranscriptTurn[] = [];
   let partialText = '';
@@ -212,7 +258,7 @@ export function deriveModelHistory(events: ChatSessionEvent[]): ChatTranscriptTu
       partialText = '';
     } else if (event.type === 'user/message' && event.source === 'prompt') {
       const prompt = prompts.get(event.turn) ?? event;
-      history.push({ role: 'user', text: prompt.text, timestamp: prompt.timestamp });
+      history.push({ role: 'user', text: withAttachmentNote(event.turn, prompt.text), timestamp: prompt.timestamp });
     } else if (event.type === 'user/message' && event.source === 'steer') {
       history.push({ role: 'user', text: event.text, timestamp: event.timestamp });
     } else if (event.type === 'assistant/chunk') {

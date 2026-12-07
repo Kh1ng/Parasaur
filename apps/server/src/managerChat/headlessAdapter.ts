@@ -27,6 +27,7 @@
 
 import { spawn, execFile as execFileCallback, execFileSync } from 'node:child_process';
 import { readFileSync, realpathSync } from 'node:fs';
+import { appendFile, copyFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { ChatTranscriptTurn, ChatUsage } from '@git-agent-harness/contracts';
@@ -140,22 +141,55 @@ function replayPrompt(message: string, history: ChatTranscriptTurn[]): string {
 }
 
 /**
- * A one-shot stdin prompt has no content-block channel, so a headless
- * backend receives each attachment as the stored file's absolute path in
- * the prompt text -- the backend's own file tools read it from there. An
- * attachment of unknown kind fails the turn with an actionable error
- * instead of being silently dropped.
+ * Attachment delivery for a one-shot stdin backend: Vibe's decoded
+ * read_file requests are executed by this adapter and confined to the
+ * conversation's working directory, and AGY runs sandboxed to the session
+ * cwd -- both would refuse the attachment store outside it. Staged copies
+ * land inside the cwd instead: each stored blob referenced by the prompt
+ * (the current note or a replayed one) is copied under
+ * `.gah/attachments/<conversation>/` and the prompt text is rewritten to
+ * point there. That directory is added to the worktree's own
+ * `info/exclude`, so staged files never appear in git status and are never
+ * committed to the user's branch.
  */
-export function headlessAttachmentNote(label: string, prompt: string, attachments: ManagerAttachment[]): string {
-  for (const attachment of attachments) {
-    if (attachment.kind !== 'image' && attachment.kind !== 'file') {
-      throw new Error(`${label} cannot deliver "${attachment.name}": unknown attachment kind.`);
+const STORE_ATTACHMENT_PATH = /\/[^\s'"]*\/attachments\/blobs\/([0-9a-f]{16})/g;
+
+async function stageAttachmentReferences(cwd: string, conversationKey: string, prompt: string): Promise<string> {
+  const references = [...prompt.matchAll(STORE_ATTACHMENT_PATH)];
+  if (references.length === 0) return prompt;
+  const stagedDir = path.join(cwd, '.gah', 'attachments', conversationKey.replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 80));
+  await mkdir(stagedDir, { recursive: true, mode: 0o700 });
+  await excludeStagedDirectory(cwd).catch(() => undefined);
+  let staged = prompt;
+  for (const reference of references) {
+    const target = path.join(stagedDir, reference[1]);
+    try {
+      await copyFile(reference[0], target);
+    } catch {
+      continue; // A reclaimed blob keeps its (now dangling) reference text.
     }
+    staged = staged.split(reference[0]).join(target);
   }
-  const lines = attachments.map((attachment) =>
-    `- ${attachment.name}${attachment.kind === 'image' ? ' (image file)' : ''}: ${attachment.path}`);
-  const note = `Attached files (stored on this machine; read them at these paths):\n${lines.join('\n')}`;
-  return prompt.length > 0 ? `${prompt}\n\n${note}` : note;
+  return staged;
+}
+
+/** Keeps staged copies out of git status: `.gah/attachments/` is appended
+ * to this worktree's own info/exclude (a linked worktree has its own git
+ * dir), so the entries are never committed and never shown as dirty. */
+async function excludeStagedDirectory(cwd: string): Promise<void> {
+  const { stdout } = await execFile('git', ['rev-parse', '--git-dir'], { cwd });
+  const infoDir = path.join(path.resolve(cwd, stdout.trim()), 'info');
+  await mkdir(infoDir, { recursive: true });
+  const exclude = path.join(infoDir, 'exclude');
+  let existing = '';
+  try {
+    existing = readFileSync(exclude, 'utf8');
+  } catch {
+    // No exclude file yet.
+  }
+  if (!existing.includes('.gah/attachments/')) {
+    await appendFile(exclude, '\n.gah/attachments/\n');
+  }
 }
 
 /** The continuation prompt after servicing a decoded tool request (#1041):
@@ -279,7 +313,12 @@ export function createHeadlessBackend(spec: HeadlessBackendSpec, options: {
         }
 
         // One non-interactive invocation: fixed argv, prompt over stdin.
-        const invoke = async (prompt: string): Promise<string> => {
+        // Attachment references in the prompt (this turn's note or a
+        // replayed one) are staged inside the cwd and rewritten, so the
+        // backend's own read tools can reach them within their sandbox.
+        const invoke = async (rawPrompt: string): Promise<string> => {
+          signal.throwIfAborted();
+          const prompt = await stageAttachmentReferences(cwd, conversation.key, rawPrompt);
           signal.throwIfAborted();
           // The same resolved pin feeds argv (agy's --model) and the child
           // env (OpenHands' LLM_MODEL) so every backend honors it the one
@@ -336,12 +375,9 @@ export function createHeadlessBackend(spec: HeadlessBackendSpec, options: {
         // A headless process has no memory: every turn replays the full
         // conversation. (historyDelta-style catch-up is meaningless here, but
         // keeping knownHistory lets future stream-json modes upgrade in place.)
-        // Attachments join the current prompt only: the replayed history's
-        // user text stays raw, matching what deriveModelHistory reproduces.
-        const basePrompt = input.attachments && input.attachments.length > 0
-          ? headlessAttachmentNote(spec.displayName, input.prompt, input.attachments)
-          : input.prompt;
-        let prompt = replayPrompt(basePrompt, input.history);
+        // The attachment note (sessionLog.attachmentPromptNote) already rides
+        // input.prompt and the replayed history; invoke stages its paths.
+        let prompt = replayPrompt(input.prompt, input.history);
         let reply = await invoke(prompt);
 
         // #1041: a print-mode backend whose model emits a tool call the CLI
@@ -410,7 +446,7 @@ export function createHeadlessBackend(spec: HeadlessBackendSpec, options: {
               { role: 'assistant', text: request.raw, timestamp: Date.now() },
               { role: 'tool', text: output, timestamp: Date.now() }
             );
-            prompt = continuationPrompt(basePrompt, input.history, toolExchange);
+            prompt = continuationPrompt(input.prompt, input.history, toolExchange);
             reply = await invoke(prompt);
           }
         }

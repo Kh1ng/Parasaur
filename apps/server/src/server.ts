@@ -132,7 +132,8 @@ import {
   listChatPrsForProfile as listManagerChatPrs,
   startChatFromPr as startManagerChatFromPr,
   startSeededChat,
-  enqueueManagerWake as enqueueManagerChatWake
+  enqueueManagerWake as enqueueManagerChatWake,
+  findChatProfileInfo
 } from './managerChat/ManagerChatManager.js';
 import { PreviewTargetRefusedError } from './managerChat/previewProxy.js';
 import { reclaimChatSessions } from './managerChat/chatMaintenance.js';
@@ -2381,17 +2382,14 @@ export function createServer(
   });
 
   // Chat attachment uploads (manager chat): one file per request, raw
-  // octet-stream body (see chatAttachmentRoutes.ts). File writes by
-  // design, but bursty -- a drag-and-drop uploads each file -- so the
-  // bucket is roomier than the process-starting routes above.
-  app.use('/api/manager-chat/attachments', rateLimit({
-    windowMs: 60_000,
-    limit: 120,
-    standardHeaders: true,
-    legacyHeaders: false,
-    message: { error: 'rate_limited', message: 'Too many attachment uploads. Retry in a minute.' }
+  // octet-stream body (see chatAttachmentRoutes.ts). The router mounts its
+  // own rate limiter and its own worker-role refusal; this sits behind the
+  // global /api auth middleware like every other manager-chat route.
+  app.use('/api/manager-chat/attachments', createChatAttachmentRouter({
+    defaultProfile,
+    nodeRole: node.role === 'worker' ? 'worker' : 'central',
+    profileExists: async (profile) => !!(await findChatProfileInfo(profile))
   }));
-  app.use('/api/manager-chat/attachments', createChatAttachmentRouter({ defaultProfile }));
 
   // WP2 chat sessions: a session is one conversation bound to one worktree.
   // List/create/archive are plain REST (the UI's session rail); turns

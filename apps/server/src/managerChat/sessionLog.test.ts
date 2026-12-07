@@ -451,3 +451,46 @@ test('prompt attachments survive the log and fold back into the user turn', () =
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('replay appends each prompt\'s attachments through the resolver, marking reclaimed ones', () => {
+  const dir = tempStateDir();
+  try {
+    const attachments = [
+      { id: 'aaaa0000aaaa0000', name: 'shot.png', mimeType: 'image/png', size: 3, kind: 'image' as const },
+      { id: 'bbbb1111bbbb1111', name: 'data.csv', mimeType: 'text/csv', size: 8, kind: 'file' as const }
+    ];
+    const events: ChatSessionEvent[] = [
+      turnStart(1, 1),
+      { type: 'user/message', seq: 2, turn: 1, text: 'see these', source: 'prompt', timestamp: 2001, attachments },
+      assistantMsg(1, 3, 'reviewed both'),
+      turnEnd(1, 4)
+    ];
+    appendEvents('gah', events, { stateDir: dir });
+
+    // Bytes that exist replay as readable paths...
+    const available = deriveModelHistory(readLog('gah', { stateDir: dir }), (id) =>
+      id === 'aaaa0000aaaa0000' ? { name: 'shot.png', kind: 'image', path: '/state/blobs/aaaa0000aaaa0000' } : null);
+    assert.equal(available[0].text, 'see these\n\nAttached files (stored on this machine; read them at these paths):\n- shot.png (image): /state/blobs/aaaa0000aaaa0000\n- data.csv: no longer available (the uploaded file was reclaimed)');
+    // Without a resolver the text stays raw (the pre-attachment behavior).
+    assert.equal(deriveModelHistory(readLog('gah', { stateDir: dir }))[0].text, 'see these');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('an attachment-only turn replays with the note as its text, never empty', () => {
+  const dir = tempStateDir();
+  try {
+    appendEvents('gah', [
+      turnStart(1, 1),
+      { type: 'user/message', seq: 2, turn: 1, text: '', source: 'prompt', timestamp: 2001, attachments: [{ id: 'cccc2222cccc2222', name: 'only.png', mimeType: 'image/png', size: 3, kind: 'image' as const }] },
+      assistantMsg(1, 3, 'seen'),
+      turnEnd(1, 4)
+    ], { stateDir: dir });
+    const history = deriveModelHistory(readLog('gah', { stateDir: dir }), () => ({ name: 'only.png', kind: 'image', path: '/state/blobs/cccc2222cccc2222' }));
+    assert.match(history[0].text, /^Attached files/);
+    assert.ok(history[0].text.length > 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

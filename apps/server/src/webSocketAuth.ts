@@ -15,6 +15,19 @@ export function webSocketGitLabPrincipal(ws: WebSocket): GitLabSession | undefin
   return webSocketAccessValid(ws) ? gitLabClients.get(ws) : undefined;
 }
 
+/** The principal a chat attachment action acts as: the owner, a paired
+ * device or GitLab identity (by id), or a credentialless trusted-LAN
+ * compatibility client. `null` when the socket's access was revoked --
+ * callers fail closed on that. Attachment use is bound to this: a
+ * credentialless client cannot reference another client's upload, and a
+ * device identity only its own (the owner may use any). */
+export function webSocketAttachmentPrincipal(ws: WebSocket): { kind: 'owner' } | { kind: 'device'; id: string } | { kind: 'credentialless' } | null {
+  if (!webSocketAccessValid(ws)) return null;
+  if (compatibilityClients.has(ws)) return { kind: 'credentialless' };
+  const device = deviceClients.get(ws);
+  return device ? { kind: 'device', id: device.id } : { kind: 'owner' };
+}
+
 /** Approval alerts follow the same live delegation as HTTP review actions. */
 export function webSocketCanApprovePairing(ws: WebSocket): boolean {
   if (!webSocketAccessValid(ws)) return false;
