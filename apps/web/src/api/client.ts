@@ -62,6 +62,7 @@ import type {
   ProjectImportResult,
   ChatSessionSummary,
   ChatSessionProjectGroup,
+  ChatSearchResponse,
   ChatNodeInfo,
   ChatPreviewInfo,
   ChatIssueSummary,
@@ -408,6 +409,8 @@ export interface GahDataSource {
   setManagerChatReasoningEffort(profile: string, effortId: string, nodeId?: string): Promise<{ success: boolean }>;
   getChatSessions(profile: string): Promise<{ sessions: ChatSessionSummary[] }>;
   getAllChatSessions(): Promise<{ projects: ChatSessionProjectGroup[] }>;
+  /** Message-text search over the stored chat history (server-side caps apply). */
+  searchChats(query: string, options?: { profile?: string; includeArchived?: boolean; signal?: AbortSignal }): Promise<ChatSearchResponse>;
   /** Agent CLIs running on this device outside the factory. */
   /** Per role and model, what the ledger says (delivered rate with confidence, validation, review acceptance, tokens). */
   getRoleMetrics(profile: string | undefined, since: string): Promise<import('@git-agent-harness/contracts').RoleMetricsReport>;
@@ -885,6 +888,13 @@ export const gahApi: GahDataSource = {
   },
   getAllChatSessions() {
     return getJson<{ projects: ChatSessionProjectGroup[] }>('/api/manager-chat/sessions/all');
+  },
+  searchChats(query, options) {
+    return getJson<ChatSearchResponse>('/api/manager-chat/search', {
+      q: query,
+      ...(options?.profile ? { profile: options.profile } : {}),
+      ...(options?.includeArchived ? { includeArchived: 'true' } : {})
+    }, options?.signal);
   },
   getFactoryRunOutput(runId, after, full = false, log = null) {
     return getJson<import('@git-agent-harness/contracts').FactoryRunOutput>(`/api/factory-runs/${encodeURIComponent(runId)}/output`, { after: String(after), ...(full ? { full: '1' } : {}), ...(log ? { log } : {}) });

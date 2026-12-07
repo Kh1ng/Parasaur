@@ -140,6 +140,7 @@ import { ChatRewindError, rewindChatSession, undoChatRewind } from './managerCha
 import { PreviewTargetRefusedError } from './managerChat/previewProxy.js';
 import { reclaimChatSessions } from './managerChat/chatMaintenance.js';
 import { getSession, listAllChatSessions, resolveSessionCwd, chatSessionStoreOptions } from './managerChat/chatSessions.js';
+import { MAX_CHAT_SEARCH_QUERY_LENGTH, searchChatMessages } from './managerChat/chatSearch.js';
 import { usageRollup } from './managerChat/usageRollup.js';
 import { MessagingBridge } from './managerChat/messagingBridge.js';
 import { projectRoutes } from './projectRoutes.js';
@@ -2445,6 +2446,59 @@ export function createServer(
   app.get('/api/manager-chat/sessions', (req, res) => {
     const profile = typeof req.query.profile === 'string' ? req.query.profile : defaultProfile();
     res.json({ sessions: listChatSessions(profile) });
+  });
+
+  // Message-text search over the stored session logs (one store, no copy).
+  // Same surface as the other chat routes: authenticated above, and the
+  // worker route guard answers 409 on execution workers like chat listing.
+  // Archived chats only match when explicitly asked for. The scan is
+  // rate-limited, and each request's scan stops when that request closes --
+  // independent clients never cancel each other (the rail already aborts its
+  // own superseded request). The query/result caps inside searchChatMessages
+  // bound each scan.
+  const searchLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: 20,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'rate_limited', message: 'Too many searches. Retry in a minute.' }
+  });
+  app.get('/api/manager-chat/search', searchLimiter, async (req, res) => {
+    const rawQuery = req.query.q;
+    if (typeof rawQuery !== 'string' || rawQuery.trim() === '') {
+      res.status(400).json({ error: 'invalid_query', message: 'Provide a non-empty q query parameter.' });
+      return;
+    }
+    if (rawQuery.length > MAX_CHAT_SEARCH_QUERY_LENGTH) {
+      res.status(400).json({ error: 'invalid_query', message: `q must be at most ${MAX_CHAT_SEARCH_QUERY_LENGTH} characters.` });
+      return;
+    }
+    // An absent profile means all projects; a supplied one must be a single
+    // well-formed name (repeated/empty/over-long values are rejected instead
+    // of silently widening the scan to every project).
+    let profile: string | undefined;
+    if (req.query.profile !== undefined) {
+      const value = req.query.profile;
+      if (typeof value !== 'string' || value.length === 0 || value.length > 128 || value.trim() !== value || /[\x00-\x1f\x7f]/.test(value)) {
+        res.status(400).json({ error: 'invalid_profile', message: 'profile must be a single project name of at most 128 characters.' });
+        return;
+      }
+      profile = value;
+    }
+    const includeArchived = req.query.includeArchived === 'true' || req.query.includeArchived === '1';
+    const controller = new AbortController();
+    let clientGone = false;
+    const onClose = () => { clientGone = true; controller.abort(); };
+    req.on('close', onClose);
+    try {
+      res.json(await searchChatMessages(rawQuery, { profile, includeArchived, signal: controller.signal }));
+    } catch (error) {
+      if (clientGone || res.writableEnded) return; // the caller disconnected mid-scan
+      // Stable error code, no internals: messages can embed filesystem paths.
+      res.status(502).json({ error: 'search_failed', message: 'Failed to search chat history' });
+    } finally {
+      req.off('close', onClose);
+    }
   });
 
   // Cross-project listing for the chat picker: every project's sessions,

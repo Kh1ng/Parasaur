@@ -78,11 +78,20 @@ function parseEventLine(line: string): ChatSessionEvent | null {
   }
 }
 
+/** Parse one JSONL log line, skipping malformed ones. Exported so async
+ * scanners can parse in bounded chunks and yield inside a large log. */
+export const parseLogLine = parseEventLine;
+
 /** Read the full log, skipping malformed lines. Returns events in order. */
 export function readLog(profile: string, opts: SessionLogOptions = {}): ChatSessionEvent[] {
   const path = chatLogPath(profile, opts);
   if (!existsSync(path)) return [];
-  const text = readFileSync(path, 'utf8');
+  return parseLogText(readFileSync(path, 'utf8'));
+}
+
+/** Parse JSONL log text, skipping malformed lines. Shared by the sync reader
+ * and the chunked async scanners so both accept exactly the same lines. */
+export function parseLogText(text: string): ChatSessionEvent[] {
   const events: ChatSessionEvent[] = [];
   for (const line of text.split('\n')) {
     const event = parseEventLine(line);
@@ -390,9 +399,21 @@ export function foldSession(
   opts: SessionLogOptions = {},
   repairInterrupted = true
 ): ChatSessionView {
-  const raw = loadLog(profile, opts, repairInterrupted);
+  const events = loadLog(profile, opts, repairInterrupted);
+  const folded = foldEvents(events);
+  return { profile, ...folded };
+}
+
+/** Fold visible events into the transcript while keeping the raw log cursor.
+ * This never repairs the log, so read-only consumers like chat search can
+ * fold safely and get the same rewind visibility as history. */
+export function foldEvents(raw: ChatSessionEvent[]): Omit<ChatSessionView, 'profile'> {
   const events = visibleEvents(raw);
   const turns: ChatTranscriptTurn[] = [];
+  // Tool-call position by call id: the pending event is replaced in place by
+  // its completed/failed update. A Map keeps the fold linear -- a findIndex
+  // scan per tool/call event made folding large logs quadratic.
+  const toolTurnByCallId = new Map<string, number>();
   let streaming: ChatSessionView['streaming'] = null;
   let cursor = raw.reduce((highest, event) => Math.max(highest, event.seq), 0);
   let partialText = '';
@@ -409,11 +430,11 @@ export function foldSession(
       case 'turn/end':
         if (openTurn === e.turn) {
           if ((e.reason.kind === 'interrupted' || e.reason.kind === 'cancelled') && partialText) {
-            turns.push({ role: 'assistant', text: partialText, timestamp: e.timestamp });
+            turns.push({ role: 'assistant', text: partialText, timestamp: e.timestamp, seq: e.seq, rowId: `seq:${e.seq}` });
             // A deliberate cancel is distinguishable from a crash repair:
             // mark it explicitly in the rendered transcript.
             if (e.reason.kind === 'cancelled') {
-              turns.push({ role: 'system', text: '[cancelled]', timestamp: e.timestamp });
+              turns.push({ role: 'system', text: '[cancelled]', timestamp: e.timestamp, seq: e.seq, rowId: `seq:${e.seq}#cancelled` });
             }
           }
           openTurn = null;
@@ -427,6 +448,8 @@ export function foldSession(
             role: 'user',
             text: e.text,
             timestamp: e.timestamp,
+            seq: e.seq,
+            rowId: `seq:${e.seq}`,
             ...(e.source === 'prompt' && !e.seed ? { turn: e.turn } : {}),
             ...(e.attachments && e.attachments.length > 0 ? { attachments: e.attachments } : {})
           });
@@ -440,6 +463,8 @@ export function foldSession(
           role: 'assistant',
           text: e.text,
           timestamp: e.timestamp,
+          seq: e.seq,
+          rowId: `seq:${e.seq}`,
           backend: e.backend,
           model: e.model,
           usage: e.usage, nodeId: e.nodeId, nodeName: e.nodeName
@@ -449,11 +474,12 @@ export function foldSession(
       case 'tool/call': {
         // Slice 3: latest event per toolCallId wins -- the pending event is
         // replaced in place by its completed/failed update.
-        const existing = turns.findIndex((t) => t.tool?.toolCallId === e.toolCallId);
         const turn: ChatTranscriptTurn = {
           role: 'tool',
           text: e.summary ?? e.title,
           timestamp: e.timestamp,
+          seq: e.seq,
+          rowId: `tool:${e.toolCallId}`,
           tool: {
             toolCallId: e.toolCallId,
             name: e.name,
@@ -464,12 +490,16 @@ export function foldSession(
             summary: e.summary
           }
         };
-        if (existing >= 0) turns[existing] = turn;
-        else turns.push(turn);
+        const existing = toolTurnByCallId.get(e.toolCallId);
+        if (existing !== undefined) turns[existing] = turn;
+        else {
+          toolTurnByCallId.set(e.toolCallId, turns.length);
+          turns.push(turn);
+        }
         break;
       }
       case 'permission/request':
-        turns.push({ role: 'system', text: `[permission requested] ${e.title}`, timestamp: e.timestamp });
+        turns.push({ role: 'system', text: `[permission requested] ${e.title}`, timestamp: e.timestamp, seq: e.seq, rowId: `seq:${e.seq}` });
         permission = {
           turn: e.turn,
           permissionId: e.permissionId,
@@ -482,40 +512,46 @@ export function foldSession(
         turns.push({
           role: 'system',
           text: permissionDecisionText(e),
-          timestamp: e.timestamp
+          timestamp: e.timestamp,
+          seq: e.seq,
+          rowId: `seq:${e.seq}`
         });
         if (permission?.permissionId === e.permissionId) permission = null;
         break;
       case 'tool/result':
-        turns.push({ role: 'system', text: `[${e.name}] ${e.text}`, timestamp: e.timestamp });
+        turns.push({ role: 'system', text: `[${e.name}] ${e.text}`, timestamp: e.timestamp, seq: e.seq, rowId: `seq:${e.seq}` });
         break;
       case 'harness/error':
-        turns.push({ role: 'system', text: `[error] ${e.text}`, timestamp: e.timestamp });
+        turns.push({ role: 'system', text: `[error] ${e.text}`, timestamp: e.timestamp, seq: e.seq, rowId: `seq:${e.seq}` });
         break;
       case 'human/command':
         if (turns.at(-1)?.role !== 'assistant' || turns.at(-1)?.text !== e.result) {
-          turns.push({ role: 'system', text: `/${e.command} ${e.result}`.trim(), timestamp: e.timestamp });
+          turns.push({ role: 'system', text: `/${e.command} ${e.result}`.trim(), timestamp: e.timestamp, seq: e.seq, rowId: `seq:${e.seq}` });
         }
         break;
       case 'handoff':
         turns.push({
           role: 'system',
           text: `[handoff: ${e.from} → ${e.to}] ${e.reason}`,
-          timestamp: e.timestamp
+          timestamp: e.timestamp,
+          seq: e.seq,
+          rowId: `seq:${e.seq}`
         });
         break;
       case 'skills/applied':
         turns.push({
           role: 'system',
           text: `[skills · ${e.backend} · ${e.source}] ${e.skills.length > 0 ? e.skills.map((skill) => `${skill.id}@${skill.version}`).join(', ') : 'none'}`,
-          timestamp: e.timestamp
+          timestamp: e.timestamp,
+          seq: e.seq,
+          rowId: `seq:${e.seq}`
         });
         break;
       case 'compaction/start':
       case 'compaction/end':
         break;
       case 'compaction/summary':
-        turns.push({ role: 'system', text: `Compacted: ${e.summary}`, timestamp: e.timestamp });
+        turns.push({ role: 'system', text: `Compacted: ${e.summary}`, timestamp: e.timestamp, seq: e.seq, rowId: `seq:${e.seq}` });
         break;
     }
   }
@@ -524,7 +560,7 @@ export function foldSession(
     streaming = { turn: openTurn, partialText };
   }
 
-  return { profile, cursor, turns, streaming, permission, rewind: { undo: undoableRewind(raw) !== null } };
+  return { cursor, turns, streaming, permission, rewind: { undo: undoableRewind(raw) !== null } };
 }
 
 function permissionDecisionText(event: Extract<ChatSessionEvent, { type: 'permission/decision' }>): string {
