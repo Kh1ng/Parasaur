@@ -387,6 +387,20 @@ describe('getBranchDiff', () => {
     assert.equal(patch, '', 'oversized envelope is dropped whole, never sent');
   });
 
+  test('an expired request deadline aborts the diff instead of running every git call', async () => {
+    const dir = realpathSync(initRepo());
+    writeFileSync(join(dir, 'a.txt'), 'hello\n');
+    execFileSync('git', ['-C', dir, 'add', 'a.txt']);
+    const started = Date.now();
+    await assert.rejects(
+      () => getWorktreeDiff(dir, { deadline: Date.now() - 1 }),
+      /timed out|failed/i
+    );
+    // Bounded: the whole call returns in well under the route deadline instead
+    // of running the full diff pipeline.
+    assert.ok(Date.now() - started < 5000, 'deadline abort must be fast');
+  });
+
   test('a normal-sized patch is not marked truncated', async () => {
     const origin = mkdtempSync(join(tmpdir(), 'gah-gitdiff-envelope-ok-origin-'));
     execFileSync('git', ['init', '--bare', '--initial-branch=main', origin]);
