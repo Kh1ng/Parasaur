@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { THEMES } from './themes.js';
+import { BUILTIN_TOKENS, THEMES } from './themes.js';
 
 // A token a theme block leaves out silently falls back to Dark's value (the
 // `:root` block), and the contrast test would then pass on Dark's numbers.
@@ -30,4 +30,14 @@ test.each(THEMES.map((theme) => [theme.id, theme] as const))('%s declares every 
   expect(darkTokens.filter((name) => !declared.has(name))).toEqual([]);
   const page = declared.get('--surface-page')!.split(/\s+/).map(Number);
   expect(theme.chrome).toBe(`#${page.map((channel) => channel.toString(16).padStart(2, '0')).join('')}`);
+});
+
+// Custom themes duplicate and fall back to BUILTIN_TOKENS, so the table and
+// index.css must agree exactly.
+test.each(THEMES.map((theme) => [theme.id, theme] as const))('%s token table matches index.css', (id) => {
+  const declared = tokens(themeBlock(id)!);
+  for (const [token, value] of Object.entries(BUILTIN_TOKENS[id])) {
+    expect(declared.get(`--${token}`)).toEqual(value);
+  }
+  expect(Object.keys(BUILTIN_TOKENS[id])).toHaveLength(darkTokens.length);
 });

@@ -7,17 +7,25 @@
  */
 import { create } from 'zustand';
 import { readNavigation, updateNavigation } from '../lib/navigationState.js';
-import { applyTheme, DEFAULT_THEME, isTheme, type Theme } from '../lib/themes.js';
+import { applyThemeSelection, DEFAULT_THEME, isTheme, type CustomTheme, type Theme } from '../lib/themes.js';
+import { readCustomThemes, writeCustomThemes } from '../lib/customThemes.js';
 
 export type { Theme } from '../lib/themes.js';
 
+/** A theme selection: a built-in theme id or a custom theme's id. */
+export type ThemeSelection = Theme | string;
+
 interface UiStoreState {
-  theme: Theme;
+  theme: ThemeSelection;
+  /** User-defined themes, persisted in localStorage like the theme choice. */
+  customThemes: CustomTheme[];
+  /** Validate and persist the list; reverting to Dark if the applied theme was removed. */
+  saveCustomThemes: (themes: CustomTheme[]) => void;
   profileOverride: string | null;
   /** Pop a new notification open under the bell for a few seconds. */
   notificationPopups: boolean;
   setNotificationPopups: (enabled: boolean) => void;
-  setTheme: (theme: Theme) => void;
+  setTheme: (theme: ThemeSelection) => void;
   setProfileOverride: (profile: string | null) => void;
   /** The project switcher asked for a form another view owns: the chat's project rail import, or the Profile sidebar's add. */
   pendingAction: 'import' | 'create' | null;
@@ -32,14 +40,34 @@ interface UiStoreState {
   clearChatRequest: () => void;
 }
 
-function initialTheme(): Theme {
-  if (typeof window === 'undefined') return DEFAULT_THEME;
-  const stored = window.localStorage.getItem('gah-theme');
-  return isTheme(stored) ? stored : DEFAULT_THEME;
+/** Corrupt custom-theme storage degrades to an empty list, never a broken app. */
+function initialCustomThemes(): CustomTheme[] {
+  if (typeof window === 'undefined') return [];
+  return readCustomThemes(window.localStorage);
 }
 
-export const useUiStore = create<UiStoreState>((set) => ({
-  theme: initialTheme(),
+function initialTheme(customThemes: readonly CustomTheme[]): ThemeSelection {
+  if (typeof window === 'undefined') return DEFAULT_THEME;
+  const stored = window.localStorage.getItem('gah-theme');
+  if (stored === null) return DEFAULT_THEME;
+  if (isTheme(stored) || customThemes.some((theme) => theme.id === stored)) return stored;
+  // The selected custom theme did not survive validation: fall back to a built-in one.
+  return DEFAULT_THEME;
+}
+
+const startingCustomThemes = initialCustomThemes();
+
+export const useUiStore = create<UiStoreState>((set, get) => ({
+  theme: initialTheme(startingCustomThemes),
+  customThemes: startingCustomThemes,
+  saveCustomThemes: (themes) => {
+    const customThemes = typeof window === 'undefined' ? themes : writeCustomThemes(window.localStorage, themes);
+    set({ customThemes });
+    const { theme } = get();
+    if (!isTheme(theme) && !customThemes.some((entry) => entry.id === theme)) {
+      get().setTheme(DEFAULT_THEME);
+    }
+  },
   profileOverride: typeof window === 'undefined' ? null : readNavigation().profile,
   notificationPopups: typeof window === 'undefined' || window.localStorage.getItem('gah-notification-popups') !== 'false',
   setNotificationPopups: (notificationPopups) => {
@@ -47,7 +75,9 @@ export const useUiStore = create<UiStoreState>((set) => ({
     set({ notificationPopups });
   },
   setTheme: (theme) => {
-    applyTheme(theme);
+    const { customThemes } = get();
+    if (!isTheme(theme) && !customThemes.some((entry) => entry.id === theme)) return;
+    applyThemeSelection(theme, customThemes);
     if (typeof window !== 'undefined') {
       window.localStorage.setItem('gah-theme', theme);
     }
