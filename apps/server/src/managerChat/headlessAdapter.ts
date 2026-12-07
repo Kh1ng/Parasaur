@@ -36,6 +36,8 @@ import type { ManagerConversation, ManagerAdapter, ManagerCommandInfo, ManagerMo
 import { isInsideWorkingDirectory } from './permissionPolicy.js';
 import { createAgyModelOptions } from './agyModels.js';
 import { agentChildEnv } from './childEnv.js';
+import type { McpServer } from '@agentclientprotocol/sdk';
+import { vibeMcpServers } from './mcpServers.js';
 
 export type { ManagerCommandInfo, ManagerModelInfo };
 
@@ -79,8 +81,9 @@ export interface HeadlessBackendSpec {
    * for one or both (e.g. vibe) may ignore the argument entirely. */
   turnArgs: (opts?: { model?: string | null; reasoningEffort?: string | null }) => string[];
   /** Encode this turn's full prompt (history already replayed in) for the
-   * backend's stdin channel. */
-  encodeStdin: (prompt: string) => string;
+   * backend's stdin channel. Only a backend that takes managed MCP servers
+   * (Vibe) reads `mcpServers`; resolution already skipped the rest. */
+  encodeStdin: (prompt: string, mcpServers?: McpServer[]) => string;
   /** Extra environment resolved for this GAH profile and this turn's pinned
    * model, for backends whose model selection is an env the child reads
    * (OpenHands' LLM_MODEL) rather than a CLI flag. Secret values stay in
@@ -289,7 +292,7 @@ export function createHeadlessBackend(spec: HeadlessBackendSpec, options: {
           // finish writing; a write past that point would otherwise raise an
           // unhandled EPIPE and crash the server.
           child.stdin.on('error', () => {});
-          child.stdin.write(spec.encodeStdin(prompt));
+          child.stdin.write(spec.encodeStdin(prompt, input.mcpServers ?? []));
           child.stdin.end();
 
           const killTimer = setTimeout(() => {
@@ -493,9 +496,13 @@ export function createHeadlessBackend(spec: HeadlessBackendSpec, options: {
  * terminal (as under this server) and discards the prompt it just read. This
  * bridge drains stdin first, so that call sees EOF and returns None — our
  * sys.argv prompt wins instead. Confirmed against the installed CLI. */
+// The first stdin line is the managed MCP server list for Vibe's documented
+// VIBE_MCP_SERVERS config layer, set for this process only so the user's
+// ~/.vibe/config.toml is never rewritten; the rest is the prompt.
 const VIBE_STDIN_BRIDGE = [
-  'import sys',
-  'prompt = sys.stdin.buffer.read().decode("utf-8", "replace")',
+  'import os, sys',
+  'servers, _, prompt = sys.stdin.buffer.read().decode("utf-8", "replace").partition("\\n")',
+  'if servers != "[]": os.environ["VIBE_MCP_SERVERS"] = servers',
   'sys.argv = ["vibe", "-p", prompt, "--output", "text"]',
   'from vibe.cli.entrypoint import main',
   'sys.exit(main())'
@@ -567,7 +574,7 @@ export function vibeBackendSpec(overrides: {
       };
     },
     applyModel: ({ profile }, modelId) => runVibeSetModel(profile, overrides.instance, modelId),
-    encodeStdin: (prompt) => prompt,
+    encodeStdin: (prompt, mcpServers = []) => `${JSON.stringify(vibeMcpServers(mcpServers))}\n${prompt}`,
     decodeToolRequest: decodeVibeToolRequest
   };
 }

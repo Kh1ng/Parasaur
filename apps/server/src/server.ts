@@ -18,6 +18,7 @@ import { workerMemoryRouter } from './workerMemory.js';
 import { paidRouteApprovalsRouter } from './paidRouteApprovals.js';
 import { externalApprovalsRouter } from './externalApprovals.js';
 import { backendInstancesRouter } from './backendInstances.js';
+import { mcpServersRouter } from './mcpServerRoutes.js';
 import { pmPlansRouter } from './pmPlans.js';
 import { planningRouter } from './planning.js';
 import { nodeSetupRouter } from './nodeSetup.js';
@@ -595,6 +596,7 @@ export function createServer(
   app.use('/api/route-approvals', paidRouteApprovalsRouter(mutation));
   app.use('/api/external-approvals', externalApprovalsRouter(mutation));
   app.use('/api/backend-instances', backendInstancesRouter(mutation));
+  if (node.role === 'central') app.use('/api/mcp-servers', rateLimit({ windowMs: 60_000, limit: 60, standardHeaders: true, legacyHeaders: false }), mcpServersRouter(mutation));
   if (node.role === 'central') {
     app.use('/api/cli-router', rateLimit({
       windowMs: 60_000,

@@ -72,6 +72,8 @@ export interface ManagerAdapter extends ManagerBackendInfo {
       }) => void;
       /** Permission round-trip (slice 3). */
       requestPermission?: (request: PermissionAsk) => Promise<string>;
+      /** Managed MCP servers for this project and backend (mcpServers.ts). */
+      mcpServers?: import('@agentclientprotocol/sdk').McpServer[];
     }
   ): Promise<{ reply: string; model: string | null; usage: ChatUsage | null }>;
   listCommands(gahProfile: string): Promise<ManagerCommandInfo[]>;

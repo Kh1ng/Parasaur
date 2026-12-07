@@ -10,6 +10,7 @@ import { FRONTEND_BUILD } from '../components/Navbar.js';
 import { PageHeader } from '../components/ui/PageHeader.js';
 import { EmptyState } from '../components/ui/EmptyState.js';
 import { SkillBankSettingsSection } from '../components/SkillBankSettingsSection.js';
+import { McpServersSettingsSection } from '../components/McpServersSettingsSection.js';
 import { StatusBadge } from '../components/ui/StatusBadge.js';
 import { ExternalAnchor } from '../components/ExternalAnchor.js';
 import { ThemePicker } from '../components/ThemePicker.js';
@@ -21,9 +22,9 @@ import type { ManagerChatSettingsSummary, ManagerChatSettingsUpdate, ProfileSumm
 
 const SETTINGS_REFRESH_MS = 60 * 1000;
 const SETTINGS_SECTIONS_KEY = 'gah.settings.openSections';
-type SettingsSectionId = 'general' | 'skills' | 'memory';
-const SETTINGS_SECTION_IDS: SettingsSectionId[] = ['general', 'skills', 'memory'];
-const SETTINGS_SECTION_TITLES: Record<SettingsSectionId, string> = { general: 'General', skills: 'Skill bank', memory: 'TDAI / memory' };
+type SettingsSectionId = 'general' | 'skills' | 'mcp' | 'memory';
+const SETTINGS_SECTION_IDS: SettingsSectionId[] = ['general', 'skills', 'mcp', 'memory'];
+const SETTINGS_SECTION_TITLES: Record<SettingsSectionId, string> = { general: 'General', skills: 'Skill bank', mcp: 'MCP servers', memory: 'TDAI / memory' };
 
 /** What the search bar finds: each card's heading, the section that holds it
  * (none for the cards above the sections), and words people look for it by.
@@ -39,6 +40,7 @@ const SETTINGS_INDEX: { heading: string; section: SettingsSectionId | null; keyw
   { heading: 'Diagnostics', section: 'general', keywords: 'debug ram memory usage export bundle report bug' },
   { heading: 'Agent backends', section: 'general', keywords: 'providers eligibility availability quota' },
   { heading: 'Central skill bank', section: 'skills', keywords: 'skills versions' },
+  { heading: 'MCP servers', section: 'mcp', keywords: 'mcp tools servers model context protocol import detected' },
   { heading: 'TDAI memory gateway', section: 'memory', keywords: 'memory recall context policy credentials' },
   { heading: 'Memory gateway', section: 'memory', keywords: 'memory setup install' }
 ];
@@ -178,6 +180,7 @@ export function SettingsPage() {
         <div className="grid gap-3 sm:grid-cols-2">
           <SettingsSectionButton id="general" title={SETTINGS_SECTION_TITLES.general} description="Appearance, chat, updates, and backends." open={openSections.has('general')} onToggle={setSectionOpen} />
           <SettingsSectionButton id="skills" title={SETTINGS_SECTION_TITLES.skills} description="Versioned skills available to backends." open={openSections.has('skills')} onToggle={setSectionOpen} />
+          <SettingsSectionButton id="mcp" title={SETTINGS_SECTION_TITLES.mcp} description="Tool servers given to chat agents." open={openSections.has('mcp')} onToggle={setSectionOpen} />
           <SettingsSectionButton id="memory" title={SETTINGS_SECTION_TITLES.memory} description="Gateway health, credentials, and recall policy." open={openSections.has('memory')} onToggle={setSectionOpen} />
         </div>
 
@@ -235,6 +238,10 @@ export function SettingsPage() {
 
         {openSections.has('skills') && <SettingsSectionPanel id="skills">
           <SkillBankSettingsSection />
+        </SettingsSectionPanel>}
+
+        {openSections.has('mcp') && <SettingsSectionPanel id="mcp">
+          <McpServersSettingsSection configuredProfiles={configuredProfiles} />
         </SettingsSectionPanel>}
 
         {openSections.has('memory') && <SettingsSectionPanel id="memory">

@@ -88,6 +88,9 @@ apps/server/config/coordinator-identity.json
 config/coordinator-identity.json
 apps/server/config/manager-chat-settings.json
 config/manager-chat-settings.json
+# Managed MCP servers; the secrets file holds env and header values.
+**/config/mcp-servers.json
+**/config/mcp-server-secrets.json
 config/dispatch-leases.json
 config/activity.jsonl
 apps/server/config/activity.jsonl

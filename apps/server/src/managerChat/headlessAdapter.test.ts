@@ -262,7 +262,8 @@ test('Vibe argv is fixed and content-free regardless of prompt; the prompt trave
   assert.deepEqual(args.slice(0, 2), ['/fake/python3', '-c']);
   assert.equal(args.length, 3, 'interpreter, -c, and one fixed bridge script — nothing else');
   assert.match(args[2], /sys\.argv/, 'the bridge sets sys.argv in-process rather than relying on exec argv');
-  assert.equal(spec.encodeStdin('anything, arbitrarily large'), 'anything, arbitrarily large');
+  // The first line carries the managed MCP server list (none here); the prompt follows.
+  assert.equal(spec.encodeStdin('anything, arbitrarily large'), '[]\nanything, arbitrarily large');
 });
 
 test('OpenHands reads the replayed prompt from /dev/stdin and receives profile credentials only through env', async () => {

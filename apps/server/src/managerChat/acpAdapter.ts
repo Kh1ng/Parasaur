@@ -259,6 +259,10 @@ interface ProfileConnection {
   cwd: string;
   /** SpawnSpec.bundledRuntime of the spawn that started this connection. */
   bundledRuntime: boolean | undefined;
+  /** Managed MCP servers for this conversation's sessions (see mcpServers.ts). */
+  mcpServers: acp.McpServer[];
+  /** The agent's initialize response advertised HTTP MCP transport. */
+  mcpHttp: boolean;
   models: ManagerModelInfo[];
   currentModelId: string | null;
   modelConfigId: string | null;
@@ -500,7 +504,12 @@ export function createAcpBackend(
     state.client.sessionCostUsd = 0;
     state.client.usageUpdate = null;
     state.client.cumulativeUsage = null;
-    const session = await state.connection.newSession({ cwd: state.cwd, mcpServers: [] });
+    const mcpServers = state.mcpServers.filter((server) => !('type' in server) || (server.type === 'http' && state.mcpHttp));
+    if (mcpServers.length < state.mcpServers.length) {
+      const skipped = state.mcpServers.filter((server) => !mcpServers.includes(server)).map((server) => server.name);
+      console.warn(`[mcp] ${label} does not advertise HTTP MCP; this session did not receive ${skipped.join(', ')}.`);
+    }
+    const session = await state.connection.newSession({ cwd: state.cwd, mcpServers });
     state.sessionId = session.sessionId;
     state.client.configOptions = session.configOptions ?? [];
     updateSessionConfig(state, state.client.configOptions);
@@ -516,7 +525,7 @@ export function createAcpBackend(
     }
   }
 
-  async function connect(conversation: ManagerConversation, cwd?: string): Promise<ProfileConnection> {
+  async function connect(conversation: ManagerConversation, cwd?: string, mcpServers?: acp.McpServer[]): Promise<ProfileConnection> {
     const { key: gahProfile } = conversation;
     const pending = starting.get(gahProfile);
     if (pending) return pending.promise;
@@ -526,13 +535,13 @@ export function createAcpBackend(
       return existing;
     }
     const controller = new AbortController();
-    const promise = startConnection(conversation, cwd, controller.signal);
+    const promise = startConnection(conversation, cwd, mcpServers, controller.signal);
     starting.set(gahProfile, { controller, promise });
     try { return await promise; }
     finally { if (starting.get(gahProfile)?.promise === promise) starting.delete(gahProfile); }
   }
 
-  async function startConnection(conversation: ManagerConversation, cwd: string | undefined, signal: AbortSignal): Promise<ProfileConnection> {
+  async function startConnection(conversation: ManagerConversation, cwd: string | undefined, mcpServers: acp.McpServer[] | undefined, signal: AbortSignal): Promise<ProfileConnection> {
     const { key: gahProfile } = conversation;
     const workspaceEnv = await options.environment?.(conversation, signal);
     signal.throwIfAborted();
@@ -557,6 +566,8 @@ export function createAcpBackend(
       sessionId: '',
       cwd: cwd ?? process.cwd(),
       bundledRuntime: spec.bundledRuntime,
+      mcpServers: mcpServers ?? [],
+      mcpHttp: false,
       models: [],
       currentModelId: null,
       modelConfigId: null,
@@ -602,6 +613,7 @@ export function createAcpBackend(
         });
         const steering = initialized._meta?.steering as { supported?: unknown } | undefined;
         state.steeringSupported = steering?.supported === true;
+        state.mcpHttp = initialized.agentCapabilities?.mcpCapabilities?.http === true;
         await startSession(state);
       })(),
       spawnFailed
@@ -660,10 +672,21 @@ export function createAcpBackend(
        * Applied like model: only when the backend advertises the
        * thought_level control and the value differs from current. */
       reasoningEffort?: string | null;
+      /** Managed MCP servers, resolved on central for this project and
+       * backend. Undefined keeps the session's current list. */
+      mcpServers?: acp.McpServer[];
     }
   ): Promise<{ reply: string; model: string | null; usage: ChatUsage | null }> {
     const { key: gahProfile } = conversation;
-    const state = await connect(conversation, input.cwd);
+    const state = await connect(conversation, input.cwd, input.mcpServers);
+    // ACP fixes MCP servers at session/new. A changed list (or a connection a
+    // model listing opened without one) starts a fresh session; the history
+    // replay below restores the conversation into it.
+    if (input.mcpServers && JSON.stringify(input.mcpServers) !== JSON.stringify(state.mcpServers)) {
+      state.mcpServers = input.mcpServers;
+      await startSession(state, true);
+      state.knownHistory = [];
+    }
     if (input.model && input.model !== state.currentModelId && state.models.some((m) => m.id === input.model)) {
       await selectModel(state, input.model);
     }

@@ -26,6 +26,7 @@ test('remote agent runs only in the worker profile and streams permission, steer
   let entered!: () => void;
   let finishExecution!: () => Promise<void>;
   const running = new Promise<void>(resolve => { entered = resolve; });
+  const mcpServers = [{ name: 'files', command: 'mcp-files', args: ['--root', '/w'], env: [{ name: 'FILES_TOKEN', value: 'worker-fixture-secret' }] }];
   const adapter: ManagerAdapter = {
     id: 'claude', displayName: 'Claude', implemented: true,
     async runTurn({ key, profile: gahProfile }, input) {
@@ -38,6 +39,8 @@ test('remote agent runs only in the worker profile and streams permission, steer
       calls++;
       assert.equal(key, 'demo#test-session');
       assert.equal(input.cwd, cwd);
+      // Central's resolved MCP list crosses the worker boundary intact.
+      if (input.prompt === 'read') assert.deepEqual(input.mcpServers, mcpServers);
       if (input.prompt === 'wait') { entered(); return new Promise(resolve => { finishExecution = async () => {
         assert.equal(await input.requestPermission!({ title: 'Late permission', locations: [], options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }] }), 'cancelled');
         resolve({ reply: '', model: null, usage: null });
@@ -89,7 +92,7 @@ test('remote agent runs only in the worker profile and streams permission, steer
     assert.equal(getSession('demo', 'bad-turn', { stateDir: join(root, 'worker-state') }), null, 'invalid input must not create a workspace');
     const chunks: string[] = [];
     const result = await remote.runTurn({ key: 'central-conversation-key', profile: 'demo' }, {
-      prompt: 'read', history: [], cwd: '/forbidden-central-path',
+      prompt: 'read', history: [], cwd: '/forbidden-central-path', mcpServers,
       onChunk: chunk => chunks.push(chunk), onToolResult: (name, text) => chunks.push(`${name}:${text}`),
       requestPermission: async request => { assert.equal(request.title, 'Read worker file?'); return 'allow-once'; }
     });

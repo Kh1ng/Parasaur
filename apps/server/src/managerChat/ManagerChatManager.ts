@@ -65,6 +65,7 @@ import { reportChatTurn } from '../authHealth.js';
 import { resolveChatProject } from '../projectCatalog.js';
 import { createWorkspace, getSession, sessionBranchName, storeSession } from './chatSessions.js';
 import type { ManagerAdapter } from './registry.js';
+import { resolveMcpServers } from './mcpServers.js';
 import { chatTitleInput, helperFallback, recordHelperUsage, runHelperTask, type HelperTaskResult } from './helperTasks.js';
 
 // Serializes turns per profile -- without this, two concurrent messages for
@@ -794,6 +795,7 @@ export async function runTurn(
           cwd: context.cwd,
           model,
           reasoningEffort,
+          mcpServers: resolveMcpServers(profile, backendId),
           onToolCall,
           requestPermission: (request) => new Promise<string>((resolve, reject) => {
             // One live permission at a time per turn: the backend blocks

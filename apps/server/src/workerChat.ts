@@ -14,6 +14,7 @@ import type { WorkerChatEvent } from './workerChatProtocol.js';
 import { chatTitleInput, commitMessageInput, linkedIssueNumbers, prSummaryInput, runHelperTask } from './managerChat/helperTasks.js';
 import { fetchLinkedChatIssues } from './managerChat/issueChats.js';
 import { validHelperRoute } from './managerChat/settingsStore.js';
+import { parseResolvedMcpServers } from './managerChat/mcpServers.js';
 import { localChatAccounts } from './chatAccounts.js';
 
 interface ActiveExecution {
@@ -135,6 +136,9 @@ export function createWorkerChatRouter(deps: {
         || body.history.length > 2000 || !body.history.every((turn: ChatTranscriptTurn) => turn && ['user', 'assistant', 'system', 'tool'].includes(turn.role) && typeof turn.text === 'string'))) {
         return void res.status(400).json({ error: 'Invalid worker turn.' });
       }
+      let mcpServers: ReturnType<typeof parseResolvedMcpServers>;
+      try { mcpServers = parseResolvedMcpServers(body.action === 'run' ? body.mcpServers : undefined); }
+      catch { return void res.status(400).json({ error: 'Invalid worker turn.' }); }
       if (['cancel', 'steer', 'permission'].includes(body.action)) {
         const execution = active.get(body.requestId);
         if (!execution || execution.key !== key) return void res.status(409).json({ error: 'No matching worker turn is active.' });
@@ -296,7 +300,7 @@ export function createWorkerChatRouter(deps: {
       res.once('close', disconnect);
       try {
         const run = Promise.resolve().then(() => adapter.runTurn({ key, profile: body.profile }, {
-          prompt: body.prompt, history: body.history, cwd, model: settings.model, reasoningEffort: settings.reasoningEffort,
+          prompt: body.prompt, history: body.history, cwd, model: settings.model, reasoningEffort: settings.reasoningEffort, mcpServers,
           onChunk: text => emit({ type: 'chunk', text }),
           onToolResult: (name, text) => emit({ type: 'toolResult', name, text }),
           onToolCall: tool => emit({ type: 'toolCall', tool }),

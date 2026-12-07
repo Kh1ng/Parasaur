@@ -48,7 +48,17 @@ lines.on('line', (line) => {
     return;
   }
   if (request.method === 'initialize') {
-    respond({ jsonrpc: '2.0', id: request.id, result: { protocolVersion: request.params.protocolVersion, _meta: { steering: { supported: true } } } });
+    respond({ jsonrpc: '2.0', id: request.id, result: { protocolVersion: request.params.protocolVersion, _meta: { steering: { supported: true } },
+      ...(mode === 'mcp' ? { agentCapabilities: { mcpCapabilities: { http: false } } } : {}) } });
+    return;
+  }
+  if (mode === 'mcp' && request.method === 'session/new') {
+    fs.appendFileSync(spawnCountPath + '.mcp', JSON.stringify(request.params.mcpServers) + '\n');
+    respond({ jsonrpc: '2.0', id: request.id, result: { sessionId: 'fake-session' } });
+    return;
+  }
+  if (mode === 'mcp' && request.method === 'session/prompt') {
+    respond({ jsonrpc: '2.0', id: request.id, result: { stopReason: 'end_turn' } });
     return;
   }
   if (request.method === 'session/new' && mode === 'runtime-models') {
@@ -542,4 +552,23 @@ test('model invalidation keeps a live ACP prompt steerable and cancellable', { t
     backend.dispose();
     rmSync(fake.dir, { recursive: true, force: true });
   }
+});
+
+test('ACP sessions receive managed MCP servers, start fresh when the list changes, and skip HTTP the agent does not advertise', async () => {
+  const fake = fakeAcpScript();
+  const record = join(fake.dir, 'spawns');
+  const backend = createAcpBackend('MCP fixture', () => ({ command: process.execPath, args: [fake.path, 'mcp', record] }));
+  const stdio = { name: 'files', command: 'mcp-files', args: ['--root', '/work'], env: [{ name: 'FILES_TOKEN', value: 'fixture-secret' }] };
+  const remote = { type: 'http' as const, name: 'remote', url: 'https://mcp.example/mcp', headers: [] };
+  try {
+    const history: ChatTranscriptTurn[] = [];
+    for (const mcpServers of [[stdio, remote], [stdio, remote], []]) {
+      const result = await backend.runTurn({ key: 'mcp', profile: 'fixture' }, { ...emptyTurnInput, history: [...history], mcpServers });
+      history.push({ role: 'user', text: 'hello', timestamp: 1 }, { role: 'assistant', text: result.reply, timestamp: 2 });
+    }
+    // The unchanged second turn reused its session; the HTTP server never
+    // reached an agent whose initialize did not advertise HTTP MCP.
+    const sessions = readFileSync(`${record}.mcp`, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.deepEqual(sessions, [[stdio], []]);
+  } finally { backend.dispose(); rmSync(fake.dir, { recursive: true, force: true }); }
 });
