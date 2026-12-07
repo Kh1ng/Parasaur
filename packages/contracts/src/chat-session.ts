@@ -60,6 +60,40 @@ export interface ChatTurnEnd {
 
 export type ChatUserMessageSource = 'prompt' | 'inject' | 'steer';
 
+/**
+ * One file attached to a chat message. The bytes live in the chat session's
+ * own storage on the node that runs the chat (see the server's
+ * chatAttachments.ts); the descriptor travels with the message so every
+ * surface (transcript, history reload, replay) can show the attachment
+ * again. `kind` decides the ACP content block: `image` (PNG, JPEG, GIF or
+ * WebP by magic bytes) rides an image block, `file` (UTF-8 text) an
+ * embedded text resource. No node-local path is ever part of delivery.
+ */
+/** Backends that receive attachments (over ACP, as content blocks). Every
+ * other backend refuses a send with attachments and the composer says so;
+ * headless backends (Vibe, AGY, OpenHands) have no content channel yet. */
+export const CHAT_ATTACHMENT_BACKENDS: readonly string[] = ['claude', 'codex'];
+
+/** The stable refusal for a send with attachments to another backend. */
+export function chatAttachmentsUnsupportedMessage(backend: string): string {
+  return `Attachments are not supported on the ${backend} backend yet. Switch this chat to Claude or Codex, or remove the files.`;
+}
+
+export interface ChatAttachment {
+  /** Server-assigned id, unique within the session's attachment store. */
+  id: string;
+  /** Original file name (validated: no path components, no control chars). */
+  name: string;
+  mimeType: string | null;
+  /** Stored size in bytes. */
+  size: number;
+  kind: 'image' | 'file';
+  /** History rendering only: the stored bytes are gone (reclaimed), so the
+   * chip shows as unavailable instead of as a usable file. Absent = the
+   * bytes were readable when the descriptor was served. */
+  unavailable?: boolean;
+}
+
 /** A user-role message: a turn prompt, injected context, or mid-turn steer. */
 export interface ChatUserMessage {
   type: 'user/message';
@@ -68,6 +102,9 @@ export interface ChatUserMessage {
   text: string;
   source: ChatUserMessageSource;
   timestamp: number;
+  /** Files attached to this prompt (absent = none). Only meaningful on
+   * source: 'prompt' events; carried into the folded transcript. */
+  attachments?: ChatAttachment[];
   /** #961: provenance for injected context -- the policy and budget in force
    * when this context was injected, plus whether the budget truncated it.
    * Only present on source: 'inject' events. */
@@ -297,6 +334,9 @@ export interface ChatTranscriptTurn {
     locations: string[];
     summary: string | null;
   };
+  /** Present on user turns: the files attached to this prompt, so the
+   * transcript reload and replay show them again. */
+  attachments?: ChatAttachment[];
 }
 
 /** The folded view the chat UI renders from the log. */

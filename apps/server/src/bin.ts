@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { sweepChatAttachmentsAtStartup } from './managerChat/chatAttachments.js';
 import './legacySettings.js';
 import { createAuthorizedWebSocketServer } from './webSocketAuth.js';
 import { startModelPriceRefresh } from './modelPricing.js';
@@ -240,6 +241,11 @@ async function main() {
   // of only at the daily prune, so "the work shipped" is visible while it
   // still matters.
   if (node.role === 'central') startChatMaintenanceScheduler();
+  // Before listening, so no upload is in flight: reclaim a crash's leftover
+  // attachment temp files, orphaned blobs and expired drafts.
+  if (node.role === 'central') {
+    await sweepChatAttachmentsAtStartup().catch(() => console.warn('Chat attachment startup sweep failed; leftovers are retried at the next upload.'));
+  }
 
   let stopRouterModelRefresh: (() => void) | undefined;
   let stopRouterQuotaRefresh: (() => void) | undefined;

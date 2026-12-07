@@ -21,12 +21,25 @@ import {
 } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import type {
+  ChatAttachment,
   ChatSessionEvent,
   ChatSessionView,
   ChatTranscriptTurn,
   ChatTurnEnd,
   ChatUserMessage
 } from '@git-agent-harness/contracts';
+
+/**
+ * The model-facing note naming a prompt's attachments: names only, never a
+ * path. `usable` decides whether the sender may still use one; the rest are
+ * named as unavailable, so an attachment-only turn never replays empty and
+ * the model is never told about bytes it will not receive.
+ */
+export function attachmentPromptNote(attachments: ChatAttachment[], usable: (id: string) => boolean, unavailable = 'no longer available'): string {
+  const lines = attachments.map((attachment) =>
+    `- ${attachment.name}${attachment.kind === 'image' ? ' (image)' : ''}${usable(attachment.id) ? '' : `: ${unavailable}`}`);
+  return `Attached files:\n${lines.join('\n')}`;
+}
 
 export interface SessionLogOptions {
   /** Override the state directory (tests). Default: $XDG_STATE_HOME/gah/chat, else ~/.local/state/gah/chat. */
@@ -182,15 +195,39 @@ export function loadLog(
   return repaired;
 }
 
-/** Derive the exact user and assistant messages used to resume a model. */
-export function deriveModelHistory(events: ChatSessionEvent[]): ChatTranscriptTurn[] {
+/** Derive the exact user and assistant messages used to resume a model.
+ * `usableAttachment` makes prompt attachments replayable: each prompt gets
+ * the attachment note, and the turn carries the descriptors the sender may
+ * still use (a cold ACP replay re-sends their bytes). Absent, attachment
+ * turns replay text-only. */
+export function deriveModelHistory(
+  events: ChatSessionEvent[],
+  usableAttachment?: (id: string) => boolean,
+  unavailable?: string
+): ChatTranscriptTurn[] {
   events = events.slice(completedCompactionBoundary(events));
   const prompts = new Map<number, ChatUserMessage>();
+  const attachmentsByTurn = new Map<number, NonNullable<ChatUserMessage['attachments']>>();
   for (const event of events) {
-    if (event.type === 'user/message' && (event.source === 'inject' || !prompts.has(event.turn))) {
-      prompts.set(event.turn, event);
+    if (event.type === 'user/message') {
+      if (event.source === 'inject' || !prompts.has(event.turn)) prompts.set(event.turn, event);
+      if (event.source === 'prompt' && event.attachments && event.attachments.length > 0) {
+        attachmentsByTurn.set(event.turn, event.attachments);
+      }
     }
   }
+  const promptTurn = (turn: number, text: string, timestamp: number): ChatTranscriptTurn => {
+    const attachments = attachmentsByTurn.get(turn);
+    if (!attachments || !usableAttachment) return { role: 'user', text, timestamp };
+    const note = attachmentPromptNote(attachments, usableAttachment, unavailable);
+    const usable = attachments.filter((attachment) => usableAttachment(attachment.id));
+    return {
+      role: 'user',
+      text: text.length > 0 ? `${text}\n\n${note}` : note,
+      timestamp,
+      ...(usable.length > 0 ? { attachments: usable } : {})
+    };
+  };
 
   const history: ChatTranscriptTurn[] = [];
   let partialText = '';
@@ -212,7 +249,7 @@ export function deriveModelHistory(events: ChatSessionEvent[]): ChatTranscriptTu
       partialText = '';
     } else if (event.type === 'user/message' && event.source === 'prompt') {
       const prompt = prompts.get(event.turn) ?? event;
-      history.push({ role: 'user', text: prompt.text, timestamp: prompt.timestamp });
+      history.push(promptTurn(event.turn, prompt.text, prompt.timestamp));
     } else if (event.type === 'user/message' && event.source === 'steer') {
       history.push({ role: 'user', text: event.text, timestamp: event.timestamp });
     } else if (event.type === 'assistant/chunk') {
@@ -344,7 +381,12 @@ export function foldSession(
         break;
       case 'user/message':
         if (e.source === 'prompt' || e.source === 'steer') {
-          turns.push({ role: 'user', text: e.text, timestamp: e.timestamp });
+          turns.push({
+            role: 'user',
+            text: e.text,
+            timestamp: e.timestamp,
+            ...(e.attachments && e.attachments.length > 0 ? { attachments: e.attachments } : {})
+          });
         }
         break;
       case 'assistant/chunk':
