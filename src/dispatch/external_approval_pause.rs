@@ -24,7 +24,7 @@ pub(crate) fn raise_external_approval_request(
     let Some(work_id) = ledger.work_id.as_deref() else {
         return false;
     };
-    let Ok(entries) = ledger::read_entries(cfg) else {
+    let Ok(entries) = ledger::read_external_approval_entries(cfg) else {
         return false;
     };
     if let Some(snapshot) = ledger::external_approval_snapshot_from_entries(

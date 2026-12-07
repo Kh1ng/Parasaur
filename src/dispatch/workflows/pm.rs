@@ -19,7 +19,6 @@ use crate::runner;
 use crate::sync::fetch_repository_mrs;
 use crate::worktree;
 use anyhow::{Context, Result};
-use chrono;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -339,7 +338,7 @@ pub(crate) fn pm(
                 cfg,
                 profile,
                 NotifyEvent::DispatchFailed {
-                    timestamp: &chrono::Utc::now().to_rfc3339(),
+                    timestamp: &crate::clock::now_chrono().to_rfc3339(),
                     profile: profile_name,
                     failure_class: failure_class.as_str(),
                     failure_stage: Some(crate::ledger::FailureStage::AgentRun.as_str()),

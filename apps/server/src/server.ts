@@ -110,7 +110,7 @@ import { nativeDispatchAuthority, nativeContinuationAuthority } from './nativeDi
 import { runReceiveNativeResult } from './gahCli.js';
 import { chooseDefaultProfile, defaultProfile } from './defaultProfile.js';
 import { nativeWorkerRouter, type NativeWorker } from './nativeWorker.js';
-import { backendForProfile, helperRouteFor, readSettings as readManagerChatSettings, setBackendForProfile, validHelperRoute, writeSettings as writeManagerChatSettings } from './managerChat/settingsStore.js';
+import { backendForProfile, quotaRouteForProfile, helperRouteFor, readSettings as readManagerChatSettings, setBackendForProfile, validHelperRoute, writeSettings as writeManagerChatSettings } from './managerChat/settingsStore.js';
 import { gatewayBaseUrl, gatewayApiKey, gatewayHealth, recall } from './managerChat/memoryGatewayClient.js';
 import { readGatewaySettings, writeGatewaySettings } from './gatewaySettingsStore.js';
 import { detectTailscaleIPv4 } from './tailscaleDetect.js';
@@ -133,8 +133,10 @@ import {
   listChatPrsForProfile as listManagerChatPrs,
   startChatFromPr as startManagerChatFromPr,
   startSeededChat,
-  enqueueManagerWake as enqueueManagerChatWake
+  enqueueManagerWake as enqueueManagerChatWake,
+  findProfileInfo as findChatProfileInfo
 } from './managerChat/ManagerChatManager.js';
+import { ChatRewindError, rewindChatSession, undoChatRewind } from './managerChat/chatRewind.js';
 import { PreviewTargetRefusedError } from './managerChat/previewProxy.js';
 import { reclaimChatSessions } from './managerChat/chatMaintenance.js';
 import { getSession, listAllChatSessions, resolveSessionCwd, chatSessionStoreOptions } from './managerChat/chatSessions.js';
@@ -164,7 +166,8 @@ import {
   setSkillBindings,
   skillBindingSummary
 } from './skillBank.js';
-import { readLog as readManagerChatLog } from './managerChat/sessionLog.js';
+import { readLog as readManagerChatLog, visibleEvents as visibleChatEvents } from './managerChat/sessionLog.js';
+import { chatAttachmentRateLimit, createChatAttachmentRouter } from './managerChat/chatAttachmentRoutes.js';
 import {
   getPendingCommits,
   readAdminUpdateState,
@@ -315,7 +318,8 @@ function isReportGroupBy(value: unknown): value is ReportGroupBy {
 
 function observedSkills(profile: string, backend: string, sessionId?: string): { id: string; version: string }[] | null {
   const options = sessionId && sessionId !== 'default' ? { sessionId } : {};
-  const applied = readManagerChatLog(profile, options)
+  // A rewind hides later turns; their skills are no longer what was applied.
+  const applied = visibleChatEvents(readManagerChatLog(profile, options))
     .reverse()
     .find((event: ChatSessionEvent) => event.type === 'skills/applied' && event.backend === backend);
   return applied?.type === 'skills/applied' ? applied.skills : null;
@@ -463,6 +467,9 @@ export function createServer(
     };
     if (configDeps.activityFeed?.record(event)) sessionStore.broadcast({ type: 'activity.event', event });
   }));
+  // Attachment uploads and discards write files: rate-limited per client
+  // before auth, so a flood is refused before it costs an auth check.
+  app.use('/api/manager-chat/attachments', chatAttachmentRateLimit());
   // All API reads and mutations share one boundary, including future routes.
   // Direct same-origin loopback access remains local; /health stays public.
   app.use('/api', authMiddleware);
@@ -789,6 +796,7 @@ export function createServer(
   app.post([
     '/api/dispatch', '/api/git/suggest', '/api/git/pr', '/api/loop/start',
     '/api/manager-chat/sessions', '/api/manager-chat/sessions/archive', '/api/manager-chat/sessions/restore',
+    '/api/manager-chat/sessions/rewind', '/api/manager-chat/sessions/rewind/undo',
     '/api/manager-chat/issues/start', '/api/manager-chat/prs/start'
   ], processLimiter);
   // Preview, skill-binding and session metadata edits (rename, backend or
@@ -2381,6 +2389,17 @@ export function createServer(
     catch { res.status(502).json({ error: 'chat_accounts_unavailable', message: 'Cannot read accounts on this execution node. Check its connection and Parasaur version, then retry.' }); }
   });
 
+  // Chat attachment uploads (manager chat): one file per request, raw
+  // octet-stream body (see chatAttachmentRoutes.ts). Rate-limited by the
+  // chatAttachmentRateLimit mount above, then the global /api auth
+  // middleware; the router adds its own worker-role refusal.
+  app.use('/api/manager-chat/attachments', createChatAttachmentRouter({
+    defaultProfile,
+    nodeRole: node.role === 'worker' ? 'worker' : 'central',
+    profileExists: async (profile) => !!(await findChatProfileInfo(profile)),
+    defaultBackend: (profile) => quotaRouteForProfile(profile)?.backend ?? backendForProfile(profile)
+  }));
+
   // WP2 chat sessions: a session is one conversation bound to one worktree.
   // List/create/archive are plain REST (the UI's session rail); turns
   // themselves keep flowing over the WS manager.chat.* messages, which now
@@ -2514,6 +2533,31 @@ export function createServer(
         message: error instanceof Error ? error.message : String(error)
       });
     }
+  });
+
+  // Conversation rewind and its undo. They rewrite what the backend sees
+  // of a session, so they require the owner, like reclaim; paired devices
+  // and controllers get 403. Worktree files are never touched.
+  const rewindTarget = (source: Record<string, unknown> | undefined) => {
+    const profile = typeof source?.profile === 'string' ? source.profile : defaultProfile();
+    const sessionId = typeof source?.sessionId === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(source.sessionId) ? source.sessionId : null;
+    const turn = Number(source?.turn);
+    return { profile, sessionId, turn: Number.isSafeInteger(turn) && turn > 0 ? turn : null };
+  };
+  const rewindFailure = (res: import('express').Response, error: unknown) => {
+    if (error instanceof ChatRewindError) return void res.status(error.status).json({ error: error.code, message: error.message });
+    console.error('[chatRewind] unexpected failure:', error);
+    res.status(502).json({ error: 'chat_rewind_error', message: 'The rewind failed unexpectedly. Reload the conversation to see its current state.' });
+  };
+  app.post('/api/manager-chat/sessions/rewind', requireOwner, async (req, res) => {
+    const { profile, sessionId, turn } = rewindTarget(req.body);
+    if (!sessionId || turn === null) return void res.status(400).json({ error: 'invalid_request', message: 'sessionId and a positive integer turn are required.' });
+    try { res.json(await rewindChatSession(profile, sessionId, turn)); } catch (error) { rewindFailure(res, error); }
+  });
+  app.post('/api/manager-chat/sessions/rewind/undo', requireOwner, async (req, res) => {
+    const { profile, sessionId } = rewindTarget(req.body);
+    if (!sessionId) return void res.status(400).json({ error: 'invalid_request', message: 'sessionId is required.' });
+    try { res.json(await undoChatRewind(profile, sessionId)); } catch (error) { rewindFailure(res, error); }
   });
 
   // Issue → chat (issue-to-workflow): open issues for the project's repo,

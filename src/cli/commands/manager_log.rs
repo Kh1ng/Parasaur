@@ -4,13 +4,13 @@ use crate::{
     manager_log::{self, Event},
 };
 use anyhow::Result;
-use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+use time::format_description::well_known::Rfc3339;
 pub fn run(command: ManagerLogCommands) -> Result<()> {
     match command {
         ManagerLogCommands::Add(args) => {
             let event = Event {
                 schema_version: 1,
-                ts: OffsetDateTime::now_utc().format(&Rfc3339)?,
+                ts: crate::clock::now_utc().format(&Rfc3339)?,
                 work_id: args.work_id,
                 phase: args.phase,
                 tier: args.tier,

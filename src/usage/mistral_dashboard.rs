@@ -120,12 +120,12 @@ fn request(cookie: &str, endpoint: &str, input: serde_json::Value) -> Result<Vec
 pub fn refresh() -> Result<QuotaObservationRecord> {
     let cookie =
         cookie(&cookie_path().context("auth_required: configure MISTRAL_DASHBOARD_COOKIE_FILE")?)?;
-    refresh_with(&cookie, OffsetDateTime::now_utc(), request)
+    refresh_with(&cookie, crate::clock::now_utc(), request)
 }
 
 /// Named dashboard sources are passed explicitly, without changing process env.
 pub(crate) fn refresh_cookie(cookie: &str) -> Result<QuotaObservationRecord> {
-    refresh_with(cookie, OffsetDateTime::now_utc(), request)
+    refresh_with(cookie, crate::clock::now_utc(), request)
 }
 
 fn refresh_with(
@@ -173,7 +173,7 @@ pub fn refresh_and_store(path: &Path) -> Result<Option<QuotaObservationRecord>> 
 
 /// Scheduler receives the persisted failed check, preventing a second generic marker.
 pub(crate) fn refresh_scheduled(path: &Path) -> Result<Option<QuotaObservationRecord>> {
-    refresh_and_store_with(path, refresh, OffsetDateTime::now_utc())
+    refresh_and_store_with(path, refresh, crate::clock::now_utc())
 }
 
 fn refresh_and_store_with(
