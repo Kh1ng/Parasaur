@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { summarizeChatUsage, type SessionUsageSummary } from '../lib/chatUsage.js';
 import ReactMarkdown from 'react-markdown';
-import { MoreHorizontal, Send, Square, MessageSquare, GitBranch, Plus, Archive, Wrench, ShieldAlert, MonitorPlay, X, ExternalLink, HardDrive, RefreshCw, Sparkles, GitPullRequest, AlertTriangle, FileText, Image as ImageIcon, Loader2, FileDiff } from 'lucide-react';
+import { MoreHorizontal, Send, Square, MessageSquare, GitBranch, Plus, Archive, Wrench, ShieldAlert, MonitorPlay, X, ExternalLink, HardDrive, RefreshCw, Sparkles, GitPullRequest, AlertTriangle, FileText, Image as ImageIcon, Loader2, FileDiff, Search, ChevronUp, ChevronDown, TerminalSquare } from 'lucide-react';
 import { useWebSocket } from '../ws/WebSocketContext.js';
+import { TerminalPanel } from '../components/TerminalPanel.js';
 import { ExternalAnchor } from '../components/ExternalAnchor';
 import { ChatAttachButton } from '../components/ChatAttachButton';
 import { pastedFiles } from '../lib/chatAttachments.js';
@@ -24,7 +25,7 @@ import { OpenLocalCheckout } from '../components/OpenLocalCheckout.js';
 import { gahApi } from '../api/client.js';
 import { useAutoRefresh } from '../hooks/useAutoRefresh.js';
 import { useWsReconnectRefresh } from '../hooks/useWsReconnectRefresh.js';
-import { generateRequestId } from '@git-agent-harness/shared';
+import { findTextMatches, generateRequestId, highlightParts, searchableMessageText } from '@git-agent-harness/shared';
 import { embedContextPreamble, embedContextSignature, type EmbedContext } from '../lib/embed.js';
 import type {
   ManagerChatTurn,
@@ -46,6 +47,9 @@ import { CHAT_ATTACHMENT_BACKENDS, chatAttachmentsUnsupportedMessage } from '@gi
 interface ChatTurn {
   role: 'user' | 'assistant' | 'system' | 'error' | 'tool';
   text: string;
+  /** Log position (event seq) from the server fold; the stable identity used
+   * for scroll-to-message targets. Absent on locally appended turns. */
+  seq?: number;
   /** Present on assistant turns: which backend + model produced this reply. */
   backend?: string;
   model?: string | null;
@@ -56,6 +60,9 @@ interface ChatTurn {
   turn?: number;
   /** Optimistic mid-turn steer, removed again if the backend rejects it. */
   steeringRequestId?: string;
+  /** Stable identity of this rendered row (from the server fold), used as
+   * the scroll target for search hits. Absent on locally appended turns. */
+  rowId?: string;
   /** Present on user turns: files attached to the prompt (draft chips
    * before send, chips again once the turn is in the transcript). */
   attachments?: ChatAttachment[];
@@ -124,6 +131,8 @@ function fromServerTurn(turn: ManagerChatTurn): ChatTurn {
   return {
     role: turn.role === 'assistant' ? 'assistant' : turn.role,
     text: turn.text,
+    seq: turn.seq,
+    rowId: turn.rowId,
     backend: turn.backend,
     model: turn.model,
     nodeId: turn.nodeId,
@@ -135,10 +144,81 @@ function fromServerTurn(turn: ManagerChatTurn): ChatTurn {
   };
 }
 
-function MarkdownMessage({ text }: { text: string }) {
+/** The consecutive logical match indices allotted to one transcript row. */
+interface FindMarkRange {
+  startIndex: number;
+  count: number;
+}
+
+/** Walk a hast tree and wrap every occurrence of `needle` in a
+ * <mark class="chat-find-mark">. Matches are computed over the concatenated
+ * text of the whole block, so a phrase spanning inline nodes (e.g. "bold
+ * plain" inside `**bold** plain`) is found and marked across them. Only text
+ * nodes are split; element structure and attributes (links, code) are kept,
+ * so highlighting happens inside the rendered markdown instead of replacing
+ * the message with raw source. */
+function highlightHastText(root: { children?: unknown[] }, needle: string, range: FindMarkRange): void {
+  if (!root.children) return;
+  const textNodes: { parent: { children: unknown[] }; node: { type: string; value: string }; start: number; end: number }[] = [];
+  let full = '';
+  const walk = (parent: { children?: unknown[] }): void => {
+    for (const child of parent.children ?? []) {
+      const node = child as { type?: string; value?: unknown; children?: unknown[] };
+      if (node.type === 'text' && typeof node.value === 'string') {
+        textNodes.push({ parent: parent as { children: unknown[] }, node: node as { type: string; value: string }, start: full.length, end: full.length + node.value.length });
+        full += node.value;
+      } else if (Array.isArray(node.children)) {
+        walk(node as { children: unknown[] });
+      }
+    }
+  };
+  walk(root);
+  if (full === '' || textNodes.length === 0) return;
+  const matches = findTextMatches(full, needle, range.count);
+  if (matches.length === 0) return;
+  let matchIndex = 0;
+  for (const entry of textNodes) {
+    const value = entry.node.value;
+    const parts: unknown[] = [];
+    let cursor = 0;
+    while (matchIndex < matches.length && matches[matchIndex].index < entry.end) {
+      const match = matches[matchIndex];
+      const matchEnd = match.index + match.text.length;
+      const start = Math.max(match.index, entry.start) - entry.start;
+      const end = Math.min(matchEnd, entry.end) - entry.start;
+      if (end > start) {
+        if (start > cursor) parts.push({ type: 'text', value: value.slice(cursor, start) });
+        parts.push({
+          type: 'element',
+          tagName: 'mark',
+          properties: { className: 'chat-find-mark', dataFindIndex: range.startIndex + matchIndex },
+          children: [{ type: 'text', value: value.slice(start, end) }]
+        });
+        cursor = end;
+      }
+      if (matchEnd > entry.end) break;
+      matchIndex += 1;
+    }
+    if (parts.length === 0) continue;
+    if (cursor < value.length) parts.push({ type: 'text', value: value.slice(cursor) });
+    const index = entry.parent.children.indexOf(entry.node);
+    if (index >= 0) entry.parent.children.splice(index, 1, ...parts);
+  }
+}
+
+function MarkdownMessage({ text, highlight, marks }: { text: string; highlight?: string; marks?: FindMarkRange }) {
+  // While a find query is active, matches are highlighted inside the rendered
+  // markdown via a rehype pass over text nodes -- the message keeps its normal
+  // rendering (code blocks, links) instead of dropping to raw source.
+  const needle = highlight?.trim() ?? '';
+  const rehypeFind = useMemo(
+    () => (needle && marks ? [() => (tree: { children?: unknown[] }) => highlightHastText(tree, needle, marks)] : []),
+    [needle, marks]
+  );
   return (
     <div className="chat-markdown">
       <ReactMarkdown
+        rehypePlugins={rehypeFind}
         components={{
           a: ({ node: _node, ...props }) => (
             <ExternalAnchor {...props} />
@@ -153,6 +233,9 @@ function MarkdownMessage({ text }: { text: string }) {
 
 /** Query parameter carrying the preview listener's access secret. */
 const PREVIEW_SECRET_PARAM = '__gah_preview';
+
+/** Cap logical find hits. A hit may span multiple inline elements. */
+const MAX_FIND_MARKS = 1000;
 
 /** WP3: the preview URL comes from the server (node address + allocated
  * port + access secret), but the client never trusts it blindly --
@@ -184,8 +267,16 @@ function previewDisplayUrl(url: string): string | null {
 
 /** Slice 3: one agent activity card -- what the agent is doing, which files
  * it touched, and a bounded output summary once it finishes. */
-function ToolCallCard({ tool }: { tool: NonNullable<ChatTurn['tool']> }) {
+function ToolCallCard({ tool, forceOpen = false, highlight, marks }: { tool: NonNullable<ChatTurn['tool']>; forceOpen?: boolean; highlight?: string; marks?: FindMarkRange }) {
   const [open, setOpen] = useState(false);
+  // A find hit or a rail-chosen message inside this card expands it, so the
+  // match is actually visible when the navigation lands here.
+  const expanded = open || forceOpen;
+  const titleParts = useMemo(
+    () => highlight && marks ? highlightParts(tool.title ?? '', highlight, marks.count) : null,
+    [tool.title, highlight, marks]
+  );
+  let matchIndex = marks?.startIndex ?? 0;
   const statusColor = tool.status === 'failed'
     ? 'text-critical'
     : tool.status === 'completed'
@@ -198,10 +289,16 @@ function ToolCallCard({ tool }: { tool: NonNullable<ChatTurn['tool']> }) {
         type="button"
         onClick={() => setOpen((v) => !v)}
         className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left hover:bg-overlay/5"
-        aria-expanded={open}
+        aria-expanded={expanded}
       >
         <Wrench size={12} className="text-muted shrink-0" aria-hidden="true" />
-        <span className="min-w-0 truncate text-secondary flex-1">{tool.title}</span>
+        <span className="min-w-0 truncate text-secondary flex-1">
+          {titleParts
+            ? titleParts.map((part, index) => part.match
+                ? <mark key={index} data-find-index={matchIndex++} className="chat-find-mark rounded-sm bg-accent/40 px-0.5 text-primary">{part.text}</mark>
+                : <span key={index}>{part.text}</span>)
+            : tool.title}
+        </span>
         {tool.locations.length > 0 && (
           <span className="text-[10px] text-muted truncate max-w-[30%]" title={tool.locations.join(', ')}>
             {tool.locations.length === 1 ? tool.locations[0].split('/').pop() : `${tool.locations.length} files`}
@@ -209,7 +306,7 @@ function ToolCallCard({ tool }: { tool: NonNullable<ChatTurn['tool']> }) {
         )}
         <span className={`shrink-0 text-[10px] uppercase tracking-wide ${statusColor}`}>{statusLabel}</span>
       </button>
-      {open && (
+      {expanded && (
         <div className="px-2.5 pb-2 pt-1 border-t border-subtle space-y-1">
           {tool.name && <p className="text-[10px] text-muted font-mono">{tool.name}{tool.kind ? ` · ${tool.kind}` : ''}</p>}
           {tool.locations.length > 0 && (
@@ -504,7 +601,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   * conversation's outgoing turns, the same resolved context the embed view's
   * seeded issue/MR chats carry. Absent outside the embed surfaces. */
   gitlabContext?: EmbedContext | null }) {
-  const { sendMessage, messages, isConnected, reconnectSeq, chatQuotedContext } = useWebSocket();
+  const { sendMessage, messages, isConnected, reconnectSeq, chatQuotedContext, terminalAvailable } = useWebSocket();
   const wsProfile = useWebSocket().profile;
   const profileOverride = useUiStore((s) => s.profileOverride);
   const setProfileOverride = useUiStore((s) => s.setProfileOverride);
@@ -548,6 +645,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   /** WP3: the session's live preview + panel visibility. */
   const [preview, setPreview] = useState<ChatPreviewInfo | null>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [terminalOpen, setTerminalOpen] = useState(false);
   const [previewPortDraft, setPreviewPortDraft] = useState('');
   /** Diff panel for the active session's worktree, and the line comments
    * collected from it that ride along with the next outgoing message.
@@ -597,7 +695,27 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   const activeProfileRef = useRef(profile);
   activeProfileRef.current = profile;
   const scrollAnchorRef = useRef<HTMLDivElement>(null);
+  const chatScrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const findInputRef = useRef<HTMLInputElement>(null);
+  const findButtonRef = useRef<HTMLButtonElement>(null);
+  /** Scroll-to-message target chosen from the rail's search results, held as
+   * state and bound to the chat it belongs to: it is consumed only when that
+   * chat's history is actually rendered (tracked in renderedHistoryRef), never
+   * against the previous chat's transcript. The row is identified by its
+   * stable rowId, so compaction or new messages cannot point it at a
+   * different message. */
+  const [pendingMessageTarget, setPendingMessageTarget] = useState<{ profile: string; sessionId: string | null; rowId: string } | null>(null);
+  /** Set when a target scroll was applied, so the scroll-to-bottom effect
+   * stays suppressed through the render that clears the target. */
+  const targetAppliedRef = useRef(false);
+  /** Identity of the history actually rendered (set when a manager.chat.history
+   * response lands), used to gate scroll-target consumption. */
+  const renderedHistoryRef = useRef<{ profile: string; sessionId: string | null } | null>(null);
+  /** Find-in-chat bar state. */
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [findIndex, setFindIndex] = useState(0);
 
   /** WP2 sessions: null = the profile's default conversation; otherwise a
    * session bound to its own worktree. */
@@ -611,6 +729,9 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   useEffect(() => updateNavigation({ profile, chat: sessionId }), [profile, sessionId]);
   const [sessions, setSessions] = useState<ChatSessionSummary[]>([]);
   const [sessionsError, setSessionsError] = useState(false);
+  /** True once the active profile's session list has loaded at least once;
+   * next/previous chat waits for it instead of cycling an empty list. */
+  const [sessionsLoaded, setSessionsLoaded] = useState(false);
   const [accountLabels, setAccountLabels] = useState<{ scope: string; labels: Record<string, string> } | null>(null);
   /** A new chat created for another project lands in the same render batch
    * as the profile switch; the [profile] effect restores its session id. */
@@ -736,8 +857,72 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
     () => sessions.find((s) => s.id === sessionId) ?? null,
     [sessions, sessionId]
   );
+  /** Find-in-chat: every case-insensitive hit in the open conversation, in
+   * transcript order, over the same searchable text the rail search uses
+   * (derived from the parsed markdown: link destinations, entities and markup
+   * are not rendered; tool cards contribute their always-visible title).
+   * One shared budget caps both the counted hits and the rendered marks. */
+  const { visibleFindMatches, findMarksByTurn, findCapped } = useMemo(() => {
+    const needle = findQuery.trim();
+    const visibleFindMatches: number[] = [];
+    const findMarksByTurn = new Map<number, FindMarkRange>();
+    let findCapped = false;
+    if (findOpen && needle) {
+      for (const [turnIndex, turn] of turns.entries()) {
+        if (turn.tool && liveTools[turn.tool.toolCallId]) continue;
+        const text = turn.role === 'tool' && turn.tool ? (turn.tool.title ?? '') : searchableMessageText(turn.text);
+        const startIndex = visibleFindMatches.length;
+        const remaining = MAX_FIND_MARKS - startIndex;
+        // Check one extra match so the counter can show "N+".
+        const count = findTextMatches(text, needle, remaining + 1).length;
+        const allowed = Math.min(count, remaining);
+        if (allowed > 0) {
+          findMarksByTurn.set(turnIndex, { startIndex, count: allowed });
+          for (let index = 0; index < allowed; index += 1) visibleFindMatches.push(turnIndex);
+        }
+        if (count > remaining) {
+          findCapped = true;
+          break;
+        }
+      }
+    }
+    return { visibleFindMatches, findMarksByTurn, findCapped };
+  }, [turns, findOpen, findQuery, liveTools]);
+  const clampedFindIndex = visibleFindMatches.length === 0 ? 0 : Math.min(findIndex, visibleFindMatches.length - 1);
+  // Consume a rail-chosen scroll target only against the history that is
+  // actually rendered for the target's chat. Runs every render: the target
+  // survives the renders in between (session switch, history reset) and is
+  // cleared once the authoritative history for that chat has arrived --
+  // applied if the row exists, dropped if it does not.
+  useEffect(() => {
+    if (!pendingMessageTarget || pendingMessageTarget.profile !== profile || !historyLoaded) return;
+    const rendered = renderedHistoryRef.current;
+    if (!rendered || rendered.profile !== pendingMessageTarget.profile) return;
+    if (rendered.sessionId !== pendingMessageTarget.sessionId) return;
+    const element = chatScrollRef.current?.querySelector(`[data-msg-row="${CSS.escape(pendingMessageTarget.rowId)}"]`);
+    setPendingMessageTarget(null);
+    if (element) {
+      targetAppliedRef.current = true;
+      element.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  });
+  // Style and scroll to the current find hit: the <mark> itself, not just its
+  // message wrapper, so the second match inside one long message is visible.
+  useEffect(() => {
+    if (!findOpen || visibleFindMatches.length === 0) return;
+    const marks = chatScrollRef.current?.querySelectorAll('mark.chat-find-mark');
+    if (!marks || marks.length === 0) return;
+    let current: Element | undefined;
+    marks.forEach((mark) => {
+      const active = mark.getAttribute('data-find-index') === String(clampedFindIndex);
+      mark.classList.toggle('chat-find-current', active);
+      if (active) current ??= mark;
+    });
+    current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, [findOpen, clampedFindIndex, visibleFindMatches, turns]);
   useEffect(() => {
     setNodeChoice(null); setRewindTurn(null); setRewindNotice(null); setUndoAvailable(false);
+    setTerminalOpen(false);
   }, [profile, sessionId]);
   const skillBackend = activeSession?.backend ?? activeBackendId;
   /** The plain refusal when this chat's backend cannot take attachments. */
@@ -777,6 +962,13 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
     return () => { cancelled = true; clearTimeout(timer); controller.abort(); };
   }, [profile, skillBackend, chosenNode, nodeReady, accountLabelScope, activeSession?.backendInstance, reconnectSeq]);
   const remoteSession = !!activeSession && (!!currentProfileInfo?.remote || (!!activeSession.nodeId && activeSession.nodeId !== centralNodeId));
+  const showTerminal = terminalOpen && activeSession?.archivedAt === null && !remoteSession;
+  const showPreview = previewOpen && !!activeSession && !remoteSession;
+  const workspaceColumns = showTerminal && showPreview
+    ? 'wide:grid-cols-[15rem_minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)]'
+    : showTerminal || showPreview
+      ? 'wide:grid-cols-[15rem_minmax(0,1fr)_minmax(0,26rem)]'
+      : 'wide:grid-cols-[15rem_minmax(0,1fr)]';
   const [skillBinding, setSkillBinding] = useState<SkillBindingSummary | null>(null);
   const [skillBindingChanging, setSkillBindingChanging] = useState(false);
 
@@ -867,6 +1059,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
         if (activeProfileRef.current !== forProfile) return;
         setSessions(fetched);
         setSessionsError(false);
+        setSessionsLoaded(true);
       })
       .catch(() => {
         // #1002: a transient fetch failure must not wipe the rail — that made
@@ -897,7 +1090,9 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   useEffect(() => {
     const pendingSession = pendingSessionRef.current;
     pendingSessionRef.current = null;
+    setPendingMessageTarget(null);
     setSessions([]);
+    setSessionsLoaded(false);
     setStorage(null);
     setSelectedSessionIds(new Set());
     if (selection.profile !== profile || pendingSession !== null) setSessionId(pendingSession);
@@ -946,6 +1141,8 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   // keeps it.
   useEffect(() => {
     setHistoryLoaded(false);
+    renderedHistoryRef.current = null;
+    targetAppliedRef.current = false;
     setTurns([]);
     setPendingRequest(null);
     setRemoteTurnBusy(false);
@@ -1168,6 +1365,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
       if (last.type === 'manager.chat.history' && last.requestId === historyRequestId.current) {
         const restored = last.turns.map(fromServerTurn);
         setTurns(restored);
+        renderedHistoryRef.current = { profile: last.profile, sessionId: 'sessionId' in last ? (last.sessionId ?? null) : null };
         setHistoryLoaded(true);
         // Reconcile restored chips against the authoritative transcript:
         // attachments the server shows on a logged user turn were really
@@ -1454,8 +1652,16 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   };
 
   useEffect(() => {
+    // Explicit navigation (a rail search hit) takes priority over the
+    // scroll-to-bottom that follows every transcript update, through the
+    // render that applies and clears the target.
+    if (pendingMessageTarget) return;
+    if (targetAppliedRef.current) {
+      targetAppliedRef.current = false;
+      return;
+    }
     scrollAnchorRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [turns, turnBusy]);
+  }, [turns, turnBusy, pendingMessageTarget]);
 
   /** Composer provider picker, profile variant: drives the profile-level
    *  settings. A favorite can carry
@@ -1787,6 +1993,48 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   const projectName = currentProfileInfo?.repo?.split('/').pop() ?? profile;
   const liveChatSessions = sessions.filter((session) => session.outcome === 'live');
   const archivedChatSessions = sessions.filter((session) => session.outcome !== 'live');
+  // Global shortcuts forward chat commands through the ui store (the app shell
+  // cannot reach this page's composer, turn, and session list directly). Only
+  // the shell's own chat page claims commands — the GitLab embed view mounts a
+  // second instance that must not run them — and exactly one claim wins.
+  const isEmbedChat = gitlabContext != null;
+  const chatCommand = useUiStore((s) => s.chatCommand);
+  const claimChatCommand = useUiStore((s) => s.claimChatCommand);
+  const clearChatCommand = useUiStore((s) => s.clearChatCommand);
+  const setChatTurnRunning = useUiStore((s) => s.setChatTurnRunning);
+  useEffect(() => {
+    if (isEmbedChat) return;
+    setChatTurnRunning(turnBusy);
+    return () => setChatTurnRunning(false);
+  }, [turnBusy, isEmbedChat, setChatTurnRunning]);
+  useEffect(() => {
+    if (!chatCommand || chatCommand.claimed || isEmbedChat) return;
+    // The command was issued for a specific project; on another profile it is
+    // stale — drop it instead of running it against this project's sessions.
+    if (chatCommand.profile !== profile) {
+      clearChatCommand();
+      return;
+    }
+    // Cycle needs the session list; wait for it instead of clearing the
+    // command against an empty list (this effect re-runs when it loads).
+    if ((chatCommand.kind === 'nextChat' || chatCommand.kind === 'prevChat') && !sessionsLoaded) return;
+    if (!claimChatCommand()) return;
+    clearChatCommand();
+    const kind = chatCommand.kind;
+    if (kind === 'focusComposer') inputRef.current?.focus();
+    else if (kind === 'stopTurn') handleCancel();
+    else if (kind === 'newChat') { if (isConnected) setNewChatOpen(true); } // same guard as the New chat button
+    else if (kind === 'nextChat' || kind === 'prevChat') {
+      // Cycle the default conversation through the live sessions.
+      const order: (string | null)[] = [null, ...liveChatSessions.map((session) => session.id)];
+      if (order.length > 1) {
+        const current = Math.max(order.indexOf(sessionId), 0);
+        const delta = kind === 'nextChat' ? 1 : -1;
+        setSessionId(order[(current + delta + order.length) % order.length]);
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chatCommand, profile, sessionsLoaded, isEmbedChat, isConnected, claimChatCommand, clearChatCommand]);
   const closeTools = () => setToolsOpen(false);
   const sessionUsage = useMemo<SessionUsageSummary>(() => summarizeChatUsage(
     turns.filter((turn) => turn.role === 'assistant').map((turn) => turn.usage)
@@ -1865,6 +2113,19 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
           title="New chat: choose project, node, and provider/model — starts in a fresh worktree">
           <Plus size={15} aria-hidden="true" /><span className="hidden sm:inline">New chat</span>
         </button>
+        <button type="button" ref={findButtonRef} onClick={() => {
+          const next = !findOpen;
+          setFindOpen(next);
+          if (!next) {
+            setFindQuery('');
+            setFindIndex(0);
+            findButtonRef.current?.focus();
+          }
+        }}
+          className="btn-secondary shrink-0 !px-2.5 text-xs" aria-label="Find in chat" aria-expanded={findOpen}
+          title="Find in this chat">
+          <Search size={15} aria-hidden="true" /><span className="hidden sm:inline">Find</span>
+        </button>
         {activeSession && <button type="button" onClick={() => setSessionDetailOpen(true)} className="btn-secondary shrink-0 !px-2.5 text-xs" aria-label="Session details">
           <MessageSquare size={15} aria-hidden="true" /><span className="hidden sm:inline">Details</span>
         </button>}
@@ -1932,6 +2193,22 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
                 >
                   <MonitorPlay size={14} aria-hidden="true" />
                   Preview{preview ? ` :${preview.devPort}` : ''}
+                </button>
+              )}
+              {activeSession && activeSession.archivedAt === null && (
+                <button
+                  type="button"
+                  onClick={() => { setTerminalOpen((v) => !v); closeTools(); }}
+                  disabled={remoteSession || !terminalAvailable}
+                  className="chat-menu-item"
+                  aria-expanded={terminalOpen}
+                  title={remoteSession
+                    ? 'The terminal is unavailable for a chat running on another node.'
+                    : !terminalAvailable
+                      ? 'Terminals are available only to the owner, on a node with the terminal addon installed.'
+                      : 'Open a shell in this session’s workspace'}
+                >
+                  <TerminalSquare size={14} aria-hidden="true" /> Terminal
                 </button>
               )}
               <button
@@ -2076,7 +2353,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
         />
       )}
 
-      <div className={`relative grid min-h-0 min-w-0 flex-1 gap-4 narrow:overflow-y-auto ${previewOpen && activeSession && !remoteSession ? 'wide:grid-cols-[15rem_minmax(0,1fr)_minmax(0,26rem)]' : 'wide:grid-cols-[15rem_minmax(0,1fr)]'}`}>
+      <div className={`relative grid min-h-0 min-w-0 flex-1 gap-4 narrow:overflow-y-auto ${workspaceColumns}`}>
         {/* Below xl the rail floats over the conversation so opening it never reflows the chat. */}
         <div id="chat-navigation" className={`narrow:[&_button]:!min-h-11 narrow:[&_summary]:min-h-11 min-h-0 ${navigationOpen ? 'narrow:absolute narrow:inset-x-0 narrow:top-0 narrow:z-20 narrow:max-h-full narrow:flex narrow:flex-col narrow:shadow-2xl' : 'narrow:hidden'}`}>
           {navigationOpen && (
@@ -2092,7 +2369,13 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
             sessions={sessions}
             selectedSessionId={sessionId}
             onSelect={(selectedProfile) => { setProfileOverride(selectedProfile); setNavigationOpen(false); }}
-            onSessionSelect={(selectedSession) => { setSessionId(selectedSession); setNavigationOpen(false); }}
+            onSessionSelect={(selectedSession, focusMessage) => {
+              setSessionId(selectedSession);
+              setPendingMessageTarget(focusMessage
+                ? { profile, sessionId: selectedSession, rowId: focusMessage.rowId }
+                : null);
+              setNavigationOpen(false);
+            }}
             sessionsError={sessionsError}
             onRetrySessions={() => refreshSessions(profile)}
             onProjectAdded={(project) => {
@@ -2101,107 +2384,48 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
           />
         </div>
 
-      {/* WP3 preview panel: the session's dev server through the node's
-          dedicated preview port. Auto-detect lights it up mid-turn; the
-          port can also be set manually. */}
-      {previewOpen && activeSession && !remoteSession && (
-        <div className="card-padded flex min-w-0 flex-col order-3 narrow:h-[65vh] wide:order-none">
-          <div className="flex items-center justify-between gap-2 pb-2">
-            <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted">
-              <MonitorPlay size={13} aria-hidden="true" /> Preview
-            </h3>
-            <div className="flex items-center gap-1">
-              {preview && safePreviewUrl(preview.url) !== null && (
-                <ExternalAnchor
-                  href={safePreviewUrl(preview.url) ?? undefined}
-                  className="rounded p-1 text-muted hover:bg-overlay/5 hover:text-primary"
-                  title="Open preview"
-                >
-                  <ExternalLink size={13} aria-hidden="true" />
-                </ExternalAnchor>
-              )}
-              <button
-                onClick={() => setPreviewOpen(false)}
-                className="rounded p-1 text-muted hover:bg-overlay/5 hover:text-primary"
-                aria-label="Close preview"
-              >
-                <X size={14} aria-hidden="true" />
-              </button>
-            </div>
-          </div>
-          {preview && safePreviewUrl(preview.url) === null ? (
-            <p className="text-xs text-critical px-4 py-6">
-              Preview URL failed validation and was blocked.
-            </p>
-          ) : preview ? (
-            <>
-              <p className="text-[11px] text-muted pb-2">
-                dev server <span className="font-mono">:{preview.devPort}</span> → <span className="font-mono">{previewDisplayUrl(preview.url)}</span>
-              </p>
-              <div className="relative flex-1 min-h-0">
-                <iframe
-                  src={safePreviewUrl(preview.url) ?? undefined}
-                  title="Session preview"
-                  className="h-full min-h-0 w-full rounded-md border border-subtle bg-white"
-                  sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
-                />
-                {previewBlocked && (
-                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 rounded-md bg-card/95 px-4 text-center">
-                    <p className="text-xs leading-relaxed text-secondary">
-                      The browser blocked the embedded preview (HTTPS page, HTTP preview).
-                      Opening it in a new tab works — the preview URL is served over the
-                      tailnet.
-                    </p>
-                    <ExternalAnchor
-                      href={safePreviewUrl(preview.url) ?? '#'}
-                      className="btn-primary text-xs"
-                    >
-                      <ExternalLink size={13} aria-hidden="true" /> Open preview
-                    </ExternalAnchor>
-                  </div>
-                )}
-              </div>
-              <button
-                onClick={stopPreview}
-                className="btn-secondary text-xs mt-2 self-start"
-                title="Stop proxying this port"
-              >
-                Stop preview
-              </button>
-            </>
-          ) : (
-            <div className="flex-1 flex flex-col items-center justify-center text-center text-muted gap-3 px-4">
-              <MonitorPlay size={24} className="opacity-50" aria-hidden="true" />
-              <p className="text-xs leading-relaxed">
-                No preview yet. Ask the agent to start a dev server in this session
-                (e.g. <span className="font-mono">npm run dev</span>) — Parasaur auto-detects
-                the port from the tool output. Or set it manually:
-              </p>
-              <form
-                className="flex gap-1.5 w-full max-w-[14rem]"
-                onSubmit={(e) => { e.preventDefault(); void applyPreviewPort(previewPortDraft); }}
-              >
-                <input
-                  type="number"
-                  min={1}
-                  max={65535}
-                  value={previewPortDraft}
-                  onChange={(e) => setPreviewPortDraft(e.target.value)}
-                  placeholder="e.g. 5173"
-                  className="min-w-0 flex-1 rounded-md border border-subtle bg-raised px-2 py-1.5 text-xs text-primary"
-                  aria-label="Dev server port"
-                />
-                <button type="submit" className="btn-primary text-xs" disabled={!previewPortDraft}>
-                  Set
-                </button>
-              </form>
-            </div>
-          )}
-        </div>
-      )}
-
       <div className="flex h-full min-h-0 min-w-0 flex-col">
-        <div className="min-h-0 flex-1 overflow-y-auto">
+        {findOpen && (
+          <div className="mb-2 flex shrink-0 items-center gap-1.5 rounded-lg border border-subtle bg-card px-2 py-1.5" role="search" aria-label="Find in chat">
+            <Search size={14} className="shrink-0 text-muted" aria-hidden="true" />
+            <input
+              ref={findInputRef}
+              type="search"
+              value={findQuery}
+              autoFocus
+              onChange={(event) => { setFindQuery(event.target.value); setFindIndex(0); }}
+              onKeyDown={(event) => {
+                // Input-local handling only; no global shortcuts are bound.
+                if (event.key === 'Enter') {
+                  event.preventDefault();
+                  if (visibleFindMatches.length === 0) return;
+                  setFindIndex(event.shiftKey
+                    ? (clampedFindIndex - 1 + visibleFindMatches.length) % visibleFindMatches.length
+                    : (clampedFindIndex + 1) % visibleFindMatches.length);
+                } else if (event.key === 'Escape') {
+                  event.preventDefault();
+                  setFindOpen(false);
+                  setFindQuery('');
+                  setFindIndex(0);
+                  findButtonRef.current?.focus();
+                }
+              }}
+              aria-label="Find in chat" placeholder="Find in chat"
+              className="min-w-0 flex-1 rounded-md border border-subtle bg-raised px-2 py-1 text-sm text-primary placeholder:text-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent" />
+            <span className="shrink-0 text-xs tabular-nums text-muted" role="status" aria-live="polite">
+              {visibleFindMatches.length === 0 ? (findQuery.trim() === '' ? '' : 'No matches') : `${clampedFindIndex + 1}/${findCapped ? `${MAX_FIND_MARKS}+` : visibleFindMatches.length}`}
+            </span>
+            <button type="button" aria-label="Previous match" disabled={visibleFindMatches.length === 0}
+              onClick={() => setFindIndex(visibleFindMatches.length === 0 ? 0 : (clampedFindIndex - 1 + visibleFindMatches.length) % visibleFindMatches.length)}
+              className="btn-secondary !px-1.5"><ChevronUp size={14} aria-hidden="true" /></button>
+            <button type="button" aria-label="Next match" disabled={visibleFindMatches.length === 0}
+              onClick={() => setFindIndex(visibleFindMatches.length === 0 ? 0 : (clampedFindIndex + 1) % visibleFindMatches.length)}
+              className="btn-secondary !px-1.5"><ChevronDown size={14} aria-hidden="true" /></button>
+            <button type="button" aria-label="Close find" onClick={() => { setFindOpen(false); setFindQuery(''); setFindIndex(0); findButtonRef.current?.focus(); }}
+              className="btn-secondary !px-1.5"><X size={14} aria-hidden="true" /></button>
+          </div>
+        )}
+        <div ref={chatScrollRef} className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto h-full max-w-3xl space-y-4 px-1 pb-2">
           {newChatOpen && (
             <NewChatPanel
@@ -2225,10 +2449,20 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
               <p className="text-sm" title="Context is shared across backends — switching models keeps this session's memory.">Ask about status, blockers, or next steps. Type "/" for commands.</p>
             </div>
           )}
-          {!newChatOpen && turns.filter((turn) => !turn.tool || !liveTools[turn.tool.toolCallId]).map((turn, i) => (
-            <div key={i} className={`flex flex-col ${turn.role === 'user' ? 'items-end' : 'items-start'}`}>
+          {!newChatOpen && turns.map((turn, i) => {
+            // Live tool activity renders separately below; keep the original
+            // transcript index for React keys.
+            if (turn.tool && liveTools[turn.tool.toolCallId]) return null;
+            // The current find hit or a rail-chosen message inside a tool card
+            // expands that card so the match is visible.
+            const cardForcedOpen = turn.tool != null && (
+              visibleFindMatches[clampedFindIndex] === i
+              || (pendingMessageTarget?.profile === profile && turn.rowId != null && turn.rowId === pendingMessageTarget.rowId)
+            );
+            return (
+            <div key={i} data-msg-row={turn.rowId} className={`flex flex-col ${turn.role === 'user' ? 'items-end' : 'items-start'}`}>
               {turn.role === 'tool' && turn.tool ? (
-                <ToolCallCard tool={turn.tool} />
+                <ToolCallCard tool={turn.tool} forceOpen={cardForcedOpen} highlight={findQuery} marks={findMarksByTurn.get(i)} />
               ) : (
                 <div
                   className={`min-w-0 text-sm break-words ${
@@ -2241,7 +2475,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
                           : 'w-full text-primary'
                   }`}
                 >
-                  <MarkdownMessage text={turn.text} />
+                  <MarkdownMessage text={turn.text} highlight={findQuery} marks={findMarksByTurn.get(i)} />
                 </div>
               )}
               {turn.role === 'user' && turn.attachments && turn.attachments.length > 0 && (
@@ -2279,7 +2513,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
                 </span>
               )}
             </div>
-          ))}
+          );})}
           {/* Slice 3: live tool activity for the in-flight turn. */}
           {Object.entries(liveTools).map(([id, tool]) => (
             <ToolCallCard key={id} tool={tool} />
@@ -2568,6 +2802,124 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
           </div>
         </div>
       </div>
+
+      {showTerminal && activeSession && (
+        <div className="card-padded flex min-w-0 flex-col narrow:h-[65vh]">
+          <div className="flex items-center justify-between gap-2 pb-2">
+            <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted">
+              <TerminalSquare size={13} aria-hidden="true" /> Terminal
+            </h3>
+            <button
+              onClick={() => setTerminalOpen(false)}
+              className="rounded p-1 text-muted hover:bg-overlay/5 hover:text-primary"
+              aria-label="Close terminal panel"
+              title="Hide the panel; the shell keeps running"
+            >
+              <X size={14} aria-hidden="true" />
+            </button>
+          </div>
+          <TerminalPanel profile={profile} sessionId={activeSession.id} />
+        </div>
+      )}
+
+      {/* WP3 preview panel: the session's dev server through the node's
+          dedicated preview port. Auto-detect lights it up mid-turn; the
+          port can also be set manually. */}
+      {showPreview && (
+        <div className="card-padded flex min-w-0 flex-col narrow:h-[65vh]">
+          <div className="flex items-center justify-between gap-2 pb-2">
+            <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted">
+              <MonitorPlay size={13} aria-hidden="true" /> Preview
+            </h3>
+            <div className="flex items-center gap-1">
+              {preview && safePreviewUrl(preview.url) !== null && (
+                <ExternalAnchor
+                  href={safePreviewUrl(preview.url) ?? undefined}
+                  className="rounded p-1 text-muted hover:bg-overlay/5 hover:text-primary"
+                  title="Open preview"
+                >
+                  <ExternalLink size={13} aria-hidden="true" />
+                </ExternalAnchor>
+              )}
+              <button
+                onClick={() => setPreviewOpen(false)}
+                className="rounded p-1 text-muted hover:bg-overlay/5 hover:text-primary"
+                aria-label="Close preview"
+              >
+                <X size={14} aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+          {preview && safePreviewUrl(preview.url) === null ? (
+            <p className="text-xs text-critical px-4 py-6">
+              Preview URL failed validation and was blocked.
+            </p>
+          ) : preview ? (
+            <>
+              <p className="text-[11px] text-muted pb-2">
+                dev server <span className="font-mono">:{preview.devPort}</span> → <span className="font-mono">{previewDisplayUrl(preview.url)}</span>
+              </p>
+              <div className="relative flex-1 min-h-0">
+                <iframe
+                  src={safePreviewUrl(preview.url) ?? undefined}
+                  title="Session preview"
+                  className="h-full min-h-0 w-full rounded-md border border-subtle bg-white"
+                  sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+                />
+                {previewBlocked && (
+                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 rounded-md bg-card/95 px-4 text-center">
+                    <p className="text-xs leading-relaxed text-secondary">
+                      The browser blocked the embedded preview (HTTPS page, HTTP preview).
+                      Opening it in a new tab works — the preview URL is served over the
+                      tailnet.
+                    </p>
+                    <ExternalAnchor
+                      href={safePreviewUrl(preview.url) ?? '#'}
+                      className="btn-primary text-xs"
+                    >
+                      <ExternalLink size={13} aria-hidden="true" /> Open preview
+                    </ExternalAnchor>
+                  </div>
+                )}
+              </div>
+              <button
+                onClick={stopPreview}
+                className="btn-secondary text-xs mt-2 self-start"
+                title="Stop proxying this port"
+              >
+                Stop preview
+              </button>
+            </>
+          ) : (
+            <div className="flex-1 flex flex-col items-center justify-center text-center text-muted gap-3 px-4">
+              <MonitorPlay size={24} className="opacity-50" aria-hidden="true" />
+              <p className="text-xs leading-relaxed">
+                No preview yet. Ask the agent to start a dev server in this session
+                (e.g. <span className="font-mono">npm run dev</span>) — Parasaur auto-detects
+                the port from the tool output. Or set it manually:
+              </p>
+              <form
+                className="flex gap-1.5 w-full max-w-[14rem]"
+                onSubmit={(e) => { e.preventDefault(); void applyPreviewPort(previewPortDraft); }}
+              >
+                <input
+                  type="number"
+                  min={1}
+                  max={65535}
+                  value={previewPortDraft}
+                  onChange={(e) => setPreviewPortDraft(e.target.value)}
+                  placeholder="e.g. 5173"
+                  className="min-w-0 flex-1 rounded-md border border-subtle bg-raised px-2 py-1.5 text-xs text-primary"
+                  aria-label="Dev server port"
+                />
+                <button type="submit" className="btn-primary text-xs" disabled={!previewPortDraft}>
+                  Set
+                </button>
+              </form>
+            </div>
+          )}
+        </div>
+      )}
       </div>
     </div>
   );

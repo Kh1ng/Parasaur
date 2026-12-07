@@ -78,7 +78,8 @@ import type {
   SettingsConfigProfileSummary,
   DoctorSnapshot,
   ProfileSummary,
-  ChatSessionEvent
+  ChatSessionEvent,
+  SkillAudience
 } from '@git-agent-harness/contracts';
 import { parseGitLabDispatchContext } from './integrations/gitlab/dispatchContext.js';
 import { getFleetDispatch, sessionStore } from './wsServer.js';
@@ -139,6 +140,7 @@ import { ChatRewindError, rewindChatSession, undoChatRewind } from './managerCha
 import { PreviewTargetRefusedError } from './managerChat/previewProxy.js';
 import { reclaimChatSessions } from './managerChat/chatMaintenance.js';
 import { getSession, listAllChatSessions, peekSessionCwd, resolveSessionCwd, chatSessionStoreOptions } from './managerChat/chatSessions.js';
+import { MAX_CHAT_SEARCH_QUERY_LENGTH, searchChatMessages } from './managerChat/chatSearch.js';
 import { usageRollup } from './managerChat/usageRollup.js';
 import { MessagingBridge } from './managerChat/messagingBridge.js';
 import { projectRoutes } from './projectRoutes.js';
@@ -157,8 +159,12 @@ import {
   clearSkillBindings,
   deleteSkill,
   getSkill,
+  ensureSkillAudience,
   listSkillSummaries,
   listSkills,
+  MANAGER_SKILL_ID,
+  parseSkillAudience,
+  parseSkillResolutionRole,
   putSkill,
   resolveSkillBindings,
   seedSkillFromDocs,
@@ -296,11 +302,19 @@ export function initializeSkillBank(node: NodeRoleStatus = { role: 'central', ce
       '1.0.0',
       'GAH Project Manager & Orchestrator',
       'The GAH manager agent skill: sits above worker agents to break down issues, enforce policies, and dispatch isolated tasks.',
-      ['hermes', 'codex', 'claude', 'opencode']
+      ['hermes', 'codex', 'claude', 'opencode'],
+      // #1730: the manager skill carries the manager's role text, so it is
+      // manager-only; worker resolutions filter it out by audience.
+      'manager'
     );
   } catch (error) {
     console.error('Failed to seed skill bank from docs:', error);
   }
+  // Banks written before the audience field existed keep the built-in
+  // manager skill unmarked (the idempotent seed never overwrites them), so
+  // mark every existing gah-manager version manager-only. Content, versions
+  // and bindings are untouched, so version pins survive (#1730).
+  ensureSkillAudience('gah-manager', 'manager');
   if (getSkill('gah-manager')) {
     for (const backend of ['hermes', 'codex', 'claude', 'opencode']) {
       addCanonicalSkillBinding('gah-manager', backend);
@@ -1847,12 +1861,20 @@ export function createServer(
     const backend = typeof req.query.backend === 'string' ? req.query.backend : '';
     const instance = typeof req.query.instance === 'string' ? req.query.instance : undefined;
     const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : undefined;
+    // This endpoint serves dispatched worker jobs, so an absent role means
+    // worker: manager-only skills (e.g. the seeded gah-manager skill) are
+    // never delivered to a job prompt (#1730).
+    const role = req.query.role === undefined ? 'worker' : parseSkillResolutionRole(req.query.role);
     if (!profile || !backend) {
       res.status(400).json({ error: 'Invalid skill resolution', message: 'profile and backend are required' });
       return;
     }
+    if (!role) {
+      res.status(400).json({ error: 'Invalid skill resolution', message: "role must be 'manager' or 'worker'" });
+      return;
+    }
     try {
-      res.json(resolveSkillBindings(profile, backend, { instance, sessionId }));
+      res.json(resolveSkillBindings(profile, backend, { instance, sessionId, role }));
     } catch (error) {
       res.status(400).json({
         error: 'Failed to resolve skills',
@@ -1919,6 +1941,7 @@ export function createServer(
       description?: unknown;
       content?: unknown;
       backends?: unknown;
+      audience?: unknown;
       source?: unknown;
     };
     if (
@@ -1932,9 +1955,26 @@ export function createServer(
       res.status(400).json({ error: 'Invalid skill', message: 'id, version, and non-empty content are required' });
       return;
     }
+    const existing = getSkill(body.id, body.version);
+    // #1730: an omitted audience keeps the stored value on update (a
+    // title-only edit must not widen a manager-only skill to workers);
+    // 'both' is the default only for a new record. The built-in manager id
+    // stays manager-only regardless of what is posted.
+    let audience: SkillAudience;
+    if (body.id === MANAGER_SKILL_ID) {
+      audience = 'manager';
+    } else if (body.audience !== undefined) {
+      const parsed = parseSkillAudience(body.audience);
+      if (!parsed) {
+        res.status(400).json({ error: 'Invalid skill', message: "audience must be 'manager', 'worker', or 'both'" });
+        return;
+      }
+      audience = parsed;
+    } else {
+      audience = existing?.audience ?? 'both';
+    }
     try {
       const now = Date.now();
-      const existing = getSkill(body.id, body.version);
       const skill = putSkill({
         id: body.id,
         version: body.version,
@@ -1942,6 +1982,7 @@ export function createServer(
         description: typeof body.description === 'string' ? body.description : '',
         content: body.content,
         backends: Array.isArray(body.backends) ? body.backends.filter((b): b is string => typeof b === 'string') : [],
+        audience,
         source: typeof body.source === 'string' ? body.source : 'api',
         createdAt: existing?.createdAt ?? now,
         updatedAt: now
@@ -2405,6 +2446,59 @@ export function createServer(
   app.get('/api/manager-chat/sessions', (req, res) => {
     const profile = typeof req.query.profile === 'string' ? req.query.profile : defaultProfile();
     res.json({ sessions: listChatSessions(profile) });
+  });
+
+  // Message-text search over the stored session logs (one store, no copy).
+  // Same surface as the other chat routes: authenticated above, and the
+  // worker route guard answers 409 on execution workers like chat listing.
+  // Archived chats only match when explicitly asked for. The scan is
+  // rate-limited, and each request's scan stops when that request closes --
+  // independent clients never cancel each other (the rail already aborts its
+  // own superseded request). The query/result caps inside searchChatMessages
+  // bound each scan.
+  const searchLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: 20,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'rate_limited', message: 'Too many searches. Retry in a minute.' }
+  });
+  app.get('/api/manager-chat/search', searchLimiter, async (req, res) => {
+    const rawQuery = req.query.q;
+    if (typeof rawQuery !== 'string' || rawQuery.trim() === '') {
+      res.status(400).json({ error: 'invalid_query', message: 'Provide a non-empty q query parameter.' });
+      return;
+    }
+    if (rawQuery.length > MAX_CHAT_SEARCH_QUERY_LENGTH) {
+      res.status(400).json({ error: 'invalid_query', message: `q must be at most ${MAX_CHAT_SEARCH_QUERY_LENGTH} characters.` });
+      return;
+    }
+    // An absent profile means all projects; a supplied one must be a single
+    // well-formed name (repeated/empty/over-long values are rejected instead
+    // of silently widening the scan to every project).
+    let profile: string | undefined;
+    if (req.query.profile !== undefined) {
+      const value = req.query.profile;
+      if (typeof value !== 'string' || value.length === 0 || value.length > 128 || value.trim() !== value || /[\x00-\x1f\x7f]/.test(value)) {
+        res.status(400).json({ error: 'invalid_profile', message: 'profile must be a single project name of at most 128 characters.' });
+        return;
+      }
+      profile = value;
+    }
+    const includeArchived = req.query.includeArchived === 'true' || req.query.includeArchived === '1';
+    const controller = new AbortController();
+    let clientGone = false;
+    const onClose = () => { clientGone = true; controller.abort(); };
+    req.on('close', onClose);
+    try {
+      res.json(await searchChatMessages(rawQuery, { profile, includeArchived, signal: controller.signal }));
+    } catch (error) {
+      if (clientGone || res.writableEnded) return; // the caller disconnected mid-scan
+      // Stable error code, no internals: messages can embed filesystem paths.
+      res.status(502).json({ error: 'search_failed', message: 'Failed to search chat history' });
+    } finally {
+      req.off('close', onClose);
+    }
   });
 
   // Cross-project listing for the chat picker: every project's sessions,

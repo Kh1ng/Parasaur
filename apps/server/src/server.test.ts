@@ -470,6 +470,37 @@ test('skill bank API stores versions, resolves newest, and refuses deletion of a
       assert.equal(inherited.source, 'canonical');
       assert.deepEqual(inherited.selectedIds, ['gah-manager']);
 
+      // #1730: the dispatch-facing resolve endpoint defaults to the worker
+      // role, so the seeded manager skill is not delivered to a worker job,
+      // while an explicit manager role still resolves it.
+      const workerResolve = (await (await fetch(`${baseUrl}/api/skills/resolve?profile=alpha&backend=hermes`)).json()) as {
+        skills: Array<{ id: string }>;
+      };
+      assert.deepEqual(workerResolve.skills, []);
+      const managerResolve = (await (await fetch(`${baseUrl}/api/skills/resolve?profile=alpha&backend=hermes&role=manager`)).json()) as {
+        skills: Array<{ id: string }>;
+      };
+      assert.deepEqual(managerResolve.skills.map(({ id }) => id), ['gah-manager']);
+      assert.equal((await fetch(`${baseUrl}/api/skills/resolve?profile=alpha&backend=hermes&role=bogus`)).status, 400);
+
+      // #1730: a profile override that still lists the manager skill (the
+      // chat UI saves the inherited set plus a toggle there) must not reach a
+      // worker resolution either.
+      const withManager = await fetch(`${baseUrl}/api/skills/bindings`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ profile: 'alpha', backend: 'hermes', skillIds: ['gah-manager', 'alpha'] })
+      });
+      assert.equal(withManager.status, 200);
+      const workerWithManager = (await (await fetch(`${baseUrl}/api/skills/resolve?profile=alpha&backend=hermes`)).json()) as {
+        skills: Array<{ id: string }>;
+      };
+      assert.deepEqual(workerWithManager.skills.map(({ id }) => id), ['alpha']);
+      const managerWithManager = (await (await fetch(`${baseUrl}/api/skills/resolve?profile=alpha&backend=hermes&role=manager`)).json()) as {
+        skills: Array<{ id: string }>;
+      };
+      assert.deepEqual(managerWithManager.skills.map(({ id }) => id), ['alpha', 'gah-manager']);
+
       const override = await fetch(`${baseUrl}/api/skills/bindings`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
@@ -1097,5 +1128,82 @@ test('GET /api/git/diff validates mode and scope and serves both diff modes', { 
     process.env = savedEnv;
     resetCachedCoordinatorIdentity();
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a title-only skill edit preserves the stored audience and the built-in id stays manager-only (#1730)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gah-skills-audience-'));
+  const savedBank = process.env.PARASAUR_SKILL_BANK_PATH;
+  process.env.PARASAUR_SKILL_BANK_PATH = join(dir, 'skills.json');
+  try {
+    initializeSkillBank();
+    await withTestServer(async () => profilePayload('alpha'), async (baseUrl) => {
+      // A manager-only copy of the manager skill, bound to a profile instance.
+      const create = await fetch(`${baseUrl}/api/skills`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'manager-copy', version: '1.0.0', displayName: 'Manager copy',
+          content: '# Role: manager only\n\nNever send this to a worker.', audience: 'manager', backends: ['hermes']
+        })
+      });
+      assert.equal(create.status, 201);
+      const bind = await fetch(`${baseUrl}/api/skills/bindings`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ profile: 'alpha', backend: 'hermes', instance: 'main', skillIds: ['manager-copy'] })
+      });
+      assert.equal(bind.status, 200);
+
+      const workerBefore = (await (await fetch(`${baseUrl}/api/skills/resolve?profile=alpha&backend=hermes&instance=main`)).json()) as {
+        skills: Array<{ id: string }>;
+      };
+      assert.deepEqual(workerBefore.skills, []);
+
+      // The web editor's save payload: a title-only edit with no audience field.
+      const edit = await fetch(`${baseUrl}/api/skills`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'manager-copy', version: '1.0.0', displayName: 'Renamed copy',
+          content: '# Role: manager only\n\nNever send this to a worker.'
+        })
+      });
+      assert.equal(edit.status, 200);
+      const stored = (await (await fetch(`${baseUrl}/api/skills/manager-copy`)).json()) as { audience?: string; displayName: string };
+      assert.equal(stored.displayName, 'Renamed copy');
+      assert.equal(stored.audience, 'manager', 'an omitted audience on update must keep the stored value');
+
+      // The unchanged binding still excludes the copy for workers…
+      const workerAfter = (await (await fetch(`${baseUrl}/api/skills/resolve?profile=alpha&backend=hermes&instance=main`)).json()) as {
+        skills: Array<{ id: string }>;
+      };
+      assert.deepEqual(workerAfter.skills, []);
+      // …while the manager role still resolves it.
+      const manager = (await (await fetch(`${baseUrl}/api/skills/resolve?profile=alpha&backend=hermes&instance=main&role=manager`)).json()) as {
+        skills: Array<{ id: string }>;
+      };
+      assert.deepEqual(manager.skills.map(({ id }) => id), ['manager-copy']);
+
+      // Invalid audiences are rejected; the built-in id is manager-only regardless.
+      const invalid = await fetch(`${baseUrl}/api/skills`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: 'x', version: '1.0.0', content: 'c', audience: 'everyone' })
+      });
+      assert.equal(invalid.status, 400);
+      const builtin = await fetch(`${baseUrl}/api/skills`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: 'gah-manager', version: '9.9.9', content: 'edited', audience: 'worker' })
+      });
+      assert.equal(builtin.status, 201); // a new version is a create
+      const builtinStored = (await (await fetch(`${baseUrl}/api/skills/gah-manager?version=9.9.9`)).json()) as { audience?: string };
+      assert.equal(builtinStored.audience, 'manager', 'the built-in manager skill id stays manager-only');
+    });
+  } finally {
+    if (savedBank === undefined) delete process.env.PARASAUR_SKILL_BANK_PATH;
+    else process.env.PARASAUR_SKILL_BANK_PATH = savedBank;
+    rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -885,6 +885,105 @@ impl LedgerEntry {
         self.failure_stage = Some(stage.as_str().to_string());
     }
 
+    /// Apply the shared ledger projection for a routing refusal. Callers may
+    /// add policy-specific gates after this, but diagnostics and attribution
+    /// stay consistent between local and central routing.
+    pub(crate) fn record_route_refusal(&mut self, error: &crate::routing::RouteError) {
+        use crate::routing::RouteError;
+
+        let (backend, model, skipped, class) = match error {
+            RouteError::ApprovalRequired {
+                backend,
+                model,
+                skipped,
+                ..
+            } => (
+                backend.clone(),
+                model.clone(),
+                skipped,
+                FailureClass::HumanBlocked,
+            ),
+            RouteError::NoEligibleBackend {
+                preferred_backend,
+                preferred_model,
+                skipped,
+                ..
+            } => (
+                preferred_backend.clone(),
+                preferred_model.clone(),
+                skipped,
+                FailureClass::BackendError,
+            ),
+        };
+        self.routing_diagnostics = Some(RoutingDiagnostics {
+            selected_backend: Some(backend),
+            selected_model: model,
+            candidates: skipped
+                .iter()
+                .enumerate()
+                .map(|(index, candidate)| RoutingCandidateDiagnostic {
+                    backend: candidate.backend.clone(),
+                    backend_instance: candidate.backend_instance.clone(),
+                    model: candidate.model.clone(),
+                    consideration_order: Some(index),
+                    skip_reason: Some(candidate.reason.clone()),
+                    unavailable_until: candidate.unavailable_until.clone(),
+                    ..Default::default()
+                })
+                .collect(),
+            human_summary: Some(error.to_string()),
+            ..Default::default()
+        });
+        if error.is_capacity_deferral() {
+            self.validation_result = Some("deferred_capacity".into());
+        }
+        if let RouteError::ApprovalRequired {
+            backend,
+            backend_instance,
+            model,
+            ..
+        } = error
+        {
+            self.human_required = true;
+            self.human_required_reason_code = Some(
+                crate::controller::HumanRequiredReason::PolicyApproval
+                    .as_str()
+                    .to_string(),
+            );
+            self.error_summary = Some(format!(
+                "paid route approval required; run: gah route-approval grant --profile {} {} --backend {}{}{}",
+                self.profile,
+                self.work_id.as_deref().unwrap_or("<work-id>"),
+                backend,
+                backend_instance
+                    .as_deref()
+                    .filter(|instance| *instance != backend)
+                    .map(|instance| format!(" --instance {instance}"))
+                    .unwrap_or_default(),
+                model
+                    .as_deref()
+                    .map(|model| format!(" --model {model}"))
+                    .unwrap_or_default()
+            ));
+        }
+        // Every candidate is excluded by this item's own capability history,
+        // so no retry on either dispatch path can route it.
+        let class =
+            if matches!(error, RouteError::NoEligibleBackend { .. }) && error.is_item_scoped() {
+                self.human_required = true;
+                self.human_required_reason_code = Some(
+                    crate::controller::HumanRequiredReason::RouteUnavailable
+                        .as_str()
+                        .to_string(),
+                );
+                self.error_summary = Some(error.to_string());
+                FailureClass::HumanBlocked
+            } else {
+                class
+            };
+        self.set_failure(class, FailureStage::Route);
+    }
+
     /// Issue #95: create a tombstone entry for `gah ledger clear-attempts`. The
     /// tombstone marks all prior ledger entries for the given `work_id` as
     /// stale. It does NOT rewrite history -- the original entries remain in
@@ -990,6 +1089,15 @@ impl LedgerEntry {
             context_compacted: false,
             external_approval: None,
             usage: LedgerUsage::default(),
+        }
+    }
+
+    /// Append a route-gate release without marking prior attempts stale or
+    /// resetting the work item's retry/budget history.
+    pub fn new_route_gate_release(profile_name: &str, profile: &Profile, work_id: &str) -> Self {
+        Self {
+            mode: "route_gate_release".to_string(),
+            ..Self::new_clear_attempts(profile_name, profile, work_id)
         }
     }
 

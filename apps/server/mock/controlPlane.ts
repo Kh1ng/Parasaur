@@ -8,7 +8,7 @@
  */
 import { readFileSync } from 'node:fs';
 import type { RecordedUsageReport, RecordedUsageRow } from '@git-agent-harness/contracts';
-import { addUsageMeasurements, emptyUsageMeasurements, observeUsage } from '@git-agent-harness/shared';
+import { addUsageMeasurements, emptyUsageMeasurements, findTextMatches, observeUsage, searchableMessageText, snippetAround } from '@git-agent-harness/shared';
 import { createHash } from 'node:crypto';
 import type { ComputeOutputCatalog, ComputeOutputEntry } from '@git-agent-harness/contracts';
 import { createServer } from 'node:http';
@@ -39,6 +39,9 @@ import type {
   ChatPrSummary,
   ChatPreviewInfo,
   ChatReclaimResult,
+  ChatSearchMatch,
+  ChatSearchResponse,
+  ChatSearchResult,
   ChatSessionProjectGroup,
   ChatSessionSummary,
   ChatAttachment,
@@ -177,6 +180,8 @@ export function isMockScenarioName(value: unknown): value is MockScenarioName {
 }
 
 interface ConversationState {
+  profile: string;
+  sessionId: string | null;
   turns: ChatTranscriptTurn[];
   cursor: number;
   streaming: NonNullable<ChatSessionView['streaming']> | null;
@@ -287,6 +292,9 @@ const MOCK_SKILLS = [{
   displayName: 'GAH manager',
   description: 'Coordinates mock GAH work without touching a provider.',
   backends: ['hermes', 'codex', 'claude', 'opencode'],
+  // #1730: the built-in manager skill is manager-only, so worker resolutions
+  // filter it out by audience.
+  audience: 'manager',
   source: 'mock/in-memory',
   content: '# GAH manager\n\nCoordinate mock GAH work without touching a provider.',
   createdAt: FIXED_NOW,
@@ -526,8 +534,10 @@ function conversationKey(profile: string, sessionId?: string): string {
   return sessionKey(profile, sessionId ?? 'default');
 }
 
-function freshConversation(): ConversationState {
-  return {
+function freshConversation(profile: string, sessionId: string | null): ConversationState {
+  const conversation: ConversationState = {
+    profile,
+    sessionId,
     turns: [],
     cursor: 0,
     streaming: null,
@@ -536,6 +546,29 @@ function freshConversation(): ConversationState {
     steers: [],
     reconnectResumed: false
   };
+  // Seed the fixture session's conversation with a searchable needle, so the
+  // rail search and find bar have real hits to land on.
+  if (profile === 'fixture' && sessionId === 'mock-session-1') {
+    conversation.turns.push(
+      { role: 'user', text: 'Where did we leave the zebra migration notes?', timestamp: FIXED_NOW, seq: 1, rowId: 'seq:1' } satisfies ChatTranscriptTurn,
+      { role: 'assistant', text: 'The migration notes are in docs/zebra.md — see the checklist there.', backend: 'codex', model: 'gpt-5.3-codex', usage: null, timestamp: FIXED_NOW + 1, seq: 2, rowId: 'seq:2' } satisfies ChatTranscriptTurn
+    );
+    // Filler history after the target so it starts off screen in a long chat.
+    for (let i = 3; i <= 45; i += 1) {
+      conversation.turns.push({
+        role: i % 2 === 1 ? 'user' : 'assistant',
+        text: `Filler exchange ${i} about routine project work, nothing to see here.`,
+        backend: i % 2 === 0 ? 'codex' : undefined,
+        model: i % 2 === 0 ? 'gpt-5.3-codex' : null,
+        usage: null,
+        timestamp: FIXED_NOW + i,
+        seq: i,
+        rowId: `seq:${i}`
+      } satisfies ChatTranscriptTurn);
+    }
+    conversation.cursor = 45;
+  }
+  return conversation;
 }
 
 function seededSession(): ChatSessionSummary {
@@ -694,7 +727,11 @@ function createState(scenario: MockScenarioName, reset: number, previewOrigin?: 
       [session.id, session],
       ...seededCrossProjectSessions().map((seeded) => [seeded.id, seeded] as const)
     ]),
-    conversations: new Map(),
+    // Seed the fixture session's conversation eagerly so rail message search
+    // has a hit in a chat other than the open default conversation.
+    conversations: new Map<string, ConversationState>([
+      [conversationKey('fixture', 'mock-session-1'), freshConversation('fixture', 'mock-session-1')]
+    ]),
     attachments: new Map(),
     previews,
     timers: new Set()
@@ -895,7 +932,7 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
     const key = conversationKey(profile, sessionId);
     let conversation = state.conversations.get(key);
     if (!conversation) {
-      conversation = freshConversation();
+      conversation = freshConversation(profile, sessionId ?? null);
       state.conversations.set(key, conversation);
     }
     return conversation;
@@ -1109,7 +1146,12 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
           requestId: message.requestId,
           profile: message.profile,
           ...(message.sessionId ? { sessionId: message.sessionId } : {}),
-          turns: conversation.turns,
+          // Turns carry their stable log position (seq) so search-result
+          // targets can scroll to a message by id, not array index.
+          turns: conversation.turns.map((turn, index) => {
+            const seq = turn.seq ?? index + 1;
+            return { ...turn, seq, rowId: turn.rowId ?? `seq:${seq}` };
+          }),
           cursor: conversation.cursor,
           streaming: conversation.streaming,
           permission: conversation.permission
@@ -1935,6 +1977,21 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
     const index = state.skills.findIndex(skill => skill.id === id && skill.version === version);
     const existing = state.skills[index];
     const now = Date.now();
+    // Mirrors apps/server: an omitted audience keeps the stored value on
+    // update, 'both' defaults new records, and the built-in id stays
+    // manager-only (#1730).
+    let audience: 'manager' | 'worker' | 'both';
+    if (id === 'gah-manager') {
+      audience = 'manager';
+    } else if (req.body?.audience !== undefined) {
+      const posted = req.body.audience;
+      if (posted !== 'manager' && posted !== 'worker' && posted !== 'both') {
+        return jsonError(res, 400, 'Invalid skill', "audience must be 'manager', 'worker', or 'both'");
+      }
+      audience = posted;
+    } else {
+      audience = existing?.audience ?? 'both';
+    }
     const skill: MockSkill = {
       id,
       version,
@@ -1942,6 +1999,7 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
       description: bodyString(req.body?.description) ?? '',
       content,
       backends: Array.isArray(req.body?.backends) ? req.body.backends.filter((value: unknown): value is string => typeof value === 'string') : [],
+      audience,
       source: bodyString(req.body?.source) ?? 'api',
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
@@ -2271,6 +2329,46 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
     if (state.scenario === 'rest-error') return jsonError(res, 503, 'Mock REST failure', 'Mock session list unavailable');
     const profile = bodyString(req.query.profile) ?? 'fixture';
     res.json({ sessions: [...state.sessions.values()].filter((session) => session.profile === profile) } satisfies { sessions: ChatSessionSummary[] });
+  });
+  app.get('/api/manager-chat/search', (req, res) => {
+    if (state.scenario === 'rest-error') return jsonError(res, 503, 'Mock REST failure', 'Mock chat search unavailable');
+    const query = bodyString(req.query.q);
+    if (!query || !query.trim()) return jsonError(res, 400, 'invalid_query', 'Provide a non-empty q query parameter.');
+    if (query.length > 200) return jsonError(res, 400, 'invalid_query', 'q must be at most 200 characters.');
+    const profile = req.query.profile === undefined ? undefined : bodyString(req.query.profile);
+    if (req.query.profile !== undefined && (!profile || profile.length > 128)) {
+      return jsonError(res, 400, 'invalid_profile', 'profile must be a single project name of at most 128 characters.');
+    }
+    const includeArchived = req.query.includeArchived === 'true' || req.query.includeArchived === '1';
+    // Same searchable-text boundary as the real server: rendered message text
+    // (markdown link destinations are not displayed) and tool-card titles.
+    const needle = query.trim();
+    const results: ChatSearchResult[] = [];
+    for (const conversation of state.conversations.values()) {
+      if (profile !== undefined && conversation.profile !== profile) continue;
+      const session = conversation.sessionId ? state.sessions.get(conversation.sessionId) : undefined;
+      if (!includeArchived && session && session.outcome !== 'live') continue;
+      const matches: ChatSearchMatch[] = [];
+      conversation.turns.forEach((turn, index) => {
+        if (matches.length >= 20) return;
+        const seq = turn.seq ?? index + 1;
+        const rowId = turn.rowId ?? `seq:${seq}`;
+        const text = turn.role === 'tool' && turn.tool ? (turn.tool.title ?? '') : searchableMessageText(turn.text);
+        const [hit] = findTextMatches(text, needle, 1);
+        if (hit) matches.push({ rowId, index, snippet: snippetAround(text, hit.index, hit.text.length) });
+      });
+      if (matches.length === 0) continue;
+      results.push({
+        profile: conversation.profile,
+        sessionId: conversation.sessionId ?? 'default',
+        title: session?.title ?? null,
+        branch: session?.branch ?? '',
+        outcome: session?.outcome ?? 'live',
+        matches
+      });
+      if (results.length >= 25) break;
+    }
+    res.json({ query: needle, results, truncated: false } satisfies ChatSearchResponse);
   });
   app.get('/api/manager-chat/sessions/all', (_req, res) => {
     if (state.scenario === 'rest-error') return jsonError(res, 503, 'Mock REST failure', 'Mock session list unavailable');

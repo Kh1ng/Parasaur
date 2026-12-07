@@ -21,7 +21,7 @@ import { bindingLabel, bindingVersion, isBinding, parseSkillSelections } from '.
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { homedir } from 'node:os';
-import type { Skill, SkillBankFile, SkillBindingSource, SkillSummary, SkillSelection } from '@git-agent-harness/contracts';
+import type { Skill, SkillAudience, SkillBankFile, SkillBindingSource, SkillSummary, SkillSelection } from '@git-agent-harness/contracts';
 
 function bankPath(): string {
   return process.env.PARASAUR_SKILL_BANK_PATH
@@ -75,6 +75,11 @@ function readBank(): SkillBankFile {
       if (typeof record[field] !== 'number' || !Number.isFinite(record[field])) {
         throw new Error(`Invalid skill bank at ${path}: skills[${index}].${field} must be a finite number`);
       }
+    }
+    if (record.audience !== undefined && !parseSkillAudience(record.audience)) {
+      throw new Error(
+        `Invalid skill bank at ${path}: skills[${index}].audience must be 'manager', 'worker', or 'both'`
+      );
     }
   }
 
@@ -222,9 +227,45 @@ const SKILL_CAPABLE_BACKENDS = new Set([
   'agy', 'claude', 'codex', 'hermes', 'openhands', 'opencode', 'vibe'
 ]);
 
+/** Which surface a resolution serves: the manager chat or a dispatched
+ * worker job (issue #1730). */
+export type SkillResolutionRole = 'manager' | 'worker';
+
+export function parseSkillResolutionRole(value: unknown): SkillResolutionRole | null {
+  return value === 'manager' || value === 'worker' ? value : null;
+}
+
+/** Who may receive a skill. The default 'both' applies to records written
+ * before the audience field existed (#1730). */
+export function parseSkillAudience(value: unknown): SkillAudience | null {
+  return value === 'manager' || value === 'worker' || value === 'both' ? value : null;
+}
+
+/** The built-in manager skill is manager-only even in banks, caches and
+ * server responses that predate the audience field (#1730). */
+export const MANAGER_SKILL_ID = 'gah-manager';
+
+export function isManagerOnlySkill(skill: Pick<Skill, 'id' | 'audience'>): boolean {
+  return skill.id === MANAGER_SKILL_ID || (skill.audience ?? 'both') === 'manager';
+}
+
+/** Audience filter applied after label resolution: a role never receives
+ * another role's skills, whatever label scope they are bound at (#1730).
+ * A null role (status views, the bindings UI) applies no filter. */
+export function skillAllowedForRole(
+  skill: Pick<Skill, 'id' | 'audience'>,
+  role: SkillResolutionRole | null
+): boolean {
+  if (role === null) return true;
+  if (isManagerOnlySkill(skill)) return role === 'manager';
+  const audience = skill.audience ?? 'both';
+  return audience === 'both' || audience === role;
+}
+
 interface SkillBindingScope {
   instance?: string | null;
   sessionId?: string | null;
+  role?: SkillResolutionRole | null;
 }
 
 function targetLabel(backend: string, instance?: string | null): string {
@@ -278,7 +319,9 @@ function selectedLabel(
     : { label: backendTarget, source: 'canonical' };
 }
 
-/** Resolve the nearest chat, project, or backend skill set to exact versions. */
+/** Resolve the nearest chat, project, or backend skill set to exact versions.
+ *  `scope.role` then filters by skill audience, so a role never receives
+ *  another role's skills whatever label scope they are bound at (#1730). */
 export function resolveSkillBindings(
   profile: string,
   backend: string,
@@ -302,13 +345,14 @@ export function resolveSkillBindings(
       throw new Error(`Skill '${skill.id}' does not support backend '${backend}'`);
     }
   }
+  const role = scope.role ?? null;
   return {
     profile,
     backend,
     instance: scope.instance ?? null,
     sessionId: scope.sessionId && scope.sessionId !== 'default' ? scope.sessionId : null,
     source: selected.source,
-    skills
+    skills: skills.filter((skill) => skillAllowedForRole(skill, role))
   };
 }
 
@@ -374,6 +418,22 @@ export function addCanonicalSkillBinding(skillId: string, backend: string): void
   if (changed) writeBank(file);
 }
 
+/** Mark every existing version of a skill id with `audience`, idempotently.
+ *  Content, versions and bindings are untouched, so a version-pinned binding
+ *  keeps its pin. Used to mark the built-in manager skill manager-only on
+ *  banks written before the audience field existed (#1730). */
+export function ensureSkillAudience(skillId: string, audience: SkillAudience): void {
+  const file = readBank();
+  let changed = false;
+  for (const skill of file.skills) {
+    if (skill.id === skillId && (skill.audience ?? 'both') !== audience) {
+      skill.audience = audience;
+      changed = true;
+    }
+  }
+  if (changed) writeBank(file);
+}
+
 export function skillBindingSummary(
   profile: string,
   backend: string,
@@ -396,6 +456,7 @@ export function skillBindingSummary(
       displayName: skill.displayName,
       description: skill.description,
       backends: skill.backends,
+      audience: skill.audience ?? 'both',
       source: skill.source,
       bound: listBindings(skill.id).length > 0
     }))
@@ -432,7 +493,8 @@ export function seedSkillFromDocs(
   version: string,
   displayName: string,
   description: string,
-  backends: string[]
+  backends: string[],
+  audience: SkillAudience = 'both'
 ): Skill | null {
   if (!existsSync(docsPath)) return null;
   if (getSkill(skillId, version)) return null;
@@ -445,6 +507,7 @@ export function seedSkillFromDocs(
     description,
     content,
     backends,
+    audience,
     source: sourceLabel,
     createdAt: now,
     updatedAt: now
@@ -460,6 +523,7 @@ export function listSkillSummaries(): SkillSummary[] {
     displayName: skill.displayName,
     description: skill.description,
     backends: skill.backends,
+    audience: skill.audience ?? 'both',
     source: skill.source,
     bound: listBindings(skill.id).length > 0
   }));

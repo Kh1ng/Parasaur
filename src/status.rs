@@ -17,6 +17,8 @@ pub use self::pm::PmParentStatus;
 pub use waypoints::WorkWaypointEvidence;
 
 mod gates;
+#[cfg(test)]
+pub(crate) use gates::project_effective_mr_gates;
 mod intake;
 mod issue_budget;
 pub use self::issue_budget::IssueBudgetStatus;

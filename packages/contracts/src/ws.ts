@@ -232,6 +232,9 @@ export type ServerMessage =
       /** `manager.chat.send` accepts `quotedContext`. Absent on older servers,
        * which ignore the field. */
       chatQuotedContext?: boolean;
+      /** This socket may open terminals: owner credential, central node, and
+       * the PTY addon is installed. Absent (older servers) means no. */
+      terminalAvailable?: boolean;
       serverProviderCatalog: ServerProviderCatalog;
       sessions: Session[];
       providers: Record<ProviderInstanceId, ProviderStatus>;
@@ -295,6 +298,8 @@ export type ServerMessage =
       type: "error";
       error: string;
       requestId: string;
+      /** Stable machine-readable reason, where the handler provides one. */
+      code?: string;
     }
   | {
       /** Live structured tool-call activity (slice 3): the ACP tool_call
@@ -422,7 +427,23 @@ export type ServerMessage =
       requestId: string;
       profile: string;
       session: ChatSessionSummary;
-    };
+    }
+  | {
+      /** Reply to terminal.open. `scrollback` is the retained output of a
+       * terminal that was already running, so a reconnecting client can
+       * redraw it; empty for a new shell. */
+      type: "terminal.opened";
+      requestId: string;
+      terminalId: string;
+      scrollback: string;
+    }
+  /** Shell output, sent only to the sockets attached to the terminal. */
+  | { type: "terminal.output"; terminalId: string; data: string }
+  /** This socket fell too far behind and was detached; the shell runs on.
+   * Reopen to reattach and catch up from the scrollback. */
+  | { type: "terminal.detached"; terminalId: string; reason: "slow" }
+  /** The shell ended or was killed (close, archive, shutdown). */
+  | { type: "terminal.exited"; terminalId: string; exitCode: number | null };
 
 export type ManagerChatTurn = ChatTranscriptTurn;
 
@@ -594,7 +615,25 @@ export type ClientMessage =
       requestId: string;
       profile: string;
       sessionId: string;
-    };
+    }
+  | {
+      /** Open (or reattach to) the shell for a chat session's workspace.
+       * Owner sockets only. One shell per session; it outlives the socket
+       * until closed, archived, or idle with no client. */
+      type: "terminal.open";
+      requestId: string;
+      profile: string;
+      sessionId: string;
+      cols: number;
+      rows: number;
+    }
+  | { type: "terminal.input"; terminalId: string; data: string }
+  | { type: "terminal.resize"; terminalId: string; cols: number; rows: number }
+  /** Stop streaming this shell to this socket (panel hidden); the shell
+   * keeps running and its idle clock starts when no client is left. */
+  | { type: "terminal.detach"; terminalId: string }
+  /** Kill the shell for every attached client. */
+  | { type: "terminal.close"; terminalId: string };
 
 export type ClientCapabilities = {
   /** Older clients cannot render the history-only dispatch_deferred kind. */

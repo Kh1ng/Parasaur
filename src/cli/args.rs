@@ -987,6 +987,17 @@ pub enum LedgerCommands {
         #[arg(long, default_value_t = false)]
         dry_run: bool,
     },
+    /// Release a native routing gate without resetting prior attempts or
+    /// retry/budget history.
+    ReleaseRouteGate {
+        #[arg(long)]
+        profile: String,
+        work_id: String,
+        #[arg(long, name = "config")]
+        config_path: Option<String>,
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand)]

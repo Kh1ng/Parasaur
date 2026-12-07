@@ -11,7 +11,7 @@ mod test_support;
 mod types;
 pub mod worker_scaling;
 
-pub use decision::{decide_for_task_with_state, decide_with_state};
+pub use decision::{decide_for_task_with_state, decide_with_state, BACKEND_NOT_READY};
 pub use reservation::ConcurrencyGuard;
 pub(crate) use reviewer_history::reviewer_outcome_metrics;
 #[allow(unused_imports)]
