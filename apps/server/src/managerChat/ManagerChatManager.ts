@@ -798,7 +798,10 @@ export async function runTurn(
         const reasoningEffort = ownBackend ? context.reasoningEffort : undefined;
         const binding = isSlashCommand
           ? { source: 'canonical' as const, skills: [] }
-          : resolveSkillBindings(profile, backendId, { sessionId: context.sessionId });
+          // #1730: manager chat resolves with the manager role so audience
+          // filtering keeps worker-only skills out; the manager-only
+          // gah-manager skill still applies here.
+          : resolveSkillBindings(profile, backendId, { sessionId: context.sessionId, role: 'manager' });
         const attemptPrompt = applyBoundSkills(prompt, binding.skills);
         if (!isSlashCommand) {
           active.chunkWriter?.append({

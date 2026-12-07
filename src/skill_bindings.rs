@@ -24,6 +24,53 @@ pub enum ResolveFailurePolicy {
     ProceedWithoutSkills,
 }
 
+/// Which surface a resolution serves: the manager chat or a dispatched
+/// worker job (issue #1730).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SkillRole {
+    Manager,
+    Worker,
+}
+
+impl SkillRole {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "manager" => Some(Self::Manager),
+            "worker" => Some(Self::Worker),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Manager => "manager",
+            Self::Worker => "worker",
+        }
+    }
+}
+
+/// Who may receive a skill. `Both` is the default for records written
+/// before the audience field existed (#1730).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SkillAudience {
+    Manager,
+    Worker,
+    #[default]
+    Both,
+}
+
+impl SkillAudience {
+    pub fn allows(self, role: SkillRole) -> bool {
+        match self {
+            Self::Both => true,
+            Self::Manager => role == SkillRole::Manager,
+            Self::Worker => role == SkillRole::Worker,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ResolvedSkill {
     pub id: String,
@@ -31,6 +78,31 @@ pub struct ResolvedSkill {
     pub content: String,
     #[serde(default)]
     pub backends: Vec<String>,
+    #[serde(default)]
+    pub audience: SkillAudience,
+}
+
+/// The built-in manager skill is manager-only even in banks, caches and
+/// server responses that predate the audience field (#1730).
+pub const MANAGER_SKILL_ID: &str = "gah-manager";
+
+pub fn is_manager_only(skill: &ResolvedSkill) -> bool {
+    skill.id == MANAGER_SKILL_ID || skill.audience == SkillAudience::Manager
+}
+
+/// Drop every skill the role must never receive, after label resolution —
+/// whatever label scope the skill is bound at (#1730). A `None` role
+/// (status views) applies no filter.
+pub fn retain_for_role(skills: &mut Vec<ResolvedSkill>, role: Option<SkillRole>) {
+    if let Some(role) = role {
+        skills.retain(|skill| {
+            if is_manager_only(skill) {
+                role == SkillRole::Manager
+            } else {
+                skill.audience.allows(role)
+            }
+        });
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -46,7 +118,7 @@ pub struct SkillResolution {
     pub resolved_at: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct SkillBank {
     #[serde(default)]
     skills: Vec<ResolvedSkill>,
@@ -123,6 +195,7 @@ fn resolve_bank(
     profile: &str,
     backend: &str,
     instance: Option<&str>,
+    role: Option<SkillRole>,
 ) -> Result<SkillResolution> {
     let binding_overrides = bank.binding_overrides.unwrap_or_else(|| {
         bank.bindings
@@ -173,6 +246,10 @@ fn resolve_bank(
         })
         .collect::<Result<Vec<_>>>()?;
     skills.sort_by(|left, right| left.id.cmp(&right.id));
+    // Audience filter, applied after label resolution so a role never
+    // receives another role's skills whatever label scope they are bound
+    // at (#1730).
+    retain_for_role(&mut skills, role);
     let resolution = SkillResolution {
         profile: profile.to_string(),
         backend: backend.to_string(),
@@ -284,6 +361,7 @@ fn resolve_remote(
     profile: &str,
     backend: &str,
     instance: Option<&str>,
+    role: Option<SkillRole>,
     cache: &Path,
 ) -> Result<SkillResolution> {
     let fetched: Result<SkillResolution> = (|| {
@@ -298,11 +376,17 @@ fn resolve_remote(
         if let Some(instance) = instance {
             url.query_pairs_mut().append_pair("instance", instance);
         }
+        if let Some(role) = role {
+            url.query_pairs_mut().append_pair("role", role.as_str());
+        }
         let token = std::env::var("COORDINATOR_TOKEN").ok();
         let body = transport.get(url.as_str(), token.as_deref())?;
         let mut resolution: SkillResolution =
             serde_json::from_slice(&body).context("parsing central skill resolution")?;
         validate_resolution(&resolution, profile, backend, instance)?;
+        // Filter before caching so newly written caches are already clean;
+        // pre-upgrade caches are filtered on read below (#1730).
+        retain_for_role(&mut resolution.skills, role);
         resolution.resolved_at = crate::clock::now_utc()
             .format(&time::format_description::well_known::Rfc3339)
             .ok();
@@ -312,8 +396,11 @@ fn resolve_remote(
     match fetched {
         Ok(resolution) => Ok(resolution),
         Err(error) => match read_cache(cache) {
-            Ok(cached) => {
+            Ok(mut cached) => {
                 validate_resolution(&cached, profile, backend, instance)?;
+                // A cache written before the upgrade can still hold a
+                // manager-only skill; it must never reach a worker (#1730).
+                retain_for_role(&mut cached.skills, role);
                 eprintln!(
                     "gah: central skill resolution failed ({error:#}); using last-known-good cache {}",
                     cache.display()
@@ -327,11 +414,16 @@ fn resolve_remote(
     }
 }
 
+/// Role every dispatched worker job resolves under: worker jobs never receive
+/// manager-only skills such as the seeded `gah-manager` skill (#1730).
+pub const DISPATCH_SKILL_ROLE: SkillRole = SkillRole::Worker;
+
 pub fn resolve(
     defaults: &crate::config::Defaults,
     profile: &str,
     backend: &str,
     instance: Option<&str>,
+    role: Option<SkillRole>,
 ) -> Result<SkillResolution> {
     if let Some(central_url) = defaults.registry_central_url.as_deref() {
         return resolve_remote(
@@ -340,10 +432,11 @@ pub fn resolve(
             profile,
             backend,
             instance,
+            role,
             &cache_path(profile, backend, instance),
         );
     }
-    resolve_local(profile, backend, instance)
+    resolve_local(profile, backend, instance, role)
 }
 
 /// Resolve dispatch skills, recording outages and the launch decision per attempt.
@@ -363,6 +456,11 @@ pub(crate) fn resolve_for_dispatch(
         identity
             .explicit_instance
             .then_some(identity.backend_instance.as_str()),
+        // Every dispatched job -- improve, fix, experiment, pm, review,
+        // research, audit, estimate -- resolves as a worker, so manager-only
+        // skills never reach the job prompt whatever label they are bound at
+        // (#1730).
+        Some(DISPATCH_SKILL_ROLE),
     ) {
         Ok(resolution) => Ok(resolution.skills),
         Err(error) => {
@@ -410,7 +508,12 @@ pub(crate) fn resolve_for_dispatch(
     }
 }
 
-fn resolve_local(profile: &str, backend: &str, instance: Option<&str>) -> Result<SkillResolution> {
+fn resolve_local(
+    profile: &str,
+    backend: &str,
+    instance: Option<&str>,
+    role: Option<SkillRole>,
+) -> Result<SkillResolution> {
     let path = local_bank_path();
     if !path.exists() {
         return Ok(SkillResolution {
@@ -426,7 +529,7 @@ fn resolve_local(profile: &str, backend: &str, instance: Option<&str>) -> Result
         .with_context(|| format!("reading central skill bank {}", path.display()))?;
     let bank = serde_json::from_slice(&bytes)
         .with_context(|| format!("parsing central skill bank {}", path.display()))?;
-    resolve_bank(bank, profile, backend, instance)
+    resolve_bank(bank, profile, backend, instance, role)
 }
 
 /// Same resolution as `resolve`, but never performs network I/O: when a
@@ -443,13 +546,17 @@ pub fn resolve_cached_only(
     backend: &str,
     instance: Option<&str>,
 ) -> Result<SkillResolution> {
+    // Status paths resolve under the dispatch role so they report what a
+    // worker job would actually receive (#1730).
+    let role = Some(DISPATCH_SKILL_ROLE);
     if defaults.registry_central_url.is_some() {
         let cache = cache_path(profile, backend, instance);
-        let cached = read_cache(&cache)?;
+        let mut cached = read_cache(&cache)?;
         validate_resolution(&cached, profile, backend, instance)?;
+        retain_for_role(&mut cached.skills, role);
         return Ok(cached);
     }
-    resolve_local(profile, backend, instance)
+    resolve_local(profile, backend, instance, role)
 }
 
 pub fn materialize_args(
@@ -476,6 +583,7 @@ mod tests {
             version: version.into(),
             content: format!("{id} instructions"),
             backends: vec!["hermes".into()],
+            audience: SkillAudience::Both,
         }
     }
 
@@ -497,7 +605,7 @@ mod tests {
             ]),
         };
 
-        let resolved = resolve_bank(bank, "repo", "hermes", None).unwrap();
+        let resolved = resolve_bank(bank, "repo", "hermes", None, None).unwrap();
 
         assert_eq!(resolved.source, "profile");
         assert_eq!(
@@ -518,7 +626,7 @@ mod tests {
             binding_overrides: Some(vec!["backend:hermes".into()]),
         };
 
-        assert!(resolve_bank(bank, "repo", "hermes", None)
+        assert!(resolve_bank(bank, "repo", "hermes", None, None)
             .unwrap_err()
             .to_string()
             .contains("does not exist"));
@@ -566,10 +674,183 @@ mod tests {
             "repo",
             "hermes",
             None,
+            None,
             &cache,
         )
         .unwrap();
 
         assert_eq!(actual, expected);
+    }
+
+    // #1730: the audience lives on the skill record, not on the binding
+    // label, so a manager-only skill is filtered for workers at every label
+    // scope.
+    fn manager_seeded_bank() -> SkillBank {
+        SkillBank {
+            skills: vec![ResolvedSkill {
+                id: "gah-manager".into(),
+                version: "1.0.0".into(),
+                content: "# Role: Parasaur Manager".into(),
+                backends: vec!["hermes".into()],
+                audience: SkillAudience::Manager,
+            }],
+            bindings: HashMap::from([(
+                "gah-manager".into(),
+                // Legacy layout: bound at an unscoped label, including a
+                // profile override the chat UI can write.
+                vec![
+                    "backend:hermes".into(),
+                    "profile:repo:backend:hermes".into(),
+                ],
+            )]),
+            binding_overrides: Some(vec![
+                "backend:hermes".into(),
+                "profile:repo:backend:hermes".into(),
+            ]),
+        }
+    }
+
+    #[test]
+    fn manager_only_skill_is_filtered_for_workers_at_every_label_scope() {
+        // The post-#1730 seed: gah-manager is manager-only on the record and
+        // bound at unscoped labels (canonical and profile override).
+        let worker = resolve_bank(
+            manager_seeded_bank(),
+            "repo",
+            "hermes",
+            None,
+            Some(SkillRole::Worker),
+        )
+        .unwrap();
+        assert!(
+            worker.skills.is_empty(),
+            "a worker dispatch must not resolve the manager skill: {:?}",
+            worker.skills
+        );
+        let manager = resolve_bank(
+            manager_seeded_bank(),
+            "repo",
+            "hermes",
+            None,
+            Some(SkillRole::Manager),
+        )
+        .unwrap();
+        assert_eq!(
+            manager
+                .skills
+                .iter()
+                .map(|skill| skill.id.as_str())
+                .collect::<Vec<_>>(),
+            ["gah-manager"]
+        );
+        // A role-less resolution (status views) applies no audience filter.
+        let unscoped = resolve_bank(manager_seeded_bank(), "repo", "hermes", None, None).unwrap();
+        assert_eq!(unscoped.skills.len(), 1);
+    }
+
+    #[test]
+    fn builtin_manager_skill_id_is_manager_only_even_without_the_audience_field() {
+        // Banks written before the audience field existed (and old server
+        // responses) carry no audience; the built-in id is still manager-only.
+        let mut bank = manager_seeded_bank();
+        bank.skills[0].audience = SkillAudience::Both;
+        let worker = resolve_bank(
+            bank.clone(),
+            "repo",
+            "hermes",
+            None,
+            Some(SkillRole::Worker),
+        )
+        .unwrap();
+        assert!(worker.skills.is_empty());
+        let manager = resolve_bank(bank, "repo", "hermes", None, Some(SkillRole::Manager)).unwrap();
+        assert_eq!(manager.skills.len(), 1);
+    }
+
+    #[test]
+    fn pre_upgrade_cache_is_filtered_on_read_during_an_outage() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("skills.json");
+        // Literal pre-upgrade cache JSON: the manager skill is present and
+        // the record has no audience field at all, exactly as an old binary
+        // wrote it. Written as raw JSON so this test fails if the field ever
+        // becomes required for deserialization.
+        std::fs::write(
+            &cache,
+            r##"{"profile":"repo","backend":"hermes","instance":null,"source":"canonical","resolved_at":null,"skills":[{"id":"gah-manager","version":"1.0.0","content":"# Role: Parasaur Manager","backends":["hermes"]}]}"##,
+        )
+        .unwrap();
+
+        let actual = resolve_remote(
+            &Offline,
+            "http://central:3773",
+            "repo",
+            "hermes",
+            None,
+            Some(SkillRole::Worker),
+            &cache,
+        )
+        .unwrap();
+        assert!(
+            actual.skills.is_empty(),
+            "a legacy cache must not hand the manager skill to a worker: {:?}",
+            actual.skills
+        );
+
+        let manager = resolve_remote(
+            &Offline,
+            "http://central:3773",
+            "repo",
+            "hermes",
+            None,
+            Some(SkillRole::Manager),
+            &cache,
+        )
+        .unwrap();
+        assert_eq!(manager.skills.len(), 1);
+    }
+
+    /// One shared fixture pins the TypeScript and Rust resolvers together:
+    /// tests/fixtures/skill_bank_audience.json holds a bank plus the expected
+    /// skill ids per (profile, backend, instance, role).
+    #[test]
+    fn shared_fixture_pins_both_resolvers() {
+        #[derive(Deserialize)]
+        struct Fixture {
+            bank: SkillBank,
+            cases: Vec<FixtureCase>,
+        }
+        #[derive(Deserialize)]
+        struct FixtureCase {
+            profile: String,
+            backend: String,
+            instance: Option<String>,
+            role: Option<String>,
+            expected: Vec<String>,
+        }
+        let fixture: Fixture =
+            serde_json::from_str(include_str!("../tests/fixtures/skill_bank_audience.json"))
+                .unwrap();
+        for case in &fixture.cases {
+            let role = case.role.as_deref().and_then(SkillRole::parse);
+            let resolved = resolve_bank(
+                fixture.bank.clone(),
+                &case.profile,
+                &case.backend,
+                case.instance.as_deref(),
+                role,
+            )
+            .unwrap();
+            let actual: Vec<String> = resolved
+                .skills
+                .iter()
+                .map(|skill| format!("{}@{}", skill.id, skill.version))
+                .collect();
+            assert_eq!(
+                actual, case.expected,
+                "case profile={} backend={} instance={:?} role={:?}",
+                case.profile, case.backend, case.instance, case.role
+            );
+        }
     }
 }

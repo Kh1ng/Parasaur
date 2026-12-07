@@ -24,13 +24,37 @@ pub(super) fn prompt<'a>(
     task: &'a str,
     skills: &[ResolvedSkill],
 ) -> Cow<'a, str> {
-    if runner.skill_delivery() != SkillDelivery::Prompt || skills.is_empty() {
+    if runner.skill_delivery() != SkillDelivery::Prompt {
+        return Cow::Borrowed(task);
+    }
+    // Delivery boundary (#1730): a worker job never receives a manager-only
+    // skill, even if a resolver, an old server, or a pre-upgrade cache handed
+    // it over.
+    let mut dropped: Vec<&str> = Vec::new();
+    let delivered: Vec<&ResolvedSkill> = skills
+        .iter()
+        .filter(|skill| {
+            if crate::skill_bindings::is_manager_only(skill) {
+                dropped.push(&skill.id);
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
+    if !dropped.is_empty() {
+        eprintln!(
+            "gah: dropping manager-only skill(s) {} from the worker prompt",
+            dropped.join(", ")
+        );
+    }
+    if delivered.is_empty() {
         return Cow::Borrowed(task);
     }
     let budget = MAX_INJECTED_BYTES - HEADER.len() - REQUEST.len() - TRUNCATED.len();
     let mut instructions = String::new();
     let mut truncated = false;
-    'skills: for (index, skill) in skills.iter().enumerate() {
+    'skills: for (index, skill) in delivered.iter().enumerate() {
         for part in [
             if index == 0 { "" } else { "\n\n" },
             "## ",
@@ -81,6 +105,7 @@ mod tests {
             version: "2.1.0".into(),
             content: content.into(),
             backends: vec![],
+            audience: crate::skill_bindings::SkillAudience::Both,
         }
     }
 
@@ -173,5 +198,7 @@ pub(super) fn review_prompt<'a>(
     ))
 }
 
+#[cfg(test)]
+mod role_tests;
 #[cfg(test)]
 mod version_tests;
