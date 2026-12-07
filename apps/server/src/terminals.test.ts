@@ -129,6 +129,36 @@ test('shutdown is bounded when a PTY never reports its exit', async () => {
   assert.ok(Date.now() - started < 2_000, 'closeAll returned after its deadline');
 });
 
+test('closeKey rejects if an older shell for the workspace is still closing', async () => {
+  let spawned = 0;
+  const manager = new TerminalManager({
+    shell: sh, killGraceMs: 20, exitDeadlineMs: 50,
+    pty: {
+      spawn: () => {
+        const stuck = spawned++ === 0;
+        let reportExit: (() => void) | undefined;
+        return {
+          onData() {},
+          onExit(listener: (event: { exitCode: number }) => void) {
+            reportExit = () => listener({ exitCode: 0 });
+          },
+          write() {},
+          resize() {},
+          kill() { if (!stuck) reportExit?.(); }
+        };
+      }
+    }
+  });
+  const client = new Recorder();
+  const { terminalId } = manager.open('archive', '/', 80, 24, client);
+  manager.close(terminalId, client);
+  const replacement = manager.open('archive', '/', 80, 24, client);
+
+  await assert.rejects(manager.closeKey('archive'), code('TERMINAL_STILL_RUNNING'));
+  assert.ok(client.exited(replacement.terminalId));
+  assert.equal(manager.count, 1);
+});
+
 test(`the ${TERMINAL_LIMIT}-shell cap refuses the next open`, posix, withDir(async (dir, manager) => {
   const client = new Recorder();
   for (let i = 0; i < TERMINAL_LIMIT; i++) manager.open(`cap-${i}`, dir, 80, 24, client);

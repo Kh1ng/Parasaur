@@ -256,14 +256,13 @@ export class TerminalManager {
     terminal.timers.idle.unref?.();
   }
 
-  /** Archive: kill the workspace's shell and resolve once it has exited.
-   * Rejects if it outlives SIGKILL, so the archive can stop before
-   * removing a directory a live process still writes to. */
+  /** Archive waits for every shell in the workspace, including shells already
+   * closing. Reject if any outlives SIGKILL so the worktree stays in place. */
   async closeKey(key: string): Promise<void> {
-    const terminal = this.byKey.get(key);
-    if (!terminal) return;
-    this.kill(terminal);
-    if (!await this.exitedWithin(terminal)) throw new GAHError('The session terminal did not exit; archive stopped.', 'TERMINAL_STILL_RUNNING');
+    const matching = [...this.byId.values()].filter((terminal) => terminal.key === key);
+    for (const terminal of matching) this.kill(terminal);
+    const exited = await Promise.all(matching.map((terminal) => this.exitedWithin(terminal)));
+    if (exited.includes(false)) throw new GAHError('The session terminal did not exit; archive stopped.', 'TERMINAL_STILL_RUNNING');
   }
 
   /** Shutdown: refuse new shells and wait, bounded, for every shell to exit. */

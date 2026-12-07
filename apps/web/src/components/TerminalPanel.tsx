@@ -6,6 +6,11 @@ import type { ClientMessage, ServerMessage } from '@git-agent-harness/contracts'
 import { useWebSocket } from '../ws/WebSocketContext.js';
 import { randomRequestKey } from '../api/client.js';
 
+// The server attaches each socket once per shell, even if multiple panel
+// effects open it. Keep the attachment until the last panel releases it.
+type TerminalOwnership = { mounts: number; terminalIds: Set<string> };
+const panelsBySocket = new WeakMap<WebSocket, Map<string, TerminalOwnership>>();
+
 /** A shell in the chat session's workspace on the node serving this page.
  * Output bypasses the shared inbox: this panel reads its own socket events.
  * Each (re)connect reattaches to the same server-side shell and redraws its
@@ -25,7 +30,15 @@ export function TerminalPanel({ profile, sessionId }: { profile: string; session
     term.open(host.current);
     fit.fit();
 
-    let requestId = '';
+    const key = JSON.stringify([profile, sessionId]);
+    const panels = panelsBySocket.get(socket) ?? new Map<string, TerminalOwnership>();
+    panelsBySocket.set(socket, panels);
+    const ownership = panels.get(key) ?? { mounts: 0, terminalIds: new Set<string>() };
+    panels.set(key, ownership);
+    ownership.mounts++;
+
+    let mounted = true;
+    let pendingOpen: string | null = null;
     let terminalId: string | null = null;
     let reattach: ReturnType<typeof setTimeout> | undefined;
     const send = (message: ClientMessage) => { if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message)); };
@@ -33,14 +46,29 @@ export function TerminalPanel({ profile, sessionId }: { profile: string; session
     setStatus('Connecting…');
     const onMessage = (event: MessageEvent) => {
       const message = JSON.parse(event.data) as ServerMessage;
-      if (message.type === 'terminal.opened' && message.requestId === requestId) {
-        terminalId = message.terminalId;
-        term.reset();
-        term.write(message.scrollback);
-        setStatus(null);
-      } else if (message.type === 'error' && message.requestId === requestId) {
-        setStatus(message.error);
-      } else if (message.type === 'terminal.output' && message.terminalId === terminalId) {
+      if ((message.type === 'terminal.opened' || message.type === 'error') && pendingOpen && message.requestId === pendingOpen) {
+        pendingOpen = null;
+        if (!mounted) stopListening();
+        if (message.type === 'terminal.opened') {
+          const owner = panels.get(key);
+          if (owner) owner.terminalIds.add(message.terminalId);
+          else send({ type: 'terminal.detach', terminalId: message.terminalId });
+          if (mounted) {
+            terminalId = message.terminalId;
+            term.reset();
+            term.write(message.scrollback);
+            setStatus(null);
+          }
+        } else if (mounted) {
+          setStatus(message.error);
+        }
+        return;
+      }
+      if (!mounted) return;
+      if (message.type === 'terminal.exited' || message.type === 'terminal.detached') {
+        ownership.terminalIds.delete(message.terminalId);
+      }
+      if (message.type === 'terminal.output' && message.terminalId === terminalId) {
         term.write(message.data);
       } else if (message.type === 'terminal.exited' && message.terminalId === terminalId) {
         terminalId = null;
@@ -52,11 +80,18 @@ export function TerminalPanel({ profile, sessionId }: { profile: string; session
         reattach = setTimeout(open, 1000);
       }
     };
+    const stopListening = () => {
+      pendingOpen = null;
+      socket.removeEventListener('message', onMessage);
+      socket.removeEventListener('close', stopListening);
+    };
     const open = () => {
-      requestId = `terminal-${randomRequestKey()}`;
-      send({ type: 'terminal.open', requestId, profile, sessionId, cols: term.cols, rows: term.rows });
+      if (socket.readyState !== WebSocket.OPEN || pendingOpen) return;
+      pendingOpen = `terminal-${randomRequestKey()}`;
+      send({ type: 'terminal.open', requestId: pendingOpen, profile, sessionId, cols: term.cols, rows: term.rows });
     };
     socket.addEventListener('message', onMessage);
+    socket.addEventListener('close', stopListening);
     open();
 
     const input = term.onData((data) => { if (terminalId) send({ type: 'terminal.input', terminalId, data }); });
@@ -65,29 +100,19 @@ export function TerminalPanel({ profile, sessionId }: { profile: string; session
     observer.observe(host.current);
 
     return () => {
-      // Hiding the panel detaches this socket from the shell, so output stops
-      // and the server's idle clock can run; the shell itself keeps running.
+      mounted = false;
       observer.disconnect();
       clearTimeout(reattach);
       endShell.current = null;
       input.dispose();
       resize.dispose();
-      socket.removeEventListener('message', onMessage);
       term.dispose();
-      if (terminalId) {
-        send({ type: 'terminal.detach', terminalId });
-      } else {
-        // The open is still in flight: detach as soon as it is acknowledged.
-        const pending = requestId;
-        const late = (event: MessageEvent) => {
-          const message = JSON.parse(event.data) as ServerMessage;
-          if ((message.type === 'terminal.opened' || message.type === 'error') && message.requestId === pending) {
-            socket.removeEventListener('message', late);
-            if (message.type === 'terminal.opened') send({ type: 'terminal.detach', terminalId: message.terminalId });
-          }
-        };
-        socket.addEventListener('message', late);
+      if (--ownership.mounts === 0) {
+        panels.delete(key);
+        for (const id of ownership.terminalIds) send({ type: 'terminal.detach', terminalId: id });
       }
+      // An in-flight open still needs its reply or the socket's close event.
+      if (!pendingOpen || socket.readyState !== WebSocket.OPEN) stopListening();
     };
   }, [socket, profile, sessionId, generation]);
 

@@ -225,11 +225,12 @@ test('a chat session runs its turn inside its worktree and archives safely', { t
     const shellPid = Number(/PID=(\d+)/.exec(terminalOutput)![1]);
 
     // Uncommitted work is preserved as a patch on archive; branch survives.
-    // Archive also kills the session's shell.
+    // An already-closing shell still has to exit before archive completes.
+    ws.send(JSON.stringify({ type: 'terminal.close', terminalId: terminal.terminalId } satisfies ClientMessage));
+    await terminalExited;
     const archived = await request(ws, 'manager.chat.sessionArchived', 'archive', {
       type: 'manager.chat.sessionArchive', requestId: 'archive', profile, sessionId: session.id
     } satisfies ClientMessage);
-    await terminalExited;
     assert.throws(() => process.kill(shellPid, 0), /ESRCH/, 'the shell exited before archive replied');
     assert.ok(archived.session.archivedAt !== null);
     assert.ok(!existsSync(session.worktreePath!), 'worktree removed on archive');
