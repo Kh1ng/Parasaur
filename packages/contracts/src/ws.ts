@@ -389,6 +389,8 @@ export type ServerMessage =
       streaming: ChatSessionView['streaming'];
       /** Actionable permission still blocking the live turn, if any. */
       permission: ChatSessionView['permission'];
+      /** Undo and redo availability for the last rewind; absent from older servers. */
+      rewind?: ChatSessionView['rewind'];
     }
   | {
       /** Signals clients to reload one profile after its active turn ends. */
@@ -512,6 +514,10 @@ export type ClientMessage =
       /** WP2 sessions: target session within the profile. Omitted (or
        * 'default') addresses the profile's legacy single conversation. */
       sessionId?: string;
+      /** Ids of attachments uploaded for this message through
+       * POST /api/manager-chat/attachments. The server resolves them and
+       * fails the send with a clear error if one is missing. */
+      attachments?: string[];
     }
   | {
       /** Inject a user follow-up into the active turn on the same backend

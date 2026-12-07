@@ -17,7 +17,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use time::format_description::well_known::Rfc3339;
-use time::OffsetDateTime;
 
 fn default_record_type() -> String {
     "mr_state".to_string()
@@ -369,9 +368,7 @@ pub fn run(cfg: &GahConfig, profile_name: &str, json: bool, dry_run: bool) -> Re
         let previous = last_known.get(&state_key).cloned();
         if previous.as_deref() != Some(new_state.as_str()) {
             let entry = ReconciliationEntry {
-                timestamp: OffsetDateTime::now_utc()
-                    .format(&Rfc3339)
-                    .unwrap_or_default(),
+                timestamp: crate::clock::now_utc().format(&Rfc3339).unwrap_or_default(),
                 record_type: "mr_state".to_string(),
                 work_id: work_id.clone(),
                 branch: branch.clone(),
@@ -469,9 +466,7 @@ pub fn run(cfg: &GahConfig, profile_name: &str, json: bool, dry_run: bool) -> Re
                 }
                 if is_written_mode && !already_recorded {
                     let entry = ReconciliationEntry {
-                        timestamp: OffsetDateTime::now_utc()
-                            .format(&Rfc3339)
-                            .unwrap_or_default(),
+                        timestamp: crate::clock::now_utc().format(&Rfc3339).unwrap_or_default(),
                         record_type: "issue_closure".to_string(),
                         work_id: work_id.clone(),
                         branch: branch.clone(),
