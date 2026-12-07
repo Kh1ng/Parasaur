@@ -54,8 +54,9 @@ function quotedLines(lines: string[]): string[] {
   return quoted;
 }
 
-/** The text block prepended to the next chat message when pending diff
- * comments exist. Pure text: same wire format as any other message. */
+/** The labeled quoted text block attached to the next chat message when
+ * pending diff comments exist. Pure text: same wire format as any other
+ * message. */
 export function formatDiffCommentsForMessage(comments: DiffComment[]): string {
   if (comments.length === 0) return '';
   const blocks = comments.map((comment, index) => {
@@ -69,11 +70,27 @@ export function formatDiffCommentsForMessage(comments: DiffComment[]): string {
   return block;
 }
 
-/** Returns the outgoing message with pending comments attached as the
- * quoted block. A slash command is never decorated: `/compact` with pending
- * comments stays a command, and the comments remain pending. */
-export function withDiffComments(message: string, comments: DiffComment[]): string {
-  if (comments.length === 0) return message;
-  if (message.trimStart().startsWith('/')) return message;
-  return `${formatDiffCommentsForMessage(comments)}\n\n${message}`;
+export interface ComposedMessage {
+  message: string;
+  /** True when the pending comments were actually included in the message. */
+  commentsIncluded: boolean;
+}
+
+/** Composes the final outgoing chat message. Pending diff comments are
+ * appended AFTER the user's text as the labeled quoted block, so the
+ * fallback session title (derived from the start of the first message) is
+ * the user's draft, never the quote block. A slash command is never
+ * decorated: it is sent as-is and the comments stay pending
+ * (commentsIncluded: false). `isCommand` must be computed from the original
+ * draft, before any context preamble is prepended. */
+export function composeOutgoingChatMessage(message: string, comments: DiffComment[], isCommand: boolean): ComposedMessage {
+  if (comments.length === 0 || isCommand) return { message, commentsIncluded: false };
+  return { message: `${message}\n\n${formatDiffCommentsForMessage(comments)}`, commentsIncluded: true };
+}
+
+/** Pending comments are cleared only when they were included in a message
+ * that was actually enqueued on the socket. A declined send (socket not
+ * open, send threw) leaves them pending so nothing is silently dropped. */
+export function shouldClearPendingComments(composed: ComposedMessage, enqueued: boolean): boolean {
+  return composed.commentsIncluded && enqueued;
 }

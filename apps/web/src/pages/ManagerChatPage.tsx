@@ -15,7 +15,7 @@ import { ProviderPicker, type ProviderSelection, type ProviderPickerProps } from
 import { ProjectRail } from '../components/ProjectRail.js';
 import { CommitPrDialog } from '../components/CommitPrDialog.js';
 import { SessionDiffPanel } from '../components/SessionDiffPanel.js';
-import { formatLineRange, withDiffComments, type DiffComment } from '../lib/diffComments.js';
+import { composeOutgoingChatMessage, formatLineRange, shouldClearPendingComments, type DiffComment } from '../lib/diffComments.js';
 import { ChatSessionDetailDrawer } from '../components/ChatSessionDetailDrawer.js';
 import { OpenLocalCheckout } from '../components/OpenLocalCheckout.js';
 import { gahApi } from '../api/client.js';
@@ -1368,33 +1368,41 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
         deliveredContextRef.current = signature;
       }
     }
-    // Pending diff comments ride along as a quoted file/line text block in
-    // the same message field — no schema change. A slash command is never
-    // decorated. Comments clear only once the message has been handed to an
-    // open socket (the WS layer has no per-message ack).
-    message = withDiffComments(message, activeComments);
+    // Pending diff comments ride along as a labeled quoted file/line text
+    // block appended to the same message field — no schema change. The
+    // command check uses the original draft, before any context preamble.
+    const isCommand = text.startsWith('/');
+    const composed = composeOutgoingChatMessage(message, activeComments, isCommand);
+    message = composed.message;
     const requestId = generateRequestId();
     setTurns((prev) => [...prev, {
       role: 'user',
       text: message,
       ...(turnBusy ? { steeringRequestId: requestId } : {})
     }]);
+    if (isCommand && activeComments.length > 0) {
+      setTurns((prev) => [...prev, {
+        role: 'system',
+        text: `Sent as a command without ${activeComments.length} pending diff comment${activeComments.length === 1 ? '' : 's'}; they stay attached to the next regular message.`
+      }]);
+    }
     setDraft('');
     setPaletteOpen(false);
     if (turnBusy) {
       steeringRequestIds.current.add(requestId);
-      sendMessage({
+      const sent = sendMessage({
         type: 'manager.chat.steer',
         requestId,
         profile,
         message,
         ...(sessionId ? { sessionId } : {})
       });
-      if (isConnected) setPendingComments(null);
+      // Clear only comments that were actually sent on an enqueued message.
+      if (shouldClearPendingComments(composed, sent)) setPendingComments(null);
       return;
     }
     setPendingRequest({ id: requestId, profile, nodeId: chosenNode, nodeName: selectedNode?.displayName });
-    sendMessage({
+    const sent = sendMessage({
       type: 'manager.chat.send',
       requestId,
       profile,
@@ -1402,7 +1410,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
       message,
       ...(sessionId ? { sessionId } : {})
     });
-    if (isConnected) setPendingComments(null);
+    if (shouldClearPendingComments(composed, sent)) setPendingComments(null);
   };
 
   const handleCancel = () => {

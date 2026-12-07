@@ -1,5 +1,7 @@
 import { expect, test } from '@playwright/experimental-ct-react';
 import React from 'react';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { DiffViewSafe } from '../../src/components/DiffView.js';
 import { THEMES } from '../../src/lib/themes.js';
 import type { DiffLineSelection } from '../../src/lib/diffComments.js';
@@ -48,6 +50,26 @@ const SQL_PATCH = [
   ''
 ].join('\n');
 
+// Context lines between two added lines: a new-side range from L2 to L4 must
+// quote the context line between its ends, in split view too.
+const RANGE_PATCH = [
+  'diff --git a/c.ts b/c.ts',
+  '--- a/c.ts',
+  '+++ b/c.ts',
+  '@@ -1,5 +1,5 @@',
+  ' ctx1',
+  '+a',
+  ' ctx2',
+  '+b',
+  ' ctx3',
+  ''
+].join('\n');
+
+// Real `git diff` output (4 files, 8 hunks, edits at the very start and very
+// end of a.txt). `git diff --numstat` for it: 4/4 a.txt, 3/2 b.txt, 0/2 c.txt,
+// 1/0 d.txt -- 8 additions and 8 deletions in total.
+const REAL_PATCH = readFileSync(fileURLToPath(new URL('./fixtures/real-git.patch', import.meta.url)), 'utf8');
+
 function bigPatch(lines: number): string {
   const body = Array.from({ length: lines }, (_, i) => `+added line ${i + 1}`).join('\n');
   return ['diff --git a/big.txt b/big.txt', '--- /dev/null', '+++ b/big.txt', `@@ -0,0 +1,${lines} @@`, body, ''].join('\n');
@@ -68,6 +90,39 @@ test.describe('DiffView', () => {
   test('shows the empty message for an empty patch', async ({ mount }) => {
     const component = await mount(<DiffViewSafe patch="" emptyMessage="Nothing changed." />);
     await expect(component.getByText('Nothing changed.')).toBeVisible();
+  });
+
+  test('the whitespace toggle stays reachable when the filtered patch is empty', async ({ mount }) => {
+    // git -w can reduce a patch to nothing; the control to turn it off must
+    // not disappear with the rows.
+    const component = await mount(
+      <DiffViewSafe patch="" hideWhitespace onToggleWhitespace={() => {}} emptyMessage="No changes after hiding whitespace." />
+    );
+    await expect(component.getByText('No changes after hiding whitespace.')).toBeVisible();
+    await expect(component.getByRole('button', { name: 'Show whitespace changes' })).toBeVisible();
+  });
+
+  test('renders every hunk of a real multi-file git patch with numstat counts', async ({ mount }) => {
+    let reported: DiffLineSelection | null = null;
+    const component = await mount(<DiffViewSafe patch={REAL_PATCH} onSelectLines={(selection) => { reported = selection; }} />);
+    // Total added/removed rows match git's own --numstat for this patch.
+    await expect(component.locator('.bg-good\\/10')).toHaveCount(8);
+    await expect(component.locator('.bg-critical\\/10')).toHaveCount(8);
+    // Edits at the very start and the very end of a.txt (first and last hunk)
+    // are both present -- not just the last hunk.
+    await expect(component.getByText('line 1 EDITED AGAIN', { exact: true })).toBeVisible();
+    await expect(component.getByText('line 250 EDITED AGAIN', { exact: true })).toBeVisible();
+    await expect(component.getByText('row 11 CHANGED', { exact: true })).toBeVisible();
+    // A line in the last hunk is selectable and quotes exactly that line.
+    await component.getByRole('button', { name: 'Line 250 (new) in a.txt' }).click();
+    await component.getByRole('button', { name: /Comment on L250/ }).click();
+    expect(reported).toEqual({
+      path: 'a.txt',
+      side: 'new',
+      startLine: 250,
+      endLine: 250,
+      lines: ['+line 250 EDITED AGAIN']
+    });
   });
 
   test('a removed "-- " line stays in the file and does not rename it', async ({ mount }) => {
@@ -105,27 +160,43 @@ test.describe('DiffView', () => {
   });
 
   test('collapses large files on the first render and expands on demand', async ({ mount }) => {
-    const component = await mount(<DiffViewSafe patch={bigPatch(5000)} collapseThreshold={400} />);
+    const component = await mount(<DiffViewSafe patch={bigPatch(1500)} collapseThreshold={400} />);
     // No rows are in the DOM before any expand click.
-    await expect(component.getByText('added line 5000')).toHaveCount(0);
-    await expect(component.getByRole('button', { name: 'Show all 5000 lines in big.txt' })).toBeVisible();
+    await expect(component.getByText('added line 1500')).toHaveCount(0);
+    await expect(component.getByRole('button', { name: 'Show all 1500 lines in big.txt' })).toBeVisible();
+    await component.getByRole('button', { name: 'Show all 1500 lines in big.txt' }).click();
+    await expect(component.getByText('added line 1500')).toBeVisible();
+  });
+
+  test('expanding one large file still respects the total row budget', async ({ mount }) => {
+    const component = await mount(
+      <DiffViewSafe patch={bigPatch(5000)} collapseThreshold={400} maxRenderedRows={2000} onSelectLines={() => {}} />
+    );
     await component.getByRole('button', { name: 'Show all 5000 lines in big.txt' }).click();
-    await expect(component.getByText('added line 5000')).toBeVisible();
+    // Not all 5000 rows mount at once: the budget caps them at 2000.
+    await expect(component.locator('button[aria-label^="Line "]')).toHaveCount(2000);
+    await expect(component.getByText('added line 2000', { exact: true })).toBeVisible();
+    await expect(component.getByText('added line 2001', { exact: true })).toHaveCount(0);
+    await expect(component.getByRole('button', { name: 'Show all 5000 lines in big.txt (2000/5000 shown)' })).toBeVisible();
   });
 
   test('caps total rendered rows across many files with a show-more control', async ({ mount }) => {
     const files = Array.from({ length: 6 }, (_, f) => bigPatch(400).replaceAll('big.txt', `f${f}.txt`)).join('');
     const component = await mount(<DiffViewSafe patch={files} collapseThreshold={400} maxRenderedRows={1000} />);
-    // 2 files of 400 rows fit in the 1000-row budget; the rest wait behind
-    // the cap instead of rendering 2,400 rows.
-    await expect(component.getByText('f1.txt')).toBeVisible();
-    await expect(component.getByText('f2.txt')).toHaveCount(0);
-    await expect(component.getByRole('button', { name: 'Show 4 more files (800/1000 rows rendered)' })).toBeVisible();
-    await component.getByRole('button', { name: /Show 4 more files/ }).click();
-    await expect(component.getByText('f3.txt')).toBeVisible();
-    await expect(component.getByText('f4.txt')).toBeVisible();
-    await expect(component.getByText('f5.txt')).toHaveCount(0);
+    // 2 files of 400 rows fit in the 1000-row budget; f2 is partially rendered,
+    // the rest wait behind the cap instead of rendering 2,400 rows.
+    await expect(component.getByText('f0.txt', { exact: true })).toBeVisible();
+    await expect(component.getByText('f1.txt', { exact: true })).toBeVisible();
+    await expect(component.getByRole('button', { name: 'Show all 400 lines in f2.txt (200/400 shown)' })).toBeVisible();
+    await expect(component.getByText('f3.txt', { exact: true })).toHaveCount(0);
+    await expect(component.getByRole('button', { name: 'Show 3 more files (1000/1000 rows rendered)' })).toBeVisible();
+    await component.getByRole('button', { name: /Show 3 more files/ }).click();
+    await expect(component.getByText('f3.txt', { exact: true })).toBeVisible();
+    await expect(component.getByText('f4.txt', { exact: true })).toBeVisible();
+    await expect(component.getByText('f5.txt', { exact: true })).toHaveCount(0);
     await expect(component.getByRole('button', { name: 'Show 1 more file (2000/2000 rows rendered)' })).toBeVisible();
+    await component.getByRole('button', { name: /Show 1 more file/ }).click();
+    await expect(component.getByText('f5.txt', { exact: true })).toBeVisible();
   });
 
   test('selecting a range in the second hunk (split view) quotes that hunk', async ({ mount }) => {
@@ -147,6 +218,24 @@ test.describe('DiffView', () => {
     });
   });
 
+  test('a split-view new-side range quotes the context lines between its ends', async ({ mount }) => {
+    let reported: DiffLineSelection | null = null;
+    const component = await mount(
+      <DiffViewSafe patch={RANGE_PATCH} onSelectLines={(selection) => { reported = selection; }} />
+    );
+    await component.getByRole('button', { name: 'Switch to split view' }).click();
+    await component.getByRole('button', { name: 'Line 2 (new) in c.ts' }).click();
+    await component.getByRole('button', { name: 'Line 4 (new) in c.ts' }).click({ modifiers: ['Shift'] });
+    await component.getByRole('button', { name: /Comment on L2-L4/ }).click();
+    expect(reported).toEqual({
+      path: 'c.ts',
+      side: 'new',
+      startLine: 2,
+      endLine: 4,
+      lines: ['+a', ' ctx2', '+b']
+    });
+  });
+
   test('the "\\ No newline" meta row has no button and clicking around it is safe', async ({ mount }) => {
     let reported: DiffLineSelection | null = null;
     const component = await mount(<DiffViewSafe patch={PATCH} onSelectLines={(selection) => { reported = selection; }} />);
@@ -160,25 +249,52 @@ test.describe('DiffView', () => {
     await expect(component.getByText('The diff viewer hit an error')).toHaveCount(0);
   });
 
-  test('keyboard: arrows move between rows and shift+arrow extends a range', async ({ mount, page }) => {
+  test('keyboard: shift+arrow onto the other side starts a fresh range instead of mixing line numbers', async ({ mount, page }) => {
     let reported: DiffLineSelection | null = null;
     const component = await mount(<DiffViewSafe patch={PATCH} onSelectLines={(selection) => { reported = selection; }} />);
     const first = component.getByRole('button', { name: 'Line 1 (new) in src/app.ts' });
     await first.focus();
     await expect(first).toBeFocused();
-    // Display order: context L1 (new), removed L2 (old), added L2/L3 (new).
-    // Shift+ArrowDown anchors at the focused row (L1, new side) and extends
-    // to the next row, exactly like extending a text selection.
+    // ArrowUp at the first row stays put.
+    await page.keyboard.press('ArrowUp');
+    await expect(first).toBeFocused();
+    // Display order: context L1 (new), removed L2 (old), added L2/L3 (new),
+    // context L4 (new). Extending onto the old side must not reuse the new
+    // side's line number.
     await page.keyboard.press('Shift+ArrowDown');
     await expect(component.getByRole('button', { name: 'Line 2 (old) in src/app.ts' })).toBeFocused();
-    await component.getByRole('button', { name: /Comment on L1-L2/ }).click();
+    await component.getByRole('button', { name: /Comment on L2/ }).click();
+    expect(reported).toEqual({ path: 'src/app.ts', side: 'old', startLine: 2, endLine: 2, lines: ['-const b = 2;'] });
+  });
+
+  test('keyboard: shift+arrow within the same side extends the range', async ({ mount, page }) => {
+    let reported: DiffLineSelection | null = null;
+    const component = await mount(<DiffViewSafe patch={PATCH} onSelectLines={(selection) => { reported = selection; }} />);
+    await component.getByRole('button', { name: 'Line 2 (new) in src/app.ts' }).click();
+    await page.keyboard.press('Shift+ArrowDown');
+    await expect(component.getByRole('button', { name: 'Line 3 (new) in src/app.ts' })).toBeFocused();
+    await component.getByRole('button', { name: /Comment on L2-L3/ }).click();
     expect(reported).toEqual({
       path: 'src/app.ts',
       side: 'new',
-      startLine: 1,
-      endLine: 2,
-      lines: [' const a = 1;', '+const b   =   2;']
+      startLine: 2,
+      endLine: 3,
+      lines: ['+const b   =   2;', '+const c = 3;']
     });
+  });
+
+  test('keyboard navigation never targets rows that are not mounted', async ({ mount, page }) => {
+    const files = Array.from({ length: 6 }, (_, f) => bigPatch(400).replaceAll('big.txt', `f${f}.txt`)).join('');
+    const component = await mount(
+      <DiffViewSafe patch={files} collapseThreshold={400} maxRenderedRows={1000} onSelectLines={() => {}} />
+    );
+    // f2 is truncated at 200 rows; f3+ are not mounted at all.
+    const last = component.getByRole('button', { name: 'Line 200 (new) in f2.txt' });
+    await last.focus();
+    await expect(last).toBeFocused();
+    await page.keyboard.press('ArrowDown');
+    await expect(last).toBeFocused();
+    await expect(component.getByRole('button', { name: 'Line 1 (new) in f3.txt' })).toHaveCount(0);
   });
 
   test('selection is disabled without onSelectLines', async ({ mount }) => {

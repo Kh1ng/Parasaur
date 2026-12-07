@@ -118,6 +118,10 @@ export function parseUnifiedDiff(patch: string): DiffFile[] {
   let remainingOld = 0;
   let remainingNew = 0;
   let rawLines: string[] | null = null;
+  // Lines seen outside a hunk that no header rule recognized; if the file
+  // ends with none parsed, they become its raw fallback instead of
+  // vanishing silently.
+  let pendingMeta: string[] = [];
 
   const inHunk = () => remainingOld > 0 || remainingNew > 0;
   const finishHunk = () => {
@@ -129,7 +133,13 @@ export function parseUnifiedDiff(patch: string): DiffFile[] {
   const finishFile = () => {
     finishHunk();
     if (current && rawLines) current.raw = rawLines.join('\n');
+    else if (current && current.hunks.length === 0 && pendingMeta.length > 0) {
+      // Unsupported section inside a recognized file: keep it verbatim.
+      current.raw = pendingMeta.join('\n');
+      current.note = current.note ?? 'Unrecognized diff section; shown as raw text.';
+    }
     rawLines = null;
+    pendingMeta = [];
     current = null;
   };
   const startFile = (oldRaw: string, newRaw: string): DiffFile => {
@@ -215,6 +225,9 @@ export function parseUnifiedDiff(patch: string): DiffFile[] {
       // index/similarity/dissimilarity lines and other meta: ignored.
       const header = HUNK_HEADER.exec(line);
       if (header) {
+        // A new hunk header always closes the previous hunk first, so a
+        // file with several hunks keeps all of them.
+        finishHunk();
         oldLine = Number(header[1]);
         newLine = Number(header[3]);
         remainingOld = header[2] === undefined ? 1 : Number(header[2]);
@@ -227,7 +240,9 @@ export function parseUnifiedDiff(patch: string): DiffFile[] {
           newCount: remainingNew,
           lines: []
         };
+        continue;
       }
+      if (line !== '' && !/^(index |similarity index |dissimilarity index )/.test(line)) pendingMeta.push(line);
       continue;
     }
 

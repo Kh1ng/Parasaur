@@ -31,10 +31,19 @@ export function SessionDiffPanel({ profile, sessionId, nodeId, onAddComment, onC
   const [refreshKey, setRefreshKey] = useState(0);
   const requestRef = useRef(0);
 
+  // Identity of the checkout this panel currently shows; a change clears the
+  // prior patch immediately so its rows never stay selectable while loading.
+  const identity = `${profile}|${sessionId ?? ''}|${nodeId ?? ''}|${mode}`;
+  const identityRef = useRef(identity);
   useEffect(() => {
     const mine = ++requestRef.current;
+    if (identityRef.current !== identity) {
+      identityRef.current = identity;
+      setDiff(null);
+      setSelection(null);
+      setError(null);
+    }
     setLoading(true);
-    setError(null);
     gahApi
       .getGitDiff(profile, { sessionId: sessionId ?? undefined, nodeId, mode, whitespace })
       .then((result) => {
@@ -70,7 +79,7 @@ export function SessionDiffPanel({ profile, sessionId, nodeId, onAddComment, onC
             </button>
           ))}
         </div>
-        {diff && <span className="truncate font-mono text-[11px] text-muted">{diff.branch}</span>}
+        {diff && <span className="truncate font-mono text-[11px] text-muted">{diff.branch ?? 'detached HEAD'}</span>}
         <button type="button" className="ml-auto text-muted hover:text-primary" aria-label="Refresh diff" onClick={() => setRefreshKey((key) => key + 1)} disabled={loading}>
           <RefreshCw size={13} className={loading ? 'animate-spin' : ''} />
         </button>

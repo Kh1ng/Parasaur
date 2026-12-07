@@ -217,9 +217,11 @@ export function parseWorkerChatReply(value: unknown, request: Record<string, unk
     // Bounded reply schema: the mode must match what central asked for, the
     // patch stays under the diff budget, and hidden files are names only.
     if (!object(value) || (value.mode !== 'worktree' && value.mode !== 'base') || value.mode !== request.mode) throw invalid();
-    if (typeof value.branch !== 'string' || !value.branch || value.branch.length > 256) throw invalid();
+    // branch is null on a detached HEAD; an empty string is invalid.
+    if (value.branch !== null && (typeof value.branch !== 'string' || !value.branch || value.branch.length > 256)) throw invalid();
     if (!nullableString(value.base) || (typeof value.base === 'string' && value.base.length > 256)) throw invalid();
-    if (typeof value.patch !== 'string' || value.patch.length > 1_500_000) throw invalid();
+    if (typeof value.patch !== 'string' || value.patch.length > 1_500_000
+      || Buffer.byteLength(value.patch, 'utf8') > 1_900_000) throw invalid();
     if (value.readOnly !== undefined && typeof value.readOnly !== 'boolean') throw invalid();
     if (value.truncated !== undefined && typeof value.truncated !== 'boolean') throw invalid();
     if (value.whitespace !== undefined && typeof value.whitespace !== 'boolean') throw invalid();

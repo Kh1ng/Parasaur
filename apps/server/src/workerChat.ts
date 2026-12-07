@@ -6,7 +6,7 @@ import type { ChatTranscriptTurn, HelperRoutePreference, HelperTaskKind, NodeRol
 import { runProfileList, runSubscriptionRoutes, runQuotaFailure } from './gahCli.js';
 import { releaseManagerConversation, resolveInstanceAdapter, type ManagerAdapter } from './managerChat/registry.js';
 import { archiveSession, chatKey, createSession, getSession, peekSessionCwd, publishWorkspace, refreshWorkspace, resolveSessionCwd, restoreSession, touchSession, updateSession, type ChatSessionStoreOptions } from './managerChat/chatSessions.js';
-import { commitGitChanges, getBranchDiff, getGitReviewState, getGitStatusCached, getReviewChangesForHelper, getSelectedChangesForHelper, getWorktreeDiff } from './gitCache.js';
+import { commitGitChanges, DIFF_ROUTE_DEADLINE_MS, getBranchDiff, getGitReviewState, getGitStatusCached, getReviewChangesForHelper, getSelectedChangesForHelper, getWorktreeDiff, GitDiffClientError } from './gitCache.js';
 import type { GitDiffResult } from '@git-agent-harness/contracts';
 import { findOpenPullRequest, publishPullRequest, updatePullRequest } from './gitPullRequest.js';
 
@@ -160,39 +160,28 @@ export function createWorkerChatRouter(deps: {
         // read-only instead of erroring so central can pass it through.
         if (body.mode !== 'worktree' && body.mode !== 'base') return void res.status(400).json({ error: "mode must be 'worktree' or 'base'" });
         const whitespace = body.whitespace === true;
-        if (sessionId) {
-          const peeked = await peekSessionCwd(body.profile, sessionId, profile, deps.sessions);
-          if (!peeked) return void res.status(404).json({ error: 'Chat session not found' });
-          if (peeked.kind === 'read-only') {
-            return void res.json({ mode: body.mode, branch: peeked.branch, base: null, patch: '', readOnly: true } satisfies GitDiffResult);
-          }
+        // One end-to-end deadline for the whole request.
+        const deadline = Date.now() + DIFF_ROUTE_DEADLINE_MS;
+        const run = async (cwd: string) => {
           if (body.mode === 'worktree') {
-            const diff = await getWorktreeDiff(peeked.cwd, { whitespace });
-            return void res.json({ mode: 'worktree', branch: diff.branch, base: null, patch: diff.patch, truncated: diff.truncated, hiddenFiles: diff.hiddenFiles, whitespace } satisfies GitDiffResult);
+            const diff = await getWorktreeDiff(cwd, { whitespace, deadline });
+            return { mode: 'worktree', branch: diff.branch, base: null, patch: diff.patch, truncated: diff.truncated, hiddenFiles: diff.hiddenFiles, whitespace } satisfies GitDiffResult;
           }
-          try {
-            const diff = await getBranchDiff(peeked.cwd, typeof body.base === 'string' ? body.base : undefined, { whitespace });
-            return void res.json({ mode: 'base', branch: diff.branch, base: diff.base, patch: diff.patch, truncated: diff.truncated, whitespace } satisfies GitDiffResult);
-          } catch (error) {
-            const detail = error instanceof Error ? error.message : String(error);
-            if (detail === 'A named branch is required' || detail === 'Invalid base branch' || /^Base branch '[^'\r\n]+' is unavailable locally$/.test(detail)) {
-              return void res.status(400).json({ error: detail });
-            }
-            throw error;
-          }
-        }
-        if (body.mode === 'worktree') {
-          const diff = await getWorktreeDiff(profile.local_path, { whitespace });
-          return void res.json({ mode: 'worktree', branch: diff.branch, base: null, patch: diff.patch, truncated: diff.truncated, hiddenFiles: diff.hiddenFiles, whitespace } satisfies GitDiffResult);
-        }
+          const diff = await getBranchDiff(cwd, typeof body.base === 'string' ? body.base : undefined, { whitespace, deadline });
+          return { mode: 'base', branch: diff.branch, base: diff.base, patch: diff.patch, truncated: diff.truncated, hiddenFiles: diff.hiddenFiles, whitespace } satisfies GitDiffResult;
+        };
         try {
-          const diff = await getBranchDiff(profile.local_path, typeof body.base === 'string' ? body.base : undefined, { whitespace });
-          return void res.json({ mode: 'base', branch: diff.branch, base: diff.base, patch: diff.patch, truncated: diff.truncated, whitespace } satisfies GitDiffResult);
-        } catch (error) {
-          const detail = error instanceof Error ? error.message : String(error);
-          if (detail === 'A named branch is required' || detail === 'Invalid base branch' || /^Base branch '[^'\r\n]+' is unavailable locally$/.test(detail)) {
-            return void res.status(400).json({ error: detail });
+          if (sessionId) {
+            const peeked = await peekSessionCwd(body.profile, sessionId, profile, deps.sessions);
+            if (!peeked) return void res.status(404).json({ error: 'Chat session not found' });
+            if (peeked.kind === 'read-only') {
+              return void res.json({ mode: body.mode, branch: peeked.branch, base: null, patch: '', readOnly: true } satisfies GitDiffResult);
+            }
+            return void res.json(await run(peeked.cwd));
           }
+          return void res.json(await run(profile.local_path));
+        } catch (error) {
+          if (error instanceof GitDiffClientError) return void res.status(400).json({ error: error.message });
           throw error;
         }
       }

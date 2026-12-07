@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { commitGitChanges, getBranchDiff, getGitReviewState, getGitStatusCached, getGitWorktreesCached, getReviewChangesForHelper, getReviewHelperPatch, getSelectedChangesForHelper, getSelectedChangesPatch, getWorktreeDiff, parseWorktreeList } from './gitCache.js';
+import { commitGitChanges, getBranchDiff, getGitReviewState, getGitStatusCached, getGitWorktreesCached, getReviewChangesForHelper, getReviewHelperPatch, getSelectedChangesForHelper, getSelectedChangesPatch, getWorktreeDiff, GitDiffClientError, parseWorktreeList } from './gitCache.js';
 
 // AsyncTtlCache's own TTL/coalescing/isolation/failure behavior is covered
 // by asyncTtlCache.test.ts. These tests focus on gitCache's own wrapper
@@ -285,6 +285,19 @@ describe('getWorktreeDiff', () => {
     const { patch } = await getWorktreeDiff(dir);
     assert.equal(patch, '');
   });
+
+  test('reports branch null on a detached HEAD and still diffs', async () => {
+    const dir = initRepo();
+    writeFileSync(join(dir, 'f.txt'), 'a\n');
+    execFileSync('git', ['-C', dir, 'add', 'f.txt']);
+    execFileSync('git', ['-C', dir, 'commit', '-m', 'add f']);
+    execFileSync('git', ['-C', dir, 'checkout', '--detach', 'HEAD']);
+    writeFileSync(join(dir, 'f.txt'), 'b\n');
+    const { branch, patch } = await getWorktreeDiff(dir);
+    assert.equal(branch, null);
+    assert.match(patch, /-a/);
+    assert.match(patch, /\+b/);
+  });
 });
 
 describe('getBranchDiff', () => {
@@ -318,5 +331,74 @@ describe('getBranchDiff', () => {
   test('rejects an invalid base name as a client error', async () => {
     const dir = initRepo();
     await assert.rejects(getBranchDiff(dir, '--upload-pack=x'), /Invalid base branch/);
+  });
+
+  test('unavailable base names with apostrophes are typed client errors, not 500s', async () => {
+    const dir = initRepo();
+    await assert.rejects(getBranchDiff(dir, "don't"), (error: unknown) => {
+      assert.ok(error instanceof GitDiffClientError, 'typed client error');
+      assert.match((error as Error).message, /unavailable locally/);
+      return true;
+    });
+  });
+
+  test('hides committed sensitive files in base mode, including both rename endpoints', async () => {
+    const origin = mkdtempSync(join(tmpdir(), 'gah-gitdiff-secret-origin-'));
+    execFileSync('git', ['init', '--bare', '--initial-branch=main', origin]);
+    const dir = initRepo();
+    execFileSync('git', ['-C', dir, 'remote', 'add', 'origin', origin]);
+    execFileSync('git', ['-C', dir, 'push', '-u', 'origin', 'main']);
+    execFileSync('git', ['-C', dir, 'switch', '-c', 'feature/secrets']);
+    writeFileSync(join(dir, '.env.production'), 'SECRET=do-not-send\n');
+    writeFileSync(join(dir, 'normal.txt'), 'ok\n');
+    execFileSync('git', ['-C', dir, 'add', '.env.production', 'normal.txt']);
+    execFileSync('git', ['-C', dir, 'commit', '-m', 'add files']);
+    // Rename a normal file onto a sensitive name: both endpoints must be filtered.
+    execFileSync('git', ['-C', dir, 'mv', 'normal.txt', '.env']);
+    writeFileSync(join(dir, '.env.production'), 'SECRET=rotated\n');
+    execFileSync('git', ['-C', dir, 'add', '-A']);
+    execFileSync('git', ['-C', dir, 'commit', '-m', 'rotate and rename']);
+
+    const { patch, hiddenFiles } = await getBranchDiff(dir);
+    assert.doesNotMatch(patch, /SECRET/);
+    assert.doesNotMatch(patch, /\.env/);
+    assert.ok(hiddenFiles.includes('.env.production'), 'committed env file listed as hidden');
+    assert.ok(hiddenFiles.includes('.env'), 'rename target endpoint filtered');
+  });
+
+  test('budgets by serialized reply bytes: backslash-heavy patch under the char cap is truncated, not 502', async () => {
+    const origin = mkdtempSync(join(tmpdir(), 'gah-gitdiff-envelope-origin-'));
+    execFileSync('git', ['init', '--bare', '--initial-branch=main', origin]);
+    const dir = initRepo();
+    execFileSync('git', ['-C', dir, 'remote', 'add', 'origin', origin]);
+    execFileSync('git', ['-C', dir, 'push', '-u', 'origin', 'main']);
+    execFileSync('git', ['-C', dir, 'switch', '-c', 'feature/envelope']);
+    // 1.3M backslashes: ~1.3 MB patch (under the 1.5 MB process cap) but
+    // ~2.6 MB once JSON-escaped -- over the 2 MB transport limit.
+    writeFileSync(join(dir, 'heavy.txt'), 'x'.repeat(100) + '\n');
+    execFileSync('git', ['-C', dir, 'add', 'heavy.txt']);
+    execFileSync('git', ['-C', dir, 'commit', '-m', 'add heavy']);
+    writeFileSync(join(dir, 'heavy.txt'), 'x'.repeat(100) + '\\'.repeat(1_300_000) + '\n');
+    execFileSync('git', ['-C', dir, 'add', 'heavy.txt']);
+    execFileSync('git', ['-C', dir, 'commit', '-m', 'heavy change']);
+
+    const { patch, truncated } = await getBranchDiff(dir);
+    assert.equal(truncated, true);
+    assert.equal(patch, '', 'oversized envelope is dropped whole, never sent');
+  });
+
+  test('a normal-sized patch is not marked truncated', async () => {
+    const origin = mkdtempSync(join(tmpdir(), 'gah-gitdiff-envelope-ok-origin-'));
+    execFileSync('git', ['init', '--bare', '--initial-branch=main', origin]);
+    const dir = initRepo();
+    execFileSync('git', ['-C', dir, 'remote', 'add', 'origin', origin]);
+    execFileSync('git', ['-C', dir, 'push', '-u', 'origin', 'main']);
+    execFileSync('git', ['-C', dir, 'switch', '-c', 'feature/small']);
+    writeFileSync(join(dir, 'small.txt'), 'tiny\n');
+    execFileSync('git', ['-C', dir, 'add', 'small.txt']);
+    execFileSync('git', ['-C', dir, 'commit', '-m', 'small']);
+    const ok = await getBranchDiff(dir);
+    assert.equal(ok.truncated, false);
+    assert.match(ok.patch, /small\.txt/);
   });
 });

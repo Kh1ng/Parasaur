@@ -119,25 +119,59 @@ function statusClass(status: DiffFile['status']): string {
   return 'text-muted';
 }
 
-/** Builds the comment selection from the current range; returns null when
- * the pick has no real line numbers (never emits line 0). */
-function buildSelection(file: DiffFile, layout: 'unified' | 'split', selection: Selection): DiffLineSelection | null {
-  const entries = fileEntries(file, layout).filter(
-    (entry) => entry.side === selection.side
-      && entry.number >= Math.min(selection.anchorLine, selection.currentLine)
-      && entry.number <= Math.max(selection.anchorLine, selection.currentLine)
-  );
-  if (entries.length === 0) return null;
-  const startLine = entries[0].number;
-  const endLine = entries[entries.length - 1].number;
+/** Builds the comment selection from the current range. Lines are picked by
+ * the chosen side's real line numbers, independently of layout, so a new-side
+ * range includes the context lines between its ends. Returns null when the
+ * pick has no real line numbers (never emits line 0). */
+function buildSelection(file: DiffFile, selection: Selection): DiffLineSelection | null {
+  const lo = Math.min(selection.anchorLine, selection.currentLine);
+  const hi = Math.max(selection.anchorLine, selection.currentLine);
+  const picked: DiffLine[] = [];
+  for (const hunk of file.hunks) {
+    for (const line of hunk.lines) {
+      if (line.type === 'meta') continue;
+      const number = selection.side === 'old' ? line.oldLine : line.newLine;
+      if (number !== null && number >= lo && number <= hi) picked.push(line);
+    }
+  }
+  if (picked.length === 0) return null;
+  const numberOf = (line: DiffLine) => (selection.side === 'old' ? line.oldLine : line.newLine) ?? 0;
+  const startLine = numberOf(picked[0]);
+  const endLine = numberOf(picked[picked.length - 1]);
   if (startLine < 1 || endLine < 1) return null;
   return {
     path: file.path,
     side: selection.side,
     startLine,
     endLine,
-    lines: entries.map((entry) => `${marker(entry.line)}${entry.line.text}`)
+    lines: picked.map((line) => `${marker(line)}${line.text}`)
   };
+}
+
+interface FilePlan {
+  file: DiffFile;
+  collapsed: boolean;
+  /** Rows actually rendered for this file (may be less than its total). */
+  renderRows: number;
+  /** Not rendered at all because the row budget was exhausted. */
+  skipped: boolean;
+}
+
+/** Derives collapse + row budget during render: a fixed DOM row limit across
+ * all files, applied even to the first file, with per-file truncation. */
+function planFiles(files: DiffFile[], expanded: Set<string>, rowBudget: number, collapseThreshold: number): FilePlan[] {
+  let used = 0;
+  return files.map((file) => {
+    const stats = diffFileStats(file);
+    if (stats.total > collapseThreshold && !expanded.has(file.path)) {
+      return { file, collapsed: true, renderRows: 0, skipped: false };
+    }
+    const allowed = Math.max(0, rowBudget - used);
+    if (allowed <= 0 && stats.total > 0) return { file, collapsed: false, renderRows: 0, skipped: true };
+    const renderRows = Math.min(stats.total, allowed);
+    used += renderRows;
+    return { file, collapsed: false, renderRows, skipped: false };
+  });
 }
 
 /** Renders the raw patch if the viewer itself ever throws, so a diff is
@@ -204,9 +238,16 @@ export function DiffView({
 
   const selectable = onSelectLines !== undefined;
 
+  const plan = useMemo(
+    () => planFiles(files, expanded, rowBudget, collapseThreshold),
+    [files, expanded, rowBudget, collapseThreshold]
+  );
+  // Keyboard navigation only targets mounted buttons: rendered, non-collapsed
+  // files, capped at their rendered row count.
   const navEntries = useMemo(
-    () => files.filter((file) => diffFileStats(file).total <= collapseThreshold || expanded.has(file.path)).flatMap((file) => fileEntries(file, layout)),
-    [files, layout, expanded, collapseThreshold]
+    () => plan.filter((entry) => !entry.collapsed && !entry.skipped)
+      .flatMap((entry) => fileEntries(entry.file, layout).slice(0, entry.renderRows)),
+    [plan, layout]
   );
 
   const pick = (entry: RowEntry, extend: boolean) => {
@@ -227,13 +268,13 @@ export function DiffView({
     setActiveKey(next.key);
     buttonRefs.current.get(next.key)?.focus();
     if (event.shiftKey) {
-      // Extend the range from the existing anchor, or anchor at the row the
-      // navigation started from when no selection exists yet.
+      // Extend only within the same file and side; crossing sides starts a
+      // fresh range at the target row instead of mixing line numbers.
       setSelection((previous) => {
-        const base = previous && previous.path === next.path && previous.side === next.side
-          ? previous
-          : { path: entry.path, side: entry.side, anchorLine: entry.number, currentLine: entry.number };
-        return { ...base, currentLine: next.number };
+        if (previous && previous.path === next.path && previous.side === next.side) {
+          return { ...previous, currentLine: next.number };
+        }
+        return { path: next.path, side: next.side, anchorLine: next.number, currentLine: next.number };
       });
     }
   };
@@ -303,28 +344,33 @@ export function DiffView({
     );
   };
 
-  if (files.length === 0) {
-    return <p className={`text-xs text-muted ${className}`}>{emptyMessage}</p>;
-  }
-
-  // Derive the collapsed set and row cap during render (no post-paint
-  // effect), so a huge file never renders its rows before collapsing.
-  let usedRows = 0;
-  let shown = 0;
-  let capped = 0;
+  const skippedCount = plan.filter((entry) => entry.skipped).length;
+  const usedRows = plan.reduce((sum, entry) => sum + entry.renderRows, 0);
   const sections: ReactNode[] = [];
-  for (const file of files) {
+
+  for (const entry of plan) {
+    if (entry.skipped) continue;
+    const { file, collapsed: isCollapsed, renderRows } = entry;
     const stats = diffFileStats(file);
-    const isCollapsed = stats.total > collapseThreshold && !expanded.has(file.path);
-    const cost = isCollapsed ? 0 : stats.total;
-    if (shown > 0 && usedRows + cost > rowBudget) {
-      capped += 1;
-      continue;
+    const byLine = new Map(fileEntries(file, layout).map((candidate) => [candidate.line, candidate] as const));
+    const selectedHere = selection?.path === file.path ? buildSelection(file, selection) : null;
+    // Render at most renderRows content lines across the file's hunks.
+    let remaining = renderRows;
+    const bodyHunks: ReactNode[] = [];
+    for (const hunk of file.hunks) {
+      if (remaining <= 0) break;
+      const lines = hunk.lines.slice(0, remaining);
+      remaining -= lines.filter((line) => line.type !== 'meta').length;
+      bodyHunks.push(
+        <div key={hunk.header}>
+          <div className="bg-overlay/5 px-3 py-0.5 text-muted">{hunk.header}</div>
+          {layout === 'unified'
+            ? lines.map((line, lineIndex) => renderUnifiedLine(line, byLine.get(line), lineIndex))
+            : toSplitRows(lines).map((row, rowIndex) => renderSplitRow(row, rowIndex, byLine))}
+        </div>
+      );
     }
-    usedRows += cost;
-    shown += 1;
-    const byLine = new Map(fileEntries(file, layout).map((entry) => [entry.line, entry] as const));
-    const selectedHere = selection?.path === file.path ? buildSelection(file, layout, selection) : null;
+    const truncatedInFile = renderRows < stats.total;
     sections.push(
       <section key={file.path} className="mb-2 overflow-hidden rounded-md border border-subtle">
         <header className="flex flex-wrap items-center gap-2 border-b border-subtle bg-raised px-3 py-1.5">
@@ -362,14 +408,15 @@ export function DiffView({
             {file.raw !== null ? (
               <pre className="whitespace-pre-wrap break-all px-3 py-1 text-secondary">{file.raw}</pre>
             ) : (
-              file.hunks.map((hunk, hunkIndex) => (
-                <div key={hunkIndex}>
-                  <div className="bg-overlay/5 px-3 py-0.5 text-muted">{hunk.header}</div>
-                  {layout === 'unified'
-                    ? hunk.lines.map((line, lineIndex) => renderUnifiedLine(line, byLine.get(line), lineIndex))
-                    : toSplitRows(hunk.lines).map((row, rowIndex) => renderSplitRow(row, rowIndex, byLine))}
-                </div>
-              ))
+              <>
+                {bodyHunks}
+                {truncatedInFile && (
+                  <button type="button" className="block px-3 py-1 text-left text-muted hover:text-primary"
+                    onClick={() => setRowBudget((budget) => budget + maxRenderedRows)}>
+                    Show all {stats.total} lines in {file.path} ({renderRows}/{stats.total} shown)
+                  </button>
+                )}
+              </>
             )}
           </div>
         )}
@@ -409,10 +456,12 @@ export function DiffView({
           )}
         </div>
       )}
-      {sections}
-      {capped > 0 && (
+      {files.length === 0
+        ? <p className="text-xs text-muted">{emptyMessage}</p>
+        : sections}
+      {skippedCount > 0 && (
         <button type="button" className="btn-secondary !px-2 !py-1 text-[11px]" onClick={() => setRowBudget((budget) => budget + maxRenderedRows)}>
-          Show {capped} more file{capped === 1 ? '' : 's'} ({usedRows}/{rowBudget} rows rendered)
+          Show {skippedCount} more file{skippedCount === 1 ? '' : 's'} ({usedRows}/{rowBudget} rows rendered)
         </button>
       )}
     </div>

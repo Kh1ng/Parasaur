@@ -74,4 +74,38 @@ test.describe('SessionDiffPanel', () => {
     await component.getByRole('button', { name: 'vs main' }).click();
     await expect.poll(() => modes).toEqual(['worktree', 'base']);
   });
+
+  test('switching diff mode clears the old rows while the new diff loads', async ({ mount, page }) => {
+    let releaseBase: () => void = () => {};
+    const baseGate = new Promise<void>((resolve) => { releaseBase = resolve; });
+    const BASE_PATCH = [
+      'diff --git a/base.ts b/base.ts',
+      '--- a/base.ts',
+      '+++ b/base.ts',
+      '@@ -1 +1 @@',
+      '-old',
+      '+new base',
+      ''
+    ].join('\n');
+    await page.route('**/api/git/diff**', async (route) => {
+      const mode = new URL(route.request().url()).searchParams.get('mode');
+      if (mode === 'base') {
+        await baseGate;
+        await route.fulfill({ json: { mode: 'base', branch: 'feat/x', base: 'main', patch: BASE_PATCH, truncated: false, hiddenFiles: [] } });
+        return;
+      }
+      await route.fulfill({ json: { mode: 'worktree', branch: 'feat/x', base: 'main', patch: PATCH, truncated: false, hiddenFiles: [] } });
+    });
+    const component = await mount(
+      <SessionDiffPanel profile="gah" sessionId="s1" onAddComment={() => {}} onClose={() => {}} />
+    );
+    await expect(component.getByText('src/app.ts', { exact: true })).toBeVisible();
+    await component.getByRole('button', { name: 'vs main' }).click();
+    // While the base diff is still in flight, the worktree rows are gone and
+    // nothing of the old patch stays selectable.
+    await expect(component.getByText('src/app.ts', { exact: true })).toHaveCount(0);
+    await expect(component.getByRole('button', { name: /Line \d+ \(/ })).toHaveCount(0);
+    releaseBase();
+    await expect(component.getByText('base.ts', { exact: true })).toBeVisible();
+  });
 });

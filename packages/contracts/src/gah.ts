@@ -996,7 +996,8 @@ export interface GitReviewFile {
  * diff text; the browser parses it. */
 export interface GitDiffResult {
   mode: 'worktree' | 'base';
-  branch: string;
+  /** Branch name; null on a detached HEAD (worktree mode). */
+  branch: string | null;
   /** Base branch name when mode is 'base'; null otherwise. */
   base: string | null;
   patch: string;

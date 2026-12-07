@@ -22,6 +22,16 @@ const DIFF_DEADLINE_MS = 15_000;
 const MAX_DIFF_UNTRACKED_FILES = 200;
 const MAX_DIFF_FILE_BYTES = 512 * 1024;
 const MAX_DIFF_PATCH_BYTES = 1_500_000;
+// The serialized JSON reply (patch escaping can double backslash runs) must
+// stay under the worker transport's 2 MB cap with headroom, so budget by
+// UTF-8 bytes of the JSON encoding, not patch characters.
+const MAX_DIFF_REPLY_BYTES = 1_900_000;
+// End-to-end deadline for one diff request, applied from the route.
+export const DIFF_ROUTE_DEADLINE_MS = 20_000;
+
+function envelopeBytes(text: string): number {
+  return Buffer.byteLength(JSON.stringify(text), 'utf8');
+}
 
 // A read-only diff must never take index.lock in the agent's worktree
 // (a concurrent `git add`/`commit` would otherwise fail).
@@ -76,19 +86,27 @@ function gitInDir(cwd: string, args: string[]): { ok: boolean; out: string; err:
 async function gitAsync(cwd: string, args: string[], deadlineMs: number, okExitCodes: readonly number[] = [0]): Promise<{ ok: boolean; out: string; failed: boolean }> {
   const remaining = Math.max(1, deadlineMs - Date.now());
   try {
-    const { stdout } = await execFileAsync('git', args, {
+    const options = {
       cwd,
-      encoding: 'utf8',
+      encoding: 'utf8' as const,
       timeout: Math.min(SUBPROCESS_TIMEOUT_MS, remaining),
       maxBuffer: MAX_DIFF_PATCH_BYTES,
-      env: GIT_READ_ENV
-    });
+      env: GIT_READ_ENV,
+      // Own process group so a timeout kills git's whole tree, not just the
+      // direct child.
+      detached: true
+    };
+    const { stdout } = await execFileAsync('git', args, options as unknown as import('node:child_process').ExecFileOptionsWithStringEncoding);
     return { ok: true, out: stdout ?? '', failed: false };
   } catch (error) {
     const exitCode = (error as { code?: unknown }).code;
     const stdout = (error as { stdout?: unknown }).stdout;
     if (typeof exitCode === 'number' && okExitCodes.includes(exitCode) && typeof stdout === 'string') {
       return { ok: true, out: stdout, failed: false };
+    }
+    const pid = (error as { pid?: unknown }).pid;
+    if (typeof pid === 'number' && pid > 0) {
+      try { process.kill(-pid, 'SIGKILL'); } catch { /* group already gone */ }
     }
     return { ok: false, out: '', failed: true };
   }
@@ -122,6 +140,28 @@ function changedFiles(cwd: string) {
   const staged = new Set(nulList(gitOutput(cwd, ['diff', '--cached', '--name-only', '-z', '--no-renames'])));
   const unstaged = new Set(nulList(gitOutput(cwd, ['diff', '--name-only', '-z', '--no-renames'])));
   const untracked = new Set(nulList(gitOutput(cwd, ['ls-files', '--others', '--exclude-standard', '-z'])));
+  const paths = [...new Set([...staged, ...unstaged, ...untracked])].sort();
+  return {
+    paths,
+    staged,
+    unstaged,
+    untracked,
+    files: paths.map(path => ({ path, staged: staged.has(path), unstaged: unstaged.has(path), untracked: untracked.has(path) }))
+  };
+}
+
+/** Async variant of changedFiles for the diff path: the whole prelude of a
+ * diff request is async so a slow git never blocks the event loop. */
+async function changedFilesAsync(cwd: string, deadline: number) {
+  const [stagedR, unstagedR, untrackedR] = await Promise.all([
+    gitAsync(cwd, ['diff', '--cached', '--name-only', '-z', '--no-renames'], deadline),
+    gitAsync(cwd, ['diff', '--name-only', '-z', '--no-renames'], deadline),
+    gitAsync(cwd, ['ls-files', '--others', '--exclude-standard', '-z'], deadline)
+  ]);
+  if (stagedR.failed || unstagedR.failed || untrackedR.failed) throw new Error('git change listing failed or timed out');
+  const staged = new Set(nulList(stagedR.out));
+  const unstaged = new Set(nulList(unstagedR.out));
+  const untracked = new Set(nulList(untrackedR.out));
   const paths = [...new Set([...staged, ...unstaged, ...untracked])].sort();
   return {
     paths,
@@ -177,14 +217,35 @@ export function getSelectedChangesPatch(cwd: string, files: string[]): string {
 export interface DiffOptions {
   /** Pass -w to git: whitespace-only changes are omitted from the patch. */
   whitespace?: boolean;
+  /** Absolute ms deadline for the whole diff request, set by the route. */
+  deadline?: number;
+}
+
+/** Client errors in diff preparation (invalid/unavailable base, detached HEAD
+ * in base mode): these are 4xx, never 502. Base names may contain any
+ * character (including apostrophes), so errors are typed, not string-matched. */
+export class GitDiffClientError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'GitDiffClientError';
+  }
 }
 
 export interface WorktreeDiffResult {
-  branch: string;
+  /** Null on a detached HEAD. */
+  branch: string | null;
   patch: string;
   /** True when the file/byte/time budget cut the patch short. */
   truncated: boolean;
   /** Changed files omitted by the sensitive-path rule; content never read. */
+  hiddenFiles: string[];
+}
+
+export interface BranchDiffResult {
+  branch: string;
+  base: string;
+  patch: string;
+  truncated: boolean;
   hiddenFiles: string[];
 }
 
@@ -203,31 +264,40 @@ function untrackedFileSize(cwd: string, path: string): number | null {
   }
 }
 
+function hiddenNames(paths: string[]): string[] {
+  return paths.filter((path) => !helperSafePath(path)).slice(0, 100).map((path) => path.slice(0, 300));
+}
+
 /** Full uncommitted diff of a checkout: tracked changes against HEAD plus
- * untracked files as new-file diffs. Async and budgeted so one request can
- * never stall the event loop; read-only, never stages anything. Chunks are
- * joined without a separator (each chunk already ends in a newline) so the
- * browser parser sees no phantom blank line between files. */
+ * untracked files as new-file diffs. Fully async with one request deadline
+ * and budgeted output so one request can never stall the event loop;
+ * read-only, never stages anything. Chunks are joined without a separator
+ * (each chunk already ends in a newline) so the browser parser sees no
+ * phantom blank line between files. */
 export async function getWorktreeDiff(cwd: string, opts: DiffOptions = {}): Promise<WorktreeDiffResult> {
-  const deadline = Date.now() + DIFF_DEADLINE_MS;
+  const deadline = opts.deadline ?? Date.now() + DIFF_DEADLINE_MS;
   const ws = opts.whitespace ? ['-w'] : [];
-  const branch = gitOutput(cwd, ['branch', '--show-current']).trim();
-  const changes = changedFiles(cwd);
-  const hidden = new Set(changes.paths.filter((path) => !helperSafePath(path)));
+  const branchResult = await gitAsync(cwd, ['branch', '--show-current'], deadline);
+  const branch = branchResult.failed ? null : branchResult.out.trim() || null;
+  const changes = await changedFilesAsync(cwd, deadline);
+  const hidden = hiddenNames(changes.paths);
   const readable = changes.paths.filter((path) => helperSafePath(path));
   const tracked = readable.filter((path) => !changes.untracked.has(path));
   const untracked = readable.filter((path) => changes.untracked.has(path));
 
   let truncated = false;
-  let bytes = 0;
+  let replyBytes = 0;
   const chunks: string[] = [];
+  // Budget by UTF-8 bytes of the serialized JSON chunk, not characters:
+  // escaping can roughly double backslash-heavy content.
   const addChunk = (out: string): boolean => {
     if (!out) return true;
-    if (bytes + out.length > MAX_DIFF_PATCH_BYTES) {
+    const cost = envelopeBytes(out);
+    if (replyBytes + cost > MAX_DIFF_REPLY_BYTES) {
       truncated = true;
       return false;
     }
-    bytes += out.length;
+    replyBytes += cost;
     chunks.push(out);
     return true;
   };
@@ -257,24 +327,55 @@ export async function getWorktreeDiff(cwd: string, opts: DiffOptions = {}): Prom
     untrackedSeen += 1;
     if (!addChunk(result.out)) break;
   }
-  return {
-    branch,
-    patch: chunks.join(''),
-    truncated,
-    hiddenFiles: [...hidden].slice(0, 100).map((path) => path.slice(0, 300))
-  };
+  return { branch, patch: chunks.join(''), truncated, hiddenFiles: hidden };
 }
 
-/** Committed branch diff against the review base, plus the resolved base.
- * Async and budgeted; never fetches, stages, or pushes. */
-export async function getBranchDiff(cwd: string, requestedBase?: string, opts: DiffOptions = {}): Promise<{ branch: string; base: string; patch: string; truncated: boolean }> {
-  const branch = gitOutput(cwd, ['branch', '--show-current']).trim();
-  if (!branch) throw new Error('A named branch is required');
-  const { base, ref } = reviewBase(cwd, requestedBase);
+/** Async reviewBase for the diff path. */
+async function reviewBaseAsync(cwd: string, requested: string | undefined, deadline: number): Promise<{ base: string; ref: string }> {
+  let base = requested?.trim().replace(/^origin\//, '') ?? '';
+  if (base) {
+    const check = await gitAsync(cwd, ['check-ref-format', '--branch', base], deadline);
+    if (!check.ok) throw new GitDiffClientError('Invalid base branch');
+  } else {
+    const symbolic = await gitAsync(cwd, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], deadline);
+    base = symbolic.ok ? symbolic.out.trim().replace(/^origin\//, '') : '';
+    if (!base) {
+      const main = await gitAsync(cwd, ['rev-parse', '--verify', '--quiet', 'refs/remotes/origin/main'], deadline);
+      const master = await gitAsync(cwd, ['rev-parse', '--verify', '--quiet', 'refs/remotes/origin/master'], deadline);
+      const current = await gitAsync(cwd, ['branch', '--show-current'], deadline);
+      base = main.ok ? 'main' : master.ok ? 'master' : current.out.trim();
+    }
+  }
+  const remote = `refs/remotes/origin/${base}`;
+  const remoteCheck = await gitAsync(cwd, ['rev-parse', '--verify', '--quiet', remote], deadline);
+  const ref = remoteCheck.ok ? remote : base;
+  const refCheck = await gitAsync(cwd, ['rev-parse', '--verify', '--quiet', ref], deadline);
+  if (!refCheck.ok) throw new GitDiffClientError(`Base branch '${base}' is unavailable locally`);
+  return { base, ref };
+}
+
+/** Committed branch diff against the review base. The sensitive-path filter
+ * applies to the committed comparison too: changed paths are enumerated
+ * first (with --no-renames a rename lists both endpoints, so both are
+ * filtered) and only permitted files enter the patch. Async and budgeted;
+ * never fetches, stages, or pushes. */
+export async function getBranchDiff(cwd: string, requestedBase?: string, opts: DiffOptions = {}): Promise<BranchDiffResult> {
+  const deadline = opts.deadline ?? Date.now() + DIFF_DEADLINE_MS;
+  const branchResult = await gitAsync(cwd, ['branch', '--show-current'], deadline);
+  const branch = branchResult.out.trim();
+  if (!branch) throw new GitDiffClientError('A named branch is required');
+  const { base, ref } = await reviewBaseAsync(cwd, requestedBase, deadline);
   const ws = opts.whitespace ? ['-w'] : [];
-  const result = await gitAsync(cwd, branchDiffArgs(ws, ref), Date.now() + DIFF_DEADLINE_MS);
-  if (result.failed) return { branch, base, patch: '', truncated: true };
-  return { branch, base, patch: result.out, truncated: result.out.length >= MAX_DIFF_PATCH_BYTES };
+  const changedResult = await gitAsync(cwd, ['diff', '--name-only', '-z', '--no-renames', `${ref}...HEAD`], deadline);
+  if (changedResult.failed) return { branch, base, patch: '', truncated: true, hiddenFiles: [] };
+  const changed = nulList(changedResult.out);
+  const hiddenFiles = hiddenNames(changed);
+  const safe = changed.filter((path) => helperSafePath(path));
+  if (safe.length === 0) return { branch, base, patch: '', truncated: false, hiddenFiles };
+  const result = await gitAsync(cwd, trackedDiffArgs(ws, `${ref}...HEAD`, safe), deadline);
+  if (result.failed) return { branch, base, patch: '', truncated: true, hiddenFiles };
+  const truncated = envelopeBytes(result.out) > MAX_DIFF_REPLY_BYTES;
+  return { branch, base, patch: truncated ? '' : result.out, truncated, hiddenFiles };
 }
 
 /** Committed diff for helper input, excluding credential and environment files. */
@@ -295,7 +396,7 @@ export function getReviewHelperPatch(cwd: string, requestedBase?: string): strin
 function reviewBase(cwd: string, requested?: string): { base: string; ref: string } {
   let base = requested?.trim().replace(/^origin\//, '') ?? '';
   if (base) {
-    if (!gitInDir(cwd, ['check-ref-format', '--branch', base]).ok) throw new Error('Invalid base branch');
+    if (!gitInDir(cwd, ['check-ref-format', '--branch', base]).ok) throw new GitDiffClientError('Invalid base branch');
   } else {
     const symbolic = gitInDir(cwd, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD']);
     base = symbolic.ok ? symbolic.out.trim().replace(/^origin\//, '') : '';
@@ -307,7 +408,7 @@ function reviewBase(cwd: string, requested?: string): { base: string; ref: strin
   }
   const remote = `refs/remotes/origin/${base}`;
   const ref = gitInDir(cwd, ['rev-parse', '--verify', '--quiet', remote]).ok ? remote : base;
-  if (!gitInDir(cwd, ['rev-parse', '--verify', '--quiet', ref]).ok) throw new Error(`Base branch '${base}' is unavailable locally`);
+  if (!gitInDir(cwd, ['rev-parse', '--verify', '--quiet', ref]).ok) throw new GitDiffClientError(`Base branch '${base}' is unavailable locally`);
   return { base, ref };
 }
 

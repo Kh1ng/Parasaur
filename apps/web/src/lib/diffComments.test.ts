@@ -1,9 +1,10 @@
 import { describe, expect, it } from '@jest/globals';
 import {
+  composeOutgoingChatMessage,
+  shouldClearPendingComments,
   formatDiffCommentsForMessage,
   formatLineRange,
   sanitizeForMessage,
-  withDiffComments,
   type DiffComment
 } from './diffComments.js';
 
@@ -82,21 +83,49 @@ describe('formatDiffCommentsForMessage', () => {
   });
 });
 
-describe('withDiffComments', () => {
+describe('composeOutgoingChatMessage', () => {
   const comment: DiffComment = { path: 'a.ts', side: 'new', startLine: 3, endLine: 3, lines: ['+x'], text: 'fix this' };
 
-  it('prepends the quoted block to a normal message', () => {
-    const out = withDiffComments('please fix', [comment]);
-    expect(out.startsWith('The following is quoted file content')).toBe(true);
-    expect(out.endsWith('\n\nplease fix')).toBe(true);
+  it('appends the quoted block after the user text so the message starts with the draft', () => {
+    const out = composeOutgoingChatMessage('please fix', [comment], false);
+    expect(out.commentsIncluded).toBe(true);
+    expect(out.message.startsWith('please fix')).toBe(true);
+    expect(out.message).toContain('\n\nThe following is quoted file content');
+    // A fallback title derived from the message start is the user's draft.
+    expect(out.message.split('\n')[0]).toBe('please fix');
   });
 
-  it('leaves a slash command untouched and keeps comments pending', () => {
-    expect(withDiffComments('/compact', [comment])).toBe('/compact');
-    expect(withDiffComments('  /compact  ', [comment])).toBe('  /compact  ');
+  it('leaves a slash command untouched and reports comments not included', () => {
+    expect(composeOutgoingChatMessage('/compact', [comment], true)).toEqual({ message: '/compact', commentsIncluded: false });
+    expect(composeOutgoingChatMessage('  /compact  ', [comment], true)).toEqual({ message: '  /compact  ', commentsIncluded: false });
   });
 
   it('returns the message unchanged without comments', () => {
-    expect(withDiffComments('hello', [])).toBe('hello');
+    expect(composeOutgoingChatMessage('hello', [], false)).toEqual({ message: 'hello', commentsIncluded: false });
+  });
+
+  it('keeps the quoted block framed when the draft itself is long', () => {
+    const draft = 'x'.repeat(9000);
+    const out = composeOutgoingChatMessage(draft, [comment], false);
+    expect(out.message.startsWith(draft)).toBe(true);
+    expect(out.message).toContain('> +x');
+    expect(out.message).toContain('Comment: fix this');
+  });
+});
+
+describe('shouldClearPendingComments', () => {
+  const comment: DiffComment = { path: 'a.ts', side: 'new', startLine: 3, endLine: 3, lines: ['+x'], text: 'fix this' };
+
+  it('clears only when the comments were included AND the send was enqueued', () => {
+    const included = composeOutgoingChatMessage('hi', [comment], false);
+    expect(shouldClearPendingComments(included, true)).toBe(true);
+    // A declined send keeps the comments pending.
+    expect(shouldClearPendingComments(included, false)).toBe(false);
+  });
+
+  it('never clears for a slash command, even when it was sent', () => {
+    const command = composeOutgoingChatMessage('/compact', [comment], true);
+    expect(command.commentsIncluded).toBe(false);
+    expect(shouldClearPendingComments(command, true)).toBe(false);
   });
 });

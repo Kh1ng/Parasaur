@@ -49,7 +49,9 @@ export function GitPage() {
   const [diffWhitespace, setDiffWhitespace] = useState(false);
   const diffRequest = useRef(0);
   useEffect(() => {
-    // A project switch must not leave the previous checkout's patch visible.
+    // A project switch must not leave the previous checkout's patch visible,
+    // and a delayed reply for the old project must not repopulate it.
+    diffRequest.current += 1;
     setDiff(null);
     setDiffError(null);
     setDiffWhitespace(false);

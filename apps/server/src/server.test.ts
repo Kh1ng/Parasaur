@@ -1029,8 +1029,16 @@ test('GET /api/git/diff validates mode and scope and serves both diff modes', { 
 
     // Invalid base is a 400 client error, not a 502.
     assert.equal((await diff('&mode=base&base=--upload-pack%3Dx')).status, 400);
-    // Unavailable base is a 400 too.
+    // Unavailable base is a 400 too -- including names with apostrophes.
     assert.equal((await diff('&mode=base&base=no-such-branch')).status, 400);
+    assert.equal((await diff("&mode=base&base=don%27t")).status, 400);
+
+    // A detached HEAD still serves worktree mode, with branch: null.
+    execFileSync('git', ['-C', checkout, 'checkout', '--quiet', '--detach', 'HEAD']);
+    const detached = await diff('&mode=worktree');
+    assert.equal(detached.status, 200);
+    assert.equal((await detached.json() as { branch: string | null }).branch, null);
+    execFileSync('git', ['-C', checkout, 'switch', '-q', 'feat/diff']);
 
     // A worktree-less session reports read-only instead of reading the profile checkout.
     const session = await createSession({ profile, profileInfo, backend: 'codex', worktree: false }, { stateDir: join(root, 'chat') });

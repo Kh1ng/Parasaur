@@ -217,3 +217,103 @@ describe('extended headers and quoting (review finding: renames/binary/modes/quo
     expect(file.path).toBe('café.txt');
   });
 });
+
+// Captured from real `git diff --no-color` output: a.txt has three hunks
+// (edits at the very start, middle and very end of a 200-line file), b.txt
+// one. `git diff --numstat` for the same change reports "3 3 a.txt" and
+// "1 1 b.txt".
+const REAL_GIT_PATCH = `
+diff --git a/a.txt b/a.txt
+index 9d904a0..d3c9025 100644
+--- a/a.txt
++++ b/a.txt
+@@ -1,4 +1,4 @@
+-line 1
++line 1 EDITED
+ line 2
+ line 3
+ line 4
+@@ -97,7 +97,7 @@ line 96
+ line 97
+ line 98
+ line 99
+-line 100
++line 100 EDITED
+ line 101
+ line 102
+ line 103
+@@ -197,4 +197,4 @@ line 196
+ line 197
+ line 198
+ line 199
+-line 200
++line 200 EDITED
+diff --git a/b.txt b/b.txt
+index 587be6b..975fbec 100644
+--- a/b.txt
++++ b/b.txt
+@@ -1 +1 @@
+-x
++y
+`;
+
+describe('multi-hunk files (real git output)', () => {
+  it('keeps every hunk of a file, not just the last', () => {
+    const files = parseUnifiedDiff(REAL_GIT_PATCH);
+    expect(files.map((f) => f.path)).toEqual(['a.txt', 'b.txt']);
+    expect(files[0].hunks).toHaveLength(3);
+    expect(files[0].hunks.map((h) => h.header)).toEqual([
+      '@@ -1,4 +1,4 @@',
+      '@@ -97,7 +97,7 @@ line 96',
+      '@@ -197,4 +197,4 @@ line 196'
+    ]);
+    expect(files[1].hunks).toHaveLength(1);
+  });
+
+  it('reports added/deleted counts matching git --numstat (3/3 a.txt, 1/1 b.txt)', () => {
+    const files = parseUnifiedDiff(REAL_GIT_PATCH);
+    expect(diffFileStats(files[0])).toEqual({ total: 18, added: 3, deleted: 3 });
+    expect(diffFileStats(files[1])).toEqual({ total: 2, added: 1, deleted: 1 });
+    const totals = files.reduce((acc, f) => {
+      const s = diffFileStats(f);
+      return { added: acc.added + s.added, deleted: acc.deleted + s.deleted };
+    }, { added: 0, deleted: 0 });
+    expect(totals).toEqual({ added: 4, deleted: 4 });
+  });
+
+  it('numbers every edited line at its real position (start, middle, end)', () => {
+    const [a] = parseUnifiedDiff(REAL_GIT_PATCH);
+    const dels = a.hunks.flatMap((h) => h.lines).filter((l) => l.type === 'del');
+    const adds = a.hunks.flatMap((h) => h.lines).filter((l) => l.type === 'add');
+    expect(dels.map((l) => [l.text, l.oldLine])).toEqual([
+      ['line 1', 1],
+      ['line 100', 100],
+      ['line 200', 200]
+    ]);
+    expect(adds.map((l) => [l.text, l.newLine])).toEqual([
+      ['line 1 EDITED', 1],
+      ['line 100 EDITED', 100],
+      ['line 200 EDITED', 200]
+    ]);
+  });
+
+  it('decodes a quoted emoji+newline filename from real git output', () => {
+    const patch = 'diff --git "a/x\\n\\360\\237\\230\\200.txt" "b/x\\n\\360\\237\\230\\200.txt"\n--- "a/x\\n\\360\\237\\230\\200.txt"\n+++ "b/x\\n\\360\\237\\230\\200.txt"\n@@ -1 +1 @@\n-a\n+b\n';
+    const [file] = parseUnifiedDiff(patch);
+    expect(file.path).toBe('x\n😀.txt');
+  });
+
+  it('falls back to raw text for an unsupported section inside a recognized file', () => {
+    const patch = [
+      'diff --git a/f b/f',
+      '--- a/f',
+      '+++ b/f',
+      'some unrecognized section line',
+      'another one',
+      ''
+    ].join('\n');
+    const [file] = parseUnifiedDiff(patch);
+    expect(file.raw).toContain('some unrecognized section line');
+    expect(file.hunks).toHaveLength(0);
+  });
+});

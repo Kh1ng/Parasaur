@@ -147,7 +147,7 @@ import { timed } from './serverTiming.js';
 import type { AuthHealthMonitor, AuthHealthProber } from './authHealth.js';
 import { LoginRepairError, type LoginRepairBroker, type LoginRepairs, type RepairPrincipal } from './loginRepair.js';
 import { createWorkerChatRouter } from './workerChat.js';
-import { getGitStatusCached, getGitBranchesCached, getGitLogCached, getGitWorktreesCached, getGitReviewState, getReviewChangesForHelper, getSelectedChangesForHelper, getWorktreeDiff, getBranchDiff, commitGitChanges, cliInDir } from './gitCache.js';
+import { getGitStatusCached, getGitBranchesCached, getGitLogCached, getGitWorktreesCached, getGitReviewState, getReviewChangesForHelper, getSelectedChangesForHelper, getWorktreeDiff, getBranchDiff, commitGitChanges, cliInDir, DIFF_ROUTE_DEADLINE_MS, GitDiffClientError } from './gitCache.js';
 import { commitMessageInput, helperFallback, linkedIssueNumbers, prSummaryInput, publicSuggestion, readHelperUsage, recordHelperUsage, runHelperTask, type HelperTaskResult } from './managerChat/helperTasks.js';
 import { fetchLinkedChatIssues } from './managerChat/issueChats.js';
 import { createGitLabMergeRequest, findOpenPullRequest, publishPullRequest, updatePullRequest } from './gitPullRequest.js';
@@ -2874,6 +2874,8 @@ export function createServer(
     const sessionId = sessionIdRaw as string | undefined;
     const nodeId = nodeIdRaw as string | undefined;
     const base = baseRaw as string | undefined;
+    // One end-to-end deadline for the whole request (prelude + every git call).
+    const deadline = Date.now() + DIFF_ROUTE_DEADLINE_MS;
     try {
       const route = await chatRoute(profile, nodeId, undefined, false);
       let result: object;
@@ -2885,11 +2887,11 @@ export function createServer(
         if (target.kind === 'read-only') {
           result = { mode, branch: target.branch, base: null, patch: '', readOnly: true };
         } else if (mode === 'worktree') {
-          const diff = await getWorktreeDiff(target.cwd, { whitespace });
+          const diff = await getWorktreeDiff(target.cwd, { whitespace, deadline });
           result = { mode, branch: diff.branch, base: null, patch: diff.patch, truncated: diff.truncated, hiddenFiles: diff.hiddenFiles, whitespace };
         } else {
-          const diff = await getBranchDiff(target.cwd, base, { whitespace });
-          result = { mode, branch: diff.branch, base: diff.base, patch: diff.patch, truncated: diff.truncated, whitespace };
+          const diff = await getBranchDiff(target.cwd, base, { whitespace, deadline });
+          result = { mode, branch: diff.branch, base: diff.base, patch: diff.patch, truncated: diff.truncated, hiddenFiles: diff.hiddenFiles, whitespace };
         }
       }
       const identity = getCoordinatorIdentity(undefined, coordinatorPort);
@@ -2900,11 +2902,7 @@ export function createServer(
       if (error instanceof WorkerRequestError && error.status >= 400 && error.status < 500) {
         return res.status(error.status).json({ error: 'git_diff_failed', message: error.message });
       }
-      const detail = error instanceof Error ? error.message : '';
-      const clientError = detail === 'A named branch is required'
-        || detail === 'Invalid base branch'
-        || /^Base branch '[^'\r\n]+' is unavailable locally$/.test(detail);
-      if (clientError) return res.status(400).json({ error: 'git_diff_failed', message: detail });
+      if (error instanceof GitDiffClientError) return res.status(400).json({ error: 'git_diff_failed', message: error.message });
       res.status(502).json({ error: 'Failed to read git diff', message: 'Failed to read git diff' });
     }
   });

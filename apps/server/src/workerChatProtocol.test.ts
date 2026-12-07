@@ -245,6 +245,12 @@ test('git-diff worker replies decode in both modes and reject malformed ones', (
   // readOnly passes through for worktree-less sessions.
   const readOnly = { mode: 'worktree', branch: 'feat/x', base: null, patch: '', readOnly: true };
   assert.deepEqual(parseWorkerChatReply(readOnly, { action: 'git-diff', mode: 'worktree' }), readOnly);
+  // A detached HEAD is represented as branch: null, not an empty string.
+  const detached = { mode: 'worktree', branch: null, base: null, patch: 'diff --git a/f b/f\n', truncated: false };
+  assert.deepEqual(parseWorkerChatReply(detached, { action: 'git-diff', mode: 'worktree' }), detached);
+  // Patch is bounded by UTF-8 bytes of the serialized reply, not UTF-16
+  // units: 1M 'é' chars are under the char cap but over the byte cap.
+  assert.throws(() => parseWorkerChatReply({ ...worktree, patch: 'é'.repeat(1_000_000) }, { action: 'git-diff', mode: 'worktree' }), /invalid chat response/);
 });
 
 test('git-diff replies round-trip through central to a worker over HTTP', async (t) => {
