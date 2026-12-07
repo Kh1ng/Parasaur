@@ -6,7 +6,7 @@ import { useWebSocket } from '../ws/WebSocketContext.js';
 import { ExternalAnchor } from '../components/ExternalAnchor';
 import { useUiStore } from '../store/uiStore.js';
 import { ChatNodePicker } from '../components/ChatNodePicker.js';
-import { PermissionModePicker } from '../components/PermissionModePicker.js';
+import { usePermissionModePicker } from '../components/PermissionModePicker.js';
 import { useChatNodes } from '../hooks/useChatNodes.js';
 import { NewChatPanel, type ChatProfile } from '../components/NewChatPanel.js';
 import { toChatProfile } from '../hooks/useChatProfiles.js';
@@ -613,6 +613,10 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
     return () => { cancelled = true; clearTimeout(timer); controller.abort(); };
   }, [profile, skillBackend, chosenNode, nodeReady, accountLabelScope, activeSession?.backendInstance, reconnectSeq]);
   const remoteSession = !!activeSession && (!!currentProfileInfo?.remote || (!!activeSession.nodeId && activeSession.nodeId !== centralNodeId));
+  const permissionMode = usePermissionModePicker({
+    profile, session: activeSession ?? undefined, remote: remoteSession, disabled: !isConnected,
+    onChanged: updated => setSessions(current => current.map(item => item.id === updated.id ? updated : item))
+  });
   const [skillBinding, setSkillBinding] = useState<SkillBindingSummary | null>(null);
   const [skillBindingChanging, setSkillBindingChanging] = useState(false);
 
@@ -2115,10 +2119,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
             <ChatNodePicker compact {...nodeSnapshot} value={chosenNode} disabled={turnBusy || !isConnected || backendChanging || modelChanging || reasoningEffortChanging || sessionSelectionChanging}
               onChange={nodeId => setNodeChoice({ profile, sessionId, nodeId })} />
             {/* Changeable mid-turn: the next tool request uses the new mode. */}
-            {activeSession && (
-              <PermissionModePicker profile={profile} session={activeSession} remote={remoteSession} disabled={!isConnected}
-                onChanged={updated => setSessions(current => current.map(item => item.id === updated.id ? updated : item))} />
-            )}
+            {permissionMode.control}
             {skillBackend && (
               <SkillPicker
                 binding={skillBinding}
@@ -2159,6 +2160,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
               </button>
             </div>
           </div>
+          {permissionMode.note}
         </div>
       </div>
       </div>
