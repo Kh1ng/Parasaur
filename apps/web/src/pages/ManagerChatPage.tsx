@@ -50,6 +50,9 @@ interface ChatTurn {
   usage?: ChatUsage | null;
   /** Optimistic mid-turn steer, removed again if the backend rejects it. */
   steeringRequestId?: string;
+  /** Stable identity of this rendered row (from the server fold), used as
+   * the scroll target for search hits. Absent on locally appended turns. */
+  rowId?: string;
   /** Present on tool turns (slice 3): structured info for the activity card. */
   tool?: {
     toolCallId: string;
@@ -99,6 +102,7 @@ function fromServerTurn(turn: ManagerChatTurn): ChatTurn {
     role: turn.role === 'assistant' ? 'assistant' : turn.role,
     text: turn.text,
     seq: turn.seq,
+    rowId: turn.rowId,
     backend: turn.backend,
     model: turn.model,
     nodeId: turn.nodeId,
@@ -108,39 +112,74 @@ function fromServerTurn(turn: ManagerChatTurn): ChatTurn {
   };
 }
 
-/** Walk a hast tree and wrap every text-node occurrence of `needle` in a
- * <mark class="chat-find-mark">, so highlighting happens inside the rendered
- * markdown (links and code stay rendered and clickable) instead of replacing
- * the message with raw source. */
-function highlightHastText(node: { children?: unknown[] }, needle: string): void {
-  if (!node.children) return;
-  const next: unknown[] = [];
-  for (const child of node.children as Array<{ type?: string; value?: unknown; children?: unknown[] }>) {
-    if (child.type === 'text' && typeof child.value === 'string') {
-      const parts = highlightParts(child.value, needle);
-      if (parts.length > 1 || parts[0]?.match) {
-        for (const part of parts) {
-          next.push(part.match
-            ? { type: 'element', tagName: 'mark', properties: { className: 'chat-find-mark' }, children: [{ type: 'text', value: part.text }] }
-            : { type: 'text', value: part.text });
-        }
-        continue;
-      }
-    }
-    highlightHastText(child, needle);
-    next.push(child);
-  }
-  node.children = next;
+/** Shared budget for rendered find marks, decremented by the rehype pass so
+ * counted hits and rendered <mark> elements can never diverge wildly. */
+interface MarkBudget {
+  remaining: number;
 }
 
-function MarkdownMessage({ text, highlight }: { text: string; highlight?: string }) {
+/** Walk a hast tree and wrap every occurrence of `needle` in a
+ * <mark class="chat-find-mark">. Matches are computed over the concatenated
+ * text of the whole block, so a phrase spanning inline nodes (e.g. "bold
+ * plain" inside `**bold** plain`) is found and marked across them. Only text
+ * nodes are split; element structure and attributes (links, code) are kept,
+ * so highlighting happens inside the rendered markdown instead of replacing
+ * the message with raw source. */
+function highlightHastText(root: { children?: unknown[] }, needle: string, budget: MarkBudget): void {
+  if (budget.remaining <= 0 || !root.children) return;
+  const textNodes: { parent: { children: unknown[] }; node: { type: string; value: string }; start: number; end: number }[] = [];
+  let full = '';
+  const walk = (parent: { children?: unknown[] }): void => {
+    for (const child of parent.children ?? []) {
+      const node = child as { type?: string; value?: unknown; children?: unknown[] };
+      if (node.type === 'text' && typeof node.value === 'string') {
+        textNodes.push({ parent: parent as { children: unknown[] }, node: node as { type: string; value: string }, start: full.length, end: full.length + node.value.length });
+        full += node.value;
+      } else if (Array.isArray(node.children)) {
+        walk(node as { children: unknown[] });
+      }
+    }
+  };
+  walk(root);
+  if (full === '' || textNodes.length === 0) return;
+  const matches = findTextMatches(full, needle, budget.remaining);
+  if (matches.length === 0) return;
+  budget.remaining -= matches.length;
+  for (const entry of textNodes) {
+    const ranges = matches
+      .map((m) => ({ start: Math.max(m.index, entry.start) - entry.start, end: Math.min(m.index + m.text.length, entry.end) - entry.start }))
+      .filter((r) => r.end > r.start)
+      .sort((a, b) => a.start - b.start);
+    if (ranges.length === 0) continue;
+    const value = entry.node.value;
+    const parts: unknown[] = [];
+    let cursor = 0;
+    for (const range of ranges) {
+      if (range.start > cursor) parts.push({ type: 'text', value: value.slice(cursor, range.start) });
+      parts.push({
+        type: 'element',
+        tagName: 'mark',
+        properties: { className: 'chat-find-mark' },
+        children: [{ type: 'text', value: value.slice(range.start, range.end) }]
+      });
+      cursor = range.end;
+    }
+    if (cursor < value.length) parts.push({ type: 'text', value: value.slice(cursor) });
+    const index = entry.parent.children.indexOf(entry.node);
+    if (index >= 0) entry.parent.children.splice(index, 1, ...parts);
+  }
+}
+
+function MarkdownMessage({ text, highlight, budget }: { text: string; highlight?: string; budget?: MarkBudget }) {
   // While a find query is active, matches are highlighted inside the rendered
   // markdown via a rehype pass over text nodes -- the message keeps its normal
   // rendering (code blocks, links) instead of dropping to raw source.
   const needle = highlight?.trim() ?? '';
+  const activeBudget = budget ?? { remaining: MAX_FIND_MARKS };
   const rehypeFind = useMemo(
-    () => (needle === '' ? [] : [() => (tree: { children?: unknown[] }) => highlightHastText(tree, needle)]),
-    [needle]
+    () => (needle === '' ? [] : [() => (tree: { children?: unknown[] }) => highlightHastText(tree, needle, activeBudget)]),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [needle, text]
   );
   return (
     <div className="chat-markdown">
@@ -160,6 +199,10 @@ function MarkdownMessage({ text, highlight }: { text: string; highlight?: string
 
 /** Query parameter carrying the preview listener's access secret. */
 const PREVIEW_SECRET_PARAM = '__gah_preview';
+
+/** One shared budget for find-in-chat hits: caps both the counted matches and
+ * the rendered <mark> elements, so a dense message cannot freeze the page. */
+const MAX_FIND_MARKS = 1000;
 
 /** WP3: the preview URL comes from the server (node address + allocated
  * port + access secret), but the client never trusts it blindly --
@@ -602,10 +645,17 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   const findButtonRef = useRef<HTMLButtonElement>(null);
   /** Scroll-to-message target chosen from the rail's search results, held as
    * state and bound to the chat it belongs to: it is consumed only when that
-   * chat's history is actually on screen, never against the previous chat's
-   * transcript. The message is identified by its stable log position (seq),
-   * so compaction or new messages cannot point it at a different message. */
-  const [pendingMessageTarget, setPendingMessageTarget] = useState<{ profile: string; sessionId: string | null; seq: number } | null>(null);
+   * chat's history is actually rendered (tracked in renderedHistoryRef), never
+   * against the previous chat's transcript. The row is identified by its
+   * stable rowId, so compaction or new messages cannot point it at a
+   * different message. */
+  const [pendingMessageTarget, setPendingMessageTarget] = useState<{ profile: string; sessionId: string | null; rowId: string } | null>(null);
+  /** Set when a target scroll was applied, so the scroll-to-bottom effect
+   * stays suppressed through the render that clears the target. */
+  const targetAppliedRef = useRef(false);
+  /** Identity of the history actually rendered (set when a manager.chat.history
+   * response lands), used to gate scroll-target consumption. */
+  const renderedHistoryRef = useRef<{ profile: string; sessionId: string | null } | null>(null);
   /** Find-in-chat bar state. */
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState('');
@@ -649,43 +699,57 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   );
   /** Find-in-chat: every case-insensitive hit in the open conversation, in
    * transcript order, over the same searchable text the rail search uses
-   * (markdown link destinations are not rendered, tool cards contribute their
-   * always-visible title). */
+   * (derived from the parsed markdown: link destinations, entities and markup
+   * are not rendered; tool cards contribute their always-visible title).
+   * One shared budget caps both the counted hits and the rendered marks. */
   const findMatches = useMemo(() => {
     const needle = findQuery.trim();
     if (!needle) return [];
-    const found: { turnIndex: number; seq: number | undefined; index: number; text: string }[] = [];
+    const found: { turnIndex: number; rowId: string | undefined; index: number; text: string }[] = [];
+    // Collect one past the budget so the counter can show "N+".
+    let budget = MAX_FIND_MARKS + 1;
     turns.forEach((turn, turnIndex) => {
+      if (budget <= 0) return;
       const text = turn.role === 'tool' && turn.tool ? (turn.tool.title ?? '') : searchableMessageText(turn.text);
-      for (const hit of findTextMatches(text, needle, 200)) {
-        found.push({ turnIndex, seq: turn.seq, index: hit.index, text: hit.text });
+      for (const hit of findTextMatches(text, needle, budget)) {
+        found.push({ turnIndex, rowId: turn.rowId, index: hit.index, text: hit.text });
+        budget -= 1;
       }
     });
-    return found.slice(0, 500);
+    return found;
   }, [turns, findQuery]);
-  const clampedFindIndex = findMatches.length === 0 ? 0 : Math.min(findIndex, findMatches.length - 1);
-  // Consume a rail-chosen scroll target once the chat it belongs to is loaded.
-  // Runs every render: the target survives the renders in between (session
-  // switch, history reset) and is only cleared against the matching chat.
+  /** Render-pass budget shared by every message's mark pass. */
+  const findBudget = useMemo<MarkBudget>(() => ({ remaining: MAX_FIND_MARKS }), [findQuery, turns]);
+  const findCapped = findMatches.length > MAX_FIND_MARKS;
+  const visibleFindMatches = findCapped ? findMatches.slice(0, MAX_FIND_MARKS) : findMatches;
+  const clampedFindIndex = visibleFindMatches.length === 0 ? 0 : Math.min(findIndex, visibleFindMatches.length - 1);
+  // Consume a rail-chosen scroll target only against the history that is
+  // actually rendered for the target's chat. Runs every render: the target
+  // survives the renders in between (session switch, history reset) and is
+  // cleared once the authoritative history for that chat has arrived --
+  // applied if the row exists, dropped if it does not.
   useEffect(() => {
     if (!pendingMessageTarget || !historyLoaded) return;
-    if (pendingMessageTarget.profile !== profile) return;
-    if (pendingMessageTarget.sessionId !== (sessionId ?? null)) return;
-    const element = chatScrollRef.current?.querySelector(`[data-msg-seq="${pendingMessageTarget.seq}"]`);
-    if (!element) return;
+    const rendered = renderedHistoryRef.current;
+    if (!rendered || rendered.profile !== pendingMessageTarget.profile) return;
+    if (rendered.sessionId !== pendingMessageTarget.sessionId) return;
+    const element = chatScrollRef.current?.querySelector(`[data-msg-row="${pendingMessageTarget.rowId}"]`);
     setPendingMessageTarget(null);
-    element.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    if (element) {
+      targetAppliedRef.current = true;
+      element.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
   });
   // Style and scroll to the current find hit: the <mark> itself, not just its
   // message wrapper, so the second match inside one long message is visible.
   useEffect(() => {
-    if (!findOpen || findMatches.length === 0) return;
+    if (!findOpen || visibleFindMatches.length === 0) return;
     const marks = chatScrollRef.current?.querySelectorAll('mark.chat-find-mark');
     if (!marks || marks.length === 0) return;
     marks.forEach((mark, index) => mark.classList.toggle('chat-find-current', index === clampedFindIndex));
     const current = marks[Math.min(clampedFindIndex, marks.length - 1)];
     current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  }, [findOpen, clampedFindIndex, findMatches, turns]);
+  }, [findOpen, clampedFindIndex, visibleFindMatches, turns]);
   useEffect(() => { setNodeChoice(null); }, [profile, sessionId]);
   const skillBackend = activeSession?.backend ?? activeBackendId;
   const skillSessionId = sessionId && sessionId !== 'default' ? sessionId : undefined;
@@ -881,6 +945,8 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   // keeps it.
   useEffect(() => {
     setHistoryLoaded(false);
+    renderedHistoryRef.current = null;
+    targetAppliedRef.current = false;
     setTurns([]);
     setPendingRequest(null);
     setRemoteTurnBusy(false);
@@ -1102,6 +1168,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
       if (last.type === 'manager.chat.history' && last.requestId === historyRequestId.current) {
         const restored = last.turns.map(fromServerTurn);
         setTurns(restored);
+        renderedHistoryRef.current = { profile: last.profile, sessionId: 'sessionId' in last ? (last.sessionId ?? null) : null };
         setHistoryLoaded(true);
         // #1002: reconcile live tool cards against what the log durably
         // persisted. Cards whose toolCallId is back in the restored turns are
@@ -1345,8 +1412,9 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
 
   useEffect(() => {
     // Explicit navigation (a rail search hit) takes priority over the
-    // scroll-to-bottom that follows every transcript update.
-    if (pendingMessageTarget) return;
+    // scroll-to-bottom that follows every transcript update, through the
+    // render that applies and clears the target.
+    if (pendingMessageTarget || targetAppliedRef.current) return;
     scrollAnchorRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [turns, turnBusy, pendingMessageTarget]);
 
@@ -1958,7 +2026,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
             onSessionSelect={(selectedSession, focusMessage) => {
               setSessionId(selectedSession);
               setPendingMessageTarget(focusMessage
-                ? { profile, sessionId: selectedSession, seq: focusMessage.seq }
+                ? { profile, sessionId: selectedSession, rowId: focusMessage.rowId }
                 : null);
               setNavigationOpen(false);
             }}
@@ -2083,10 +2151,10 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
                 // Input-local handling only; no global shortcuts are bound.
                 if (event.key === 'Enter') {
                   event.preventDefault();
-                  if (findMatches.length === 0) return;
+                  if (visibleFindMatches.length === 0) return;
                   setFindIndex(event.shiftKey
-                    ? (clampedFindIndex - 1 + findMatches.length) % findMatches.length
-                    : (clampedFindIndex + 1) % findMatches.length);
+                    ? (clampedFindIndex - 1 + visibleFindMatches.length) % visibleFindMatches.length
+                    : (clampedFindIndex + 1) % visibleFindMatches.length);
                 } else if (event.key === 'Escape') {
                   event.preventDefault();
                   setFindOpen(false);
@@ -2098,13 +2166,13 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
               aria-label="Find in chat" placeholder="Find in chat"
               className="min-w-0 flex-1 rounded-md border border-subtle bg-raised px-2 py-1 text-sm text-primary placeholder:text-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent" />
             <span className="shrink-0 text-xs tabular-nums text-muted" role="status" aria-live="polite">
-              {findMatches.length === 0 ? (findQuery.trim() === '' ? '' : 'No matches') : `${clampedFindIndex + 1}/${findMatches.length}`}
+              {visibleFindMatches.length === 0 ? (findQuery.trim() === '' ? '' : 'No matches') : `${clampedFindIndex + 1}/${findCapped ? `${MAX_FIND_MARKS}+` : visibleFindMatches.length}`}
             </span>
-            <button type="button" aria-label="Previous match" disabled={findMatches.length === 0}
-              onClick={() => setFindIndex(findMatches.length === 0 ? 0 : (clampedFindIndex - 1 + findMatches.length) % findMatches.length)}
+            <button type="button" aria-label="Previous match" disabled={visibleFindMatches.length === 0}
+              onClick={() => setFindIndex(visibleFindMatches.length === 0 ? 0 : (clampedFindIndex - 1 + visibleFindMatches.length) % visibleFindMatches.length)}
               className="btn-secondary !px-1.5"><ChevronUp size={14} aria-hidden="true" /></button>
-            <button type="button" aria-label="Next match" disabled={findMatches.length === 0}
-              onClick={() => setFindIndex(findMatches.length === 0 ? 0 : (clampedFindIndex + 1) % findMatches.length)}
+            <button type="button" aria-label="Next match" disabled={visibleFindMatches.length === 0}
+              onClick={() => setFindIndex(visibleFindMatches.length === 0 ? 0 : (clampedFindIndex + 1) % visibleFindMatches.length)}
               className="btn-secondary !px-1.5"><ChevronDown size={14} aria-hidden="true" /></button>
             <button type="button" aria-label="Close find" onClick={() => { setFindOpen(false); setFindQuery(''); setFindIndex(0); findButtonRef.current?.focus(); }}
               className="btn-secondary !px-1.5"><X size={14} aria-hidden="true" /></button>
@@ -2141,11 +2209,11 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
             // The current find hit or a rail-chosen message inside a tool card
             // expands that card so the match is visible.
             const cardForcedOpen = turn.tool != null && (
-              (findOpen && findMatches.length > 0 && findMatches[clampedFindIndex]?.turnIndex === i)
-              || (pendingMessageTarget?.seq != null && turn.seq === pendingMessageTarget.seq)
+              (findOpen && visibleFindMatches.length > 0 && visibleFindMatches[clampedFindIndex]?.turnIndex === i)
+              || (pendingMessageTarget?.rowId != null && turn.rowId === pendingMessageTarget.rowId)
             );
             return (
-            <div key={i} data-msg-seq={turn.seq} className={`flex flex-col ${turn.role === 'user' ? 'items-end' : 'items-start'}`}>
+            <div key={i} data-msg-row={turn.rowId} className={`flex flex-col ${turn.role === 'user' ? 'items-end' : 'items-start'}`}>
               {turn.role === 'tool' && turn.tool ? (
                 <ToolCallCard tool={turn.tool} forceOpen={cardForcedOpen} highlight={findOpen ? findQuery : undefined} />
               ) : (
@@ -2160,7 +2228,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
                           : 'w-full text-primary'
                   }`}
                 >
-                  <MarkdownMessage text={turn.text} highlight={findOpen ? findQuery : undefined} />
+                  <MarkdownMessage text={turn.text} highlight={findOpen ? findQuery : undefined} budget={findBudget} />
                 </div>
               )}
               {turn.role === 'assistant' && (turn.backend || turn.nodeId) && (

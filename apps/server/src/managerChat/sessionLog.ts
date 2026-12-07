@@ -351,11 +351,11 @@ export function foldEvents(events: ChatSessionEvent[]): Omit<ChatSessionView, 'p
       case 'turn/end':
         if (openTurn === e.turn) {
           if ((e.reason.kind === 'interrupted' || e.reason.kind === 'cancelled') && partialText) {
-            turns.push({ role: 'assistant', text: partialText, timestamp: e.timestamp, seq: e.seq });
+            turns.push({ role: 'assistant', text: partialText, timestamp: e.timestamp, seq: e.seq, rowId: `seq:${e.seq}` });
             // A deliberate cancel is distinguishable from a crash repair:
             // mark it explicitly in the rendered transcript.
             if (e.reason.kind === 'cancelled') {
-              turns.push({ role: 'system', text: '[cancelled]', timestamp: e.timestamp, seq: e.seq });
+              turns.push({ role: 'system', text: '[cancelled]', timestamp: e.timestamp, seq: e.seq, rowId: `seq:${e.seq}#cancelled` });
             }
           }
           openTurn = null;
@@ -365,7 +365,7 @@ export function foldEvents(events: ChatSessionEvent[]): Omit<ChatSessionView, 'p
         break;
       case 'user/message':
         if (e.source === 'prompt' || e.source === 'steer') {
-          turns.push({ role: 'user', text: e.text, timestamp: e.timestamp, seq: e.seq });
+          turns.push({ role: 'user', text: e.text, timestamp: e.timestamp, seq: e.seq, rowId: `seq:${e.seq}` });
         }
         break;
       case 'assistant/chunk':
@@ -377,6 +377,7 @@ export function foldEvents(events: ChatSessionEvent[]): Omit<ChatSessionView, 'p
           text: e.text,
           timestamp: e.timestamp,
           seq: e.seq,
+          rowId: `seq:${e.seq}`,
           backend: e.backend,
           model: e.model,
           usage: e.usage, nodeId: e.nodeId, nodeName: e.nodeName
@@ -391,6 +392,7 @@ export function foldEvents(events: ChatSessionEvent[]): Omit<ChatSessionView, 'p
           text: e.summary ?? e.title,
           timestamp: e.timestamp,
           seq: e.seq,
+          rowId: `tool:${e.toolCallId}`,
           tool: {
             toolCallId: e.toolCallId,
             name: e.name,
@@ -410,7 +412,7 @@ export function foldEvents(events: ChatSessionEvent[]): Omit<ChatSessionView, 'p
         break;
       }
       case 'permission/request':
-        turns.push({ role: 'system', text: `[permission requested] ${e.title}`, timestamp: e.timestamp, seq: e.seq });
+        turns.push({ role: 'system', text: `[permission requested] ${e.title}`, timestamp: e.timestamp, seq: e.seq, rowId: `seq:${e.seq}` });
         permission = {
           turn: e.turn,
           permissionId: e.permissionId,
@@ -424,19 +426,20 @@ export function foldEvents(events: ChatSessionEvent[]): Omit<ChatSessionView, 'p
           role: 'system',
           text: permissionDecisionText(e),
           timestamp: e.timestamp,
-          seq: e.seq
+          seq: e.seq,
+          rowId: `seq:${e.seq}`
         });
         if (permission?.permissionId === e.permissionId) permission = null;
         break;
       case 'tool/result':
-        turns.push({ role: 'system', text: `[${e.name}] ${e.text}`, timestamp: e.timestamp, seq: e.seq });
+        turns.push({ role: 'system', text: `[${e.name}] ${e.text}`, timestamp: e.timestamp, seq: e.seq, rowId: `seq:${e.seq}` });
         break;
       case 'harness/error':
-        turns.push({ role: 'system', text: `[error] ${e.text}`, timestamp: e.timestamp, seq: e.seq });
+        turns.push({ role: 'system', text: `[error] ${e.text}`, timestamp: e.timestamp, seq: e.seq, rowId: `seq:${e.seq}` });
         break;
       case 'human/command':
         if (turns.at(-1)?.role !== 'assistant' || turns.at(-1)?.text !== e.result) {
-          turns.push({ role: 'system', text: `/${e.command} ${e.result}`.trim(), timestamp: e.timestamp, seq: e.seq });
+          turns.push({ role: 'system', text: `/${e.command} ${e.result}`.trim(), timestamp: e.timestamp, seq: e.seq, rowId: `seq:${e.seq}` });
         }
         break;
       case 'handoff':
@@ -444,7 +447,8 @@ export function foldEvents(events: ChatSessionEvent[]): Omit<ChatSessionView, 'p
           role: 'system',
           text: `[handoff: ${e.from} → ${e.to}] ${e.reason}`,
           timestamp: e.timestamp,
-          seq: e.seq
+          seq: e.seq,
+          rowId: `seq:${e.seq}`
         });
         break;
       case 'skills/applied':
@@ -452,14 +456,15 @@ export function foldEvents(events: ChatSessionEvent[]): Omit<ChatSessionView, 'p
           role: 'system',
           text: `[skills · ${e.backend} · ${e.source}] ${e.skills.length > 0 ? e.skills.map((skill) => `${skill.id}@${skill.version}`).join(', ') : 'none'}`,
           timestamp: e.timestamp,
-          seq: e.seq
+          seq: e.seq,
+          rowId: `seq:${e.seq}`
         });
         break;
       case 'compaction/start':
       case 'compaction/end':
         break;
       case 'compaction/summary':
-        turns.push({ role: 'system', text: `Compacted: ${e.summary}`, timestamp: e.timestamp, seq: e.seq });
+        turns.push({ role: 'system', text: `Compacted: ${e.summary}`, timestamp: e.timestamp, seq: e.seq, rowId: `seq:${e.seq}` });
         break;
     }
   }

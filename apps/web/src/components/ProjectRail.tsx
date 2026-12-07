@@ -34,8 +34,8 @@ export function ProjectRail({
   selectedSessionId: string | null;
   onSelect: (profile: string | null, nodeId?: string) => void;
   /** Open a chat; `focusMessage` scrolls the conversation to that transcript
-   * message, identified by its stable log position (seq). */
-  onSessionSelect: (sessionId: string | null, focusMessage?: { seq: number; index: number }) => void;
+   * row, identified by its stable rowId. */
+  onSessionSelect: (sessionId: string | null, focusMessage?: { rowId: string; index: number }) => void;
   sessionsError: boolean;
   onRetrySessions: () => void;
   onProjectAdded: (profile: ProjectSummary) => void;
@@ -93,7 +93,12 @@ export function ProjectRail({
       gahApi.searchChats(trimmed, { profile: currentProfile, includeArchived: true, signal: controller.signal })
         .then((response) => {
           if (messageSearchRef.current !== requestId || controller.signal.aborted) return;
-          setMessageResults(response);
+          // Reject before rendering: only results for the profile and query
+          // this effect was started with may be displayed or clicked.
+          const matching = response.results.filter((result) => result.profile === currentProfile);
+          setMessageResults(response.query === trimmed && response.results.length === matching.length
+            ? response
+            : { ...response, results: matching });
           setMessageSearchError(false);
         })
         .catch(() => {
@@ -109,7 +114,7 @@ export function ProjectRail({
     // id under a profile it was not returned for.
     if (result.profile !== currentProfile) return;
     // The default conversation has no session id in the rail.
-    onSessionSelect(result.sessionId === 'default' ? null : result.sessionId, match ? { seq: match.seq, index: match.index } : undefined);
+    onSessionSelect(result.sessionId === 'default' ? null : result.sessionId, match ? { rowId: match.rowId, index: match.index } : undefined);
   };
 
   const pendingAction = useUiStore((state) => state.pendingAction);

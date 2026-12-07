@@ -12,16 +12,19 @@
  * the data to keep in sync.
  *
  * Cost controls, because a rare query otherwise reads the whole store on the
- * request's event loop:
- * - each log's raw text is pre-filtered with a case-insensitive regex before
- *   any JSON parsing or folding happens, so non-matching logs are skipped
- *   after one cheap native scan;
- * - a matching log is parsed in bounded line chunks, yielding to the event
- *   loop between chunks (and between sessions), so even one huge log never
- *   stalls the server in a single piece;
- * - hits are capped while collecting, not after building a full hit list;
- * - the caller can abort the scan (AbortSignal); the HTTP route aborts on
- *   request close and keeps at most one scan in flight.
+ * request's event loop. Note there is deliberately NO raw-text pre-filter:
+ * JSON escaping, quotes and chunk boundaries make the raw bytes differ from
+ * the decoded text, so a raw gate silently drops real matches. Instead:
+ * - file reads take the request's AbortSignal and are checked after each
+ *   awaited read;
+ * - each log is parsed in slices bounded by ELAPSED TIME (not just line
+ *   count), yielding to the event loop between slices, so even one huge log
+ *   never stalls the server in a single piece;
+ * - a single line larger than MAX_LINE_BYTES is skipped and reported in the
+ *   response instead of being parsed in one piece;
+ * - the match pass is likewise time-bounded and capped while collecting;
+ * - the HTTP route rate-limits and aborts the scan when its own request
+ *   closes. Independent clients never cancel each other.
  */
 
 import { readdirSync } from 'node:fs';
@@ -44,8 +47,10 @@ export const MAX_CHAT_SEARCH_QUERY_LENGTH = 200;
 export const MAX_CHAT_SEARCH_RESULTS = 25;
 /** Maximum matching messages reported per chat (one hit per message). */
 export const MAX_CHAT_SEARCH_MATCHES_PER_CHAT = 20;
-/** Lines parsed per chunk before yielding to the event loop. */
-const PARSE_CHUNK_LINES = 2_000;
+/** A single log line larger than this is skipped and counted, not parsed. */
+export const MAX_LOG_LINE_BYTES = 1_000_000;
+/** Work slices yield to the event loop after this much elapsed time. */
+const SLICE_BUDGET_MS = 8;
 /** Also yield between sessions after this many logs. */
 const YIELD_EVERY_SESSIONS = 4;
 
@@ -70,7 +75,7 @@ export interface ChatSearchOptions {
   includeArchived?: boolean;
   /** Override the state directory (tests). */
   stateDir?: string;
-  /** Aborts the scan between parse chunks and sessions. */
+  /** Aborts the scan between work slices and after awaited reads. */
   signal?: AbortSignal;
 }
 
@@ -80,19 +85,6 @@ function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) throw new ChatSearchAbortedError();
 }
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-/** Cheap pre-filter regexes (NFC and NFD needle forms) tested against the raw
- * log text: a log that cannot contain the needle is never parsed or folded. */
-function prefilterPatterns(needle: string): RegExp[] {
-  return [
-    new RegExp(escapeRegExp(needle.normalize('NFC')), 'iu'),
-    new RegExp(escapeRegExp(needle.normalize('NFD')), 'iu')
-  ];
-}
-
 /** The text a transcript turn contributes to search: what the view renders. */
 function turnSearchText(turn: ChatTranscriptTurn): string {
   // Tool cards always show their title (the summary only when expanded), so
@@ -100,29 +92,44 @@ function turnSearchText(turn: ChatTranscriptTurn): string {
   return turn.role === 'tool' && turn.tool ? (turn.tool.title ?? '') : searchableMessageText(turn.text);
 }
 
-/** Read one log's raw text (undefined when missing). */
-async function readLogText(path: string): Promise<string | undefined> {
+/** Read one log's raw text (undefined when missing). The read itself is
+ * abortable via the request signal. */
+async function readLogText(path: string, signal?: AbortSignal): Promise<string | undefined> {
   try {
-    return await readFile(path, 'utf8');
+    return await readFile(path, { encoding: 'utf8', signal });
   } catch (error) {
+    if (signal?.aborted) throw new ChatSearchAbortedError();
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw error;
   }
 }
 
-/** Parse a log's raw text in bounded chunks, yielding inside large logs. */
-async function parseLogChunked(text: string, signal?: AbortSignal): Promise<ChatSessionEvent[]> {
+/** Parse a log's raw text in time-bounded slices, yielding inside large logs.
+ * Oversized single lines are skipped and counted. */
+async function parseLogSliced(text: string, signal: AbortSignal | undefined): Promise<{ events: ChatSessionEvent[]; skippedLines: number }> {
   const events: ChatSessionEvent[] = [];
+  let skippedLines = 0;
   const lines = text.split('\n');
-  for (let start = 0; start < lines.length; start += PARSE_CHUNK_LINES) {
-    throwIfAborted(signal);
-    for (const line of lines.slice(start, start + PARSE_CHUNK_LINES)) {
+  let sliceStart = Date.now();
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (line.length > MAX_LOG_LINE_BYTES) {
+      skippedLines += 1;
+    } else {
       const event = parseLogLine(line);
       if (event) events.push(event);
     }
-    if (start + PARSE_CHUNK_LINES < lines.length) await yieldToEventLoop();
+    // Bound each slice by elapsed time, not only by count.
+    if ((i & 0xff) === 0xff) {
+      throwIfAborted(signal);
+      if (Date.now() - sliceStart >= SLICE_BUDGET_MS) {
+        await yieldToEventLoop();
+        sliceStart = Date.now();
+      }
+    }
   }
-  return events;
+  throwIfAborted(signal);
+  return { events, skippedLines };
 }
 
 /** Profiles to scan: the requested one, or every project-* dir in the state
@@ -160,8 +167,6 @@ export async function searchChatMessages(query: string, opts: ChatSearchOptions 
     ? { stateDir: opts.stateDir }
     : (chatSessionStoreOptions.stateDir ? { stateDir: chatSessionStoreOptions.stateDir } : undefined);
 
-  const prefilter = prefilterPatterns(needle);
-
   // Candidates: indexed sessions (archived filtered unless asked) plus each
   // project's default conversation log, sorted by last activity.
   interface Candidate {
@@ -186,6 +191,7 @@ export async function searchChatMessages(query: string, opts: ChatSearchOptions 
 
   const results: ChatSearchResult[] = [];
   let truncated = false;
+  let skippedLines = 0;
   let sinceYield = 0;
 
   for (const candidate of candidates) {
@@ -195,14 +201,13 @@ export async function searchChatMessages(query: string, opts: ChatSearchOptions 
       break;
     }
     const path = chatLogPath(candidate.profile, { ...storeOpts, sessionId: candidate.sessionId });
-    const raw = await readLogText(path);
+    const raw = await readLogText(path, signal);
     if (raw === undefined || raw === '') continue;
-    // Pre-filter on the raw text: most logs never reach JSON parsing/folding.
-    if (!prefilter.some((pattern) => pattern.test(raw))) continue;
 
-    const events = await parseLogChunked(raw, signal);
-    if (events.length === 0) continue;
-    const folded = foldEvents(events);
+    const parsed = await parseLogSliced(raw, signal);
+    skippedLines += parsed.skippedLines;
+    if (parsed.events.length === 0) continue;
+    const folded = foldEvents(parsed.events);
     const turns = folded.turns;
     // Parity with the repaired view: an open (interrupted) turn's saved
     // chunks render as a trailing assistant message once history repairs it.
@@ -210,21 +215,29 @@ export async function searchChatMessages(query: string, opts: ChatSearchOptions 
       turns.push({
         role: 'assistant',
         text: folded.streaming.partialText,
-        timestamp: events.at(-1)?.timestamp ?? 0,
-        seq: folded.cursor + 1
+        timestamp: parsed.events.at(-1)?.timestamp ?? 0,
+        seq: folded.cursor + 1,
+        rowId: `seq:${folded.cursor + 1}`
       });
     }
 
     const matches: ChatSearchMatch[] = [];
+    let sliceStart = Date.now();
     for (const [index, turn] of turns.entries()) {
-      throwIfAborted(signal);
       if (matches.length >= MAX_CHAT_SEARCH_MATCHES_PER_CHAT) break;
+      if ((index & 0x7f) === 0x7f) {
+        throwIfAborted(signal);
+        if (Date.now() - sliceStart >= SLICE_BUDGET_MS) {
+          await yieldToEventLoop();
+          sliceStart = Date.now();
+        }
+      }
       const searchText = turnSearchText(turn);
       // One hit per message (the first), capped while collecting.
       const [hit] = findTextMatches(searchText, needle, 1);
       if (hit) {
         matches.push({
-          seq: turn.seq ?? 0,
+          rowId: turn.rowId ?? `seq:${turn.seq ?? index}`,
           index,
           snippet: snippetAround(searchText, hit.index, hit.text.length)
         });
@@ -247,5 +260,5 @@ export async function searchChatMessages(query: string, opts: ChatSearchOptions 
     }
   }
 
-  return { query: needle, results, truncated };
+  return { query: needle, results, truncated, skippedLines };
 }

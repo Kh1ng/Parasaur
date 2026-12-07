@@ -95,8 +95,8 @@ const searchFixture = {
     branch: 'gah/chat/deploy',
     outcome: 'live',
     matches: [
-      { seq: 7, index: 2, snippet: '…rotate the deploy key now, then redeploy…' },
-      { seq: 9, index: 4, snippet: '…the deploy key was rotated…' }
+      { rowId: 'seq:7', index: 2, snippet: '…rotate the deploy key now, then redeploy…' },
+      { rowId: 'seq:9', index: 4, snippet: '…the deploy key was rotated…' }
     ]
   }]
 };
@@ -108,7 +108,7 @@ test('rail search shows message matches grouped by chat and opens at the message
     searched = new URL(route.request().url()).searchParams.get('q') ?? '';
     return route.fulfill({ json: searchFixture });
   });
-  const opened: Array<[string | null, { seq: number; index: number } | undefined]> = [];
+  const opened: Array<[string | null, { rowId: string; index: number } | undefined]> = [];
   const component = await mount(<ProjectRail profiles={[local]} currentProfile="repo" sessions={chatSessions} selectedSessionId={null}
     onSelect={() => {}} onSessionSelect={(id, focus) => { opened.push([id, focus]); }}
     sessionsError={false} onRetrySessions={() => {}} onProjectAdded={() => {}} />);
@@ -120,9 +120,9 @@ test('rail search shows message matches grouped by chat and opens at the message
   // The matched text is highlighted inside the snippet.
   await expect(matches.locator('mark').first()).toHaveText('deploy key');
   expect(searched).toBe('deploy key');
-  // Choosing a match opens that chat with the message target (stable seq).
+  // Choosing a match opens that chat with the message target (stable rowId).
   await matches.getByRole('button', { name: /rotate the deploy key now/ }).click();
-  expect(opened).toEqual([['s1', { seq: 7, index: 2 }]]);
+  expect(opened).toEqual([['s1', { rowId: 'seq:7', index: 2 }]]);
   // The chat header row opens the chat without a message target.
   await matches.getByRole('button', { name: /Deploy key chat/ }).click();
   expect(opened.at(-1)).toEqual(['s1', undefined]);

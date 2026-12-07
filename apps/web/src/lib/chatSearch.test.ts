@@ -36,6 +36,20 @@ describe('chat search snippet/highlight helper', () => {
     expect(findTextMatches('café', 'cafe\u0301')).toEqual([{ index: 0, text: 'café' }]);
   });
 
+  test('matches map back to whole grapheme clusters (multi-mark and Hangul)', () => {
+    // Multi combining marks: ệ = e + dot below + circumflex (canonically ordered).
+    expect(findTextMatches('\u1ec7 x', 'e\u0323\u0302')).toEqual([{ index: 0, text: '\u1ec7' }]);
+    expect(findTextMatches('e\u0323\u0302 x', '\u1ec7')).toEqual([{ index: 0, text: 'e\u0323\u0302' }]);
+    // Decomposed Hangul jamo match the composed syllable and vice versa.
+    expect(findTextMatches('\uac00', '\u1100\u1161')).toEqual([{ index: 0, text: '\uac00' }]);
+    expect(findTextMatches('\u1100\u1161', '\uac00')).toEqual([{ index: 0, text: '\u1100\u1161' }]);
+    // The highlight slices whole source clusters too.
+    expect(highlightParts('\u1ec7 here', 'e\u0323\u0302')).toEqual([
+      { text: '\u1ec7', match: true },
+      { text: ' here', match: false }
+    ]);
+  });
+
   test('maxMatches caps hit collection while scanning', () => {
     expect(findTextMatches('aaaa', 'a', 2)).toEqual([
       { index: 0, text: 'a' },
@@ -62,9 +76,29 @@ describe('chat search snippet/highlight helper', () => {
     expect(highlightParts('no hits', 'zzz')).toEqual([{ text: 'no hits', match: false }]);
   });
 
-  test('searchableMessageText drops markdown link destinations the view does not display', () => {
+  test('searchableMessageText drops markdown the view does not display', () => {
     expect(searchableMessageText('see [the docs](https://example.test/hidden) for the plan'))
       .toBe('see the docs for the plan');
+    // Reference-style link: the label renders, the destination and the
+    // definition line do not.
+    expect(searchableMessageText('see [the docs][d] now\n\n[d]: https://example.test/hidden "Docs"'))
+      .toBe('see the docs now\n');
+    expect(findTextMatches(searchableMessageText('see [the docs][d] now\n\n[d]: https://example.test/hidden-destination "Docs"'), 'hidden-destination'))
+      .toEqual([]);
+    expect(findTextMatches(searchableMessageText('see [the docs][d] now\n\n[d]: https://example.test/x "Docs"'), 'the docs'))
+      .toEqual([{ index: 4, text: 'the docs' }]);
+    // HTML entities decode to the rendered character: '&amp;' renders as '&'.
+    expect(searchableMessageText('fish &amp; chips &#9731;')).toBe('fish & chips ☃');
+    expect(findTextMatches(searchableMessageText('a &amp; b'), 'amp')).toEqual([]);
+    expect(findTextMatches(searchableMessageText('a &amp; b'), '&')).toEqual([{ index: 2, text: '&' }]);
+    // Emphasis markers are markup: a phrase spanning them stays searchable,
+    // and snake_case underscores are content, not markup.
+    expect(searchableMessageText('**bold** plain')).toBe('bold plain');
+    expect(findTextMatches(searchableMessageText('**bold** plain'), 'bold plain')).toEqual([{ index: 0, text: 'bold plain' }]);
+    expect(searchableMessageText('a *b* c _d_ e ~~f~~ g')).toBe('a b c d e f g');
+    expect(searchableMessageText('foo_bar_baz stays')).toBe('foo_bar_baz stays');
+    // Code fence lines (with their info string) do not render.
+    expect(searchableMessageText('```js\nconst x = 1;\n```')).toBe('\nconst x = 1;\n');
     expect(searchableMessageText('plain message')).toBe('plain message');
   });
 });

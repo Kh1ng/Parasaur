@@ -280,10 +280,14 @@ export interface ChatTranscriptTurn {
   role: 'user' | 'assistant' | 'system' | 'tool';
   text: string;
   timestamp: number;
-  /** Log position (event seq) of the event that produced this turn. Stable
-   * across compaction and new messages, so search results and scroll targets
-   * can point at a message by seq instead of a shifting array index. */
+  /** Log position (event seq) of the event that produced this turn. */
   seq?: number;
+  /** Stable identity of this rendered row, shared with search results and
+   * scroll targets: `seq:<n>` for event rows, `tool:<toolCallId>` for tool
+   * cards (kept across status updates), with a suffix for extra rows folded
+   * from one event (e.g. the `[cancelled]` marker). Survives compaction and
+   * new messages, unlike the array index. */
+  rowId?: string;
   nodeId?: string;
   nodeName?: string;
   /** Present on assistant turns: which backend + model produced this reply. */
@@ -390,9 +394,9 @@ export interface ChatSessionProjectGroup {
 
 /** One message-text hit in a chat search (GET /api/manager-chat/search). */
 export interface ChatSearchMatch {
-  /** Log position (event seq) of the message this hit belongs to -- the
-   * stable identity the client scrolls to. */
-  seq: number;
+  /** Stable identity of the transcript row this hit belongs to -- the same
+   * `rowId` the rendered message carries, so the client can scroll to it. */
+  rowId: string;
   /** Position of the message in the chat's rendered transcript (0-based). */
   index: number;
   /** Short context window around this hit, trimmed with ellipses. */
@@ -416,6 +420,9 @@ export interface ChatSearchResponse {
   results: ChatSearchResult[];
   /** True when the result caps stopped the scan before every chat was read. */
   truncated: boolean;
+  /** Log lines skipped because a single line exceeded the parse budget
+   * (they are reported, never parsed in one piece). */
+  skippedLines?: number;
 }
 
 export interface ChatSessionStorage {

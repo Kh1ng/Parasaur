@@ -543,10 +543,23 @@ function freshConversation(profile: string, sessionId: string | null): Conversat
   // rail search and find bar have real hits to land on.
   if (profile === 'fixture' && sessionId === 'mock-session-1') {
     conversation.turns.push(
-      { role: 'user', text: 'Where did we leave the zebra migration notes?', timestamp: FIXED_NOW, seq: 1 } satisfies ChatTranscriptTurn,
-      { role: 'assistant', text: 'The migration notes are in docs/zebra.md — see the checklist there.', backend: 'codex', model: 'gpt-5.3-codex', usage: null, timestamp: FIXED_NOW + 1, seq: 2 } satisfies ChatTranscriptTurn
+      { role: 'user', text: 'Where did we leave the zebra migration notes?', timestamp: FIXED_NOW, seq: 1, rowId: 'seq:1' } satisfies ChatTranscriptTurn,
+      { role: 'assistant', text: 'The migration notes are in docs/zebra.md — see the checklist there.', backend: 'codex', model: 'gpt-5.3-codex', usage: null, timestamp: FIXED_NOW + 1, seq: 2, rowId: 'seq:2' } satisfies ChatTranscriptTurn
     );
-    conversation.cursor = 2;
+    // Filler history after the target so it starts off screen in a long chat.
+    for (let i = 3; i <= 45; i += 1) {
+      conversation.turns.push({
+        role: i % 2 === 1 ? 'user' : 'assistant',
+        text: `Filler exchange ${i} about routine project work, nothing to see here.`,
+        backend: i % 2 === 0 ? 'codex' : undefined,
+        model: i % 2 === 0 ? 'gpt-5.3-codex' : null,
+        usage: null,
+        timestamp: FIXED_NOW + i,
+        seq: i,
+        rowId: `seq:${i}`
+      } satisfies ChatTranscriptTurn);
+    }
+    conversation.cursor = 45;
   }
   return conversation;
 }
@@ -1127,7 +1140,10 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
           ...(message.sessionId ? { sessionId: message.sessionId } : {}),
           // Turns carry their stable log position (seq) so search-result
           // targets can scroll to a message by id, not array index.
-          turns: conversation.turns.map((turn, index) => ({ ...turn, seq: turn.seq ?? index + 1 })),
+          turns: conversation.turns.map((turn, index) => {
+            const seq = turn.seq ?? index + 1;
+            return { ...turn, seq, rowId: turn.rowId ?? `seq:${seq}` };
+          }),
           cursor: conversation.cursor,
           streaming: conversation.streaming,
           permission: conversation.permission
@@ -2286,9 +2302,10 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
       conversation.turns.forEach((turn, index) => {
         if (matches.length >= 20) return;
         const seq = turn.seq ?? index + 1;
+        const rowId = turn.rowId ?? `seq:${seq}`;
         const text = turn.role === 'tool' && turn.tool ? (turn.tool.title ?? '') : searchableMessageText(turn.text);
         const [hit] = findTextMatches(text, needle, 1);
-        if (hit) matches.push({ seq, index, snippet: snippetAround(text, hit.index, hit.text.length) });
+        if (hit) matches.push({ rowId, index, snippet: snippetAround(text, hit.index, hit.text.length) });
       });
       if (matches.length === 0) continue;
       results.push({

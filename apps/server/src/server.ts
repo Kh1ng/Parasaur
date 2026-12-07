@@ -2393,9 +2393,10 @@ export function createServer(
   // Same surface as the other chat routes: authenticated above, and the
   // worker route guard answers 409 on execution workers like chat listing.
   // Archived chats only match when explicitly asked for. The scan is
-  // rate-limited and single-flight (one scan at a time; a newer request
-  // aborts the one in flight, and a closed request aborts its own scan), and
-  // the query/result caps inside searchChatMessages bound each scan.
+  // rate-limited, and each request's scan stops when that request closes --
+  // independent clients never cancel each other (the rail already aborts its
+  // own superseded request). The query/result caps inside searchChatMessages
+  // bound each scan.
   const searchLimiter = rateLimit({
     windowMs: 60_000,
     limit: 20,
@@ -2403,7 +2404,6 @@ export function createServer(
     legacyHeaders: false,
     message: { error: 'rate_limited', message: 'Too many searches. Retry in a minute.' }
   });
-  let activeChatScan: AbortController | null = null;
   app.get('/api/manager-chat/search', searchLimiter, async (req, res) => {
     const rawQuery = req.query.q;
     if (typeof rawQuery !== 'string' || rawQuery.trim() === '') {
@@ -2431,24 +2431,14 @@ export function createServer(
     let clientGone = false;
     const onClose = () => { clientGone = true; controller.abort(); };
     req.on('close', onClose);
-    // One scan at a time: a new request supersedes the one in flight.
-    const previous = activeChatScan;
-    activeChatScan = controller;
-    previous?.abort();
     try {
       res.json(await searchChatMessages(rawQuery, { profile, includeArchived, signal: controller.signal }));
     } catch (error) {
       if (clientGone || res.writableEnded) return; // the caller disconnected mid-scan
-      if (controller.signal.aborted) {
-        // Superseded by a newer search on an open connection: answer it.
-        res.status(503).json({ error: 'search_superseded', message: 'Superseded by a newer search.' });
-        return;
-      }
       // Stable error code, no internals: messages can embed filesystem paths.
       res.status(502).json({ error: 'search_failed', message: 'Failed to search chat history' });
     } finally {
       req.off('close', onClose);
-      if (activeChatScan === controller) activeChatScan = null;
     }
   });
 

@@ -49,7 +49,7 @@ test('append + fold produces the derived transcript with attribution', () => {
     const view = foldSession('gah', { stateDir: dir });
     assert.equal(view.cursor, 4);
     assert.equal(view.turns.length, 2);
-    assert.deepEqual(view.turns[0], { role: 'user', text: 'hello', timestamp: 2001, seq: 2 });
+    assert.deepEqual(view.turns[0], { role: 'user', text: 'hello', timestamp: 2001, seq: 2, rowId: 'seq:2' });
     assert.equal(view.turns[1].role, 'assistant');
     assert.equal(view.turns[1].text, 'hi there');
     assert.equal(view.turns[1].backend, 'hermes');
