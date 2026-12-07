@@ -3,8 +3,6 @@ import ReactDOM from 'react-dom/client';
 import { App } from './App.js';
 import { takeStandaloneEmbedContext } from './lib/embed.js';
 import { WebSocketProvider } from './ws/WebSocketContext.js';
-import { useUiStore } from './store/uiStore.js';
-import { applyThemeSelection } from './lib/themes.js';
 import { withBasePath } from './lib/basePath.js';
 import { installStaleBuildReload } from './lib/staleBuild.js';
 import './index.css';
@@ -15,9 +13,9 @@ const EmbedApp = lazy(() => import('./pages/EmbedPage.js').then((module) => ({ d
 
 installStaleBuildReload();
 
-// Apply the persisted/default theme (built-in or custom) before first paint.
-const { theme, customThemes } = useUiStore.getState();
-applyThemeSelection(theme, customThemes);
+// The persisted/default theme (built-in or custom) is applied before first
+// paint: the uiStore module applies it as soon as it loads, which the App
+// import above triggers.
 
 // The GitLab panel's chrome-less route (#1593): `${basePath}/embed`. Every
 // other path is the dashboard shell; a standalone link (`/?gitlab=…`) opens

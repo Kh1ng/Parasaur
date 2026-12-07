@@ -1,7 +1,8 @@
 import {
-  AA_CONTRAST_MIN, contrastRatio, contrastWarnings, exportThemeFile, fallbackTheme, importThemeFile, importVscodeTheme,
-  MAX_CUSTOM_THEMES, MAX_IMPORT_BYTES, MAX_NAME_LENGTH, MAX_STORED_BYTES, parseColor, parseJsonc, readCustomThemes,
-  relativeLuminance, sanitizeTheme, textOnPageContrast, tokenColor, uniqueThemeId, writeCustomThemes, type ImportResult,
+  AA_CONTRAST_MIN, CONTRAST_FLOOR, contrastFloorViolations, contrastRatio, contrastWarnings, exportThemeFile,
+  fallbackTheme, importThemeFile, importVscodeTheme, MAX_CUSTOM_THEMES, MAX_IMPORT_BYTES, MAX_NAME_LENGTH,
+  MAX_STORED_BYTES, parseColor, parseJsonc, readCustomThemes, relativeLuminance, sanitizeTheme, textOnPageContrast,
+  tokenColor, uniqueThemeId, writeCustomThemes, type ImportResult,
 } from './customThemes.js';
 import { BUILTIN_TOKENS, toTriplet, tripletToHex, type CustomTheme, type ThemeToken } from './themes.js';
 
@@ -48,6 +49,8 @@ describe('parseColor', () => {
     ['RGB(13, 13, 13)', { r: 13, g: 13, b: 13, a: 1 }],
     ['rgb( 29  32 33 )', { r: 29, g: 32, b: 33, a: 1 }],
     ['rgba(13, 13, 13, 0.5)', { r: 13, g: 13, b: 13, a: 0.5 }],
+    ['rgba(0, 0, 0, .5)', { r: 0, g: 0, b: 0, a: 0.5 }],
+    ['rgb(0 0 0 / .5)', { r: 0, g: 0, b: 0, a: 0.5 }],
     ['rgba(13,13,13,1)', { r: 13, g: 13, b: 13, a: 1 }],
     ['rgba(1, 2, 3, 1.0)', { r: 1, g: 2, b: 3, a: 1 }],
     ['rgb(1 2 3 / 0.5)', { r: 1, g: 2, b: 3, a: 0.5 }],
@@ -396,6 +399,22 @@ describe('contrast', () => {
     expect(contrastWarnings(blackOnBlack.tokens)).toEqual([expect.stringContaining('Text on buttons')]);
     // A healthy theme warns about nothing.
     expect(contrastWarnings(BUILTIN_TOKENS.gruvbox)).toEqual([]);
+  });
+
+  test('a theme below the readability floor is refused, with a reason per pair', () => {
+    expect(CONTRAST_FLOOR).toBe(3);
+    expect(contrastFloorViolations(BUILTIN_TOKENS.gruvbox)).toEqual([]);
+    // White on white fails all three pairs the selection checks.
+    const whiteout = validTheme({ tokens: { ...BUILTIN_TOKENS.dark, 'surface-page': '255 255 255', 'surface-card': '255 255 255', 'accent-fill': '255 255 255' } });
+    const violations = contrastFloorViolations(whiteout.tokens);
+    expect(violations).toHaveLength(3);
+    expect(violations[0]).toContain('Primary text on the page');
+    expect(violations[0]).toContain('3:1');
+    expect(violations[2]).toContain('Text on buttons');
+    // Between the floor and AA the theme applies (it only warns).
+    const mid = validTheme({ tokens: { ...BUILTIN_TOKENS.dark, 'surface-page': '130 130 130' } });
+    expect(contrastFloorViolations(mid.tokens)).toEqual([]);
+    expect(contrastWarnings(mid.tokens).length).toBeGreaterThan(0);
   });
 });
 

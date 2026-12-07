@@ -37,11 +37,9 @@ test.each(THEMES.map((theme) => [theme.id, theme] as const))('%s declares every 
 });
 
 // Custom themes duplicate and fall back to BUILTIN_TOKENS, so the table and
-// index.css must agree exactly.
-test.each(THEMES.map((theme) => [theme.id, theme] as const))('%s token table matches index.css', (id) => {
+// index.css must agree exactly — same token set, no extras in either place.
+test.each(THEMES.map((theme) => [theme.id, theme] as const))('%s token table matches index.css exactly', (id) => {
   const declared = tokens(themeBlock(id)!);
-  for (const [token, value] of Object.entries(BUILTIN_TOKENS[id])) {
-    expect(declared.get(`--${token}`)).toEqual(value);
-  }
-  expect(Object.keys(BUILTIN_TOKENS[id])).toHaveLength(darkTokens.length);
+  const expected = new Map(Object.entries(BUILTIN_TOKENS[id]).map(([token, value]) => [`--${token}`, value] as const));
+  expect(declared).toEqual(expected);
 });

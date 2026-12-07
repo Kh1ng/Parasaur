@@ -25,7 +25,8 @@ export interface ParsedColor extends Rgb {
   a: number;
 }
 
-const ALPHA = String.raw`(?:0(?:\.\d+)?|1(?:\.0+)?)`;
+/** A leading dot is valid and common in theme files: rgba(0, 0, 0, .5). */
+const ALPHA = String.raw`(?:0(?:\.\d+)?|1(?:\.0+)?|\.\d+)`;
 const CHANNEL = String.raw`\d{1,3}`;
 const HUE = String.raw`\d{1,3}(?:\.\d+)?`;
 
@@ -436,26 +437,41 @@ export function contrastRatio(foreground: Rgb, background: Rgb): number {
   return (Math.max(light, dark) + 0.05) / (Math.min(light, dark) + 0.05);
 }
 
-/** The pairs the editor warns about: text on the page and on cards, and the
- * text on filled buttons. Values are the stored triplets, so translucent
- * imports warn on the colour the browser will actually render. */
-export function contrastWarnings(tokens: Record<ThemeToken, string>): string[] {
-  const checks: readonly (readonly [string, ThemeToken, ThemeToken])[] = [
-    ['Primary text on the page', 'ink-primary', 'surface-page'],
-    ['Primary text on cards', 'ink-primary', 'surface-card'],
-    ['Text on buttons', 'on-fill', 'accent-fill'],
-  ];
-  const failures: string[] = [];
-  for (const [name, foreground, background] of checks) {
+/** The text pairs readability is judged on, and the tokens behind them. */
+const CONTRAST_PAIRS: readonly (readonly [string, ThemeToken, ThemeToken])[] = [
+  ['Primary text on the page', 'ink-primary', 'surface-page'],
+  ['Primary text on cards', 'ink-primary', 'surface-card'],
+  ['Text on buttons', 'on-fill', 'accent-fill'],
+];
+
+function pairRatios(tokens: Record<ThemeToken, string>): { name: string; ratio: number }[] {
+  const ratios: { name: string; ratio: number }[] = [];
+  for (const [name, foreground, background] of CONTRAST_PAIRS) {
     const front = parseTriplet(tokens[foreground]);
     const back = parseTriplet(tokens[background]);
-    if (!front || !back) continue;
-    const ratio = contrastRatio(front, back);
-    if (ratio < AA_CONTRAST_MIN) {
-      failures.push(`${name} is ${ratio.toFixed(2)}:1, below the ${AA_CONTRAST_MIN}:1 WCAG AA minimum.`);
-    }
+    if (front && back) ratios.push({ name, ratio: contrastRatio(front, back) });
   }
-  return failures;
+  return ratios;
+}
+
+/** Warnings for the editor: text pairs below the WCAG AA 4.5:1 minimum.
+ * Values are the stored triplets, so translucent imports warn on the colour
+ * the browser will actually render. */
+export function contrastWarnings(tokens: Record<ThemeToken, string>): string[] {
+  return pairRatios(tokens)
+    .filter((pair) => pair.ratio < AA_CONTRAST_MIN)
+    .map((pair) => `${pair.name} is ${pair.ratio.toFixed(2)}:1, below the ${AA_CONTRAST_MIN}:1 WCAG AA minimum.`);
+}
+
+/** Below this ratio a theme is refused outright (selection, not a warning):
+ * nobody can select a theme that hides the app's text. */
+export const CONTRAST_FLOOR = 3;
+
+/** The pairs a selection is refused on, with the reason per pair. */
+export function contrastFloorViolations(tokens: Record<ThemeToken, string>): string[] {
+  return pairRatios(tokens)
+    .filter((pair) => pair.ratio < CONTRAST_FLOOR)
+    .map((pair) => `${pair.name} is ${pair.ratio.toFixed(2)}:1, below the ${CONTRAST_FLOOR}:1 readability minimum.`);
 }
 
 /** The ratio of primary text on the page surface. */

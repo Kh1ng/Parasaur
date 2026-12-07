@@ -6,15 +6,16 @@
  * and provider data follow the same profile as the REST-backed pages.
  *
  * Local storage is an unreliable dependency: the getter can throw (blocked
- * storage), the setter can throw (quota full), and none of it may agree with
- * what the store holds. Every access goes through a guard, the store and the
- * DOM never fall out of step, and a refused write surfaces as `storageError`
- * instead of an exception.
+ * storage), the setter can throw (quota full), and it can refuse one key
+ * while accepting another. Every access goes through a guard, failures are
+ * tracked per key (a success elsewhere must not hide them), a selection is
+ * never persisted while its theme definition is session-only, and a theme
+ * below the readability floor cannot be selected at all.
  */
 import { create } from 'zustand';
 import { readNavigation, updateNavigation } from '../lib/navigationState.js';
 import { applyThemeSelection, DEFAULT_THEME, isTheme, type CustomTheme, type Theme } from '../lib/themes.js';
-import { readCustomThemes, sanitizeCustomThemes, writeCustomThemes } from '../lib/customThemes.js';
+import { contrastFloorViolations, readCustomThemes, sanitizeCustomThemes, writeCustomThemes } from '../lib/customThemes.js';
 
 export type { Theme } from '../lib/themes.js';
 
@@ -22,8 +23,24 @@ export type { Theme } from '../lib/themes.js';
  * at runtime (`setTheme`), because custom ids are user data, not literals. */
 export type ThemeSelection = string;
 
-export const STORAGE_ERROR_MESSAGE =
-  'This browser refused to save the change (storage is full or blocked). It applies for this session only.';
+/** The store module's shape, for tests that load an isolated copy. */
+export type UiStoreModule = typeof import('./uiStore.js');
+
+const THEME_KEY = 'gah-theme';
+const CUSTOM_THEMES_KEY = 'gah-custom-themes';
+const NOTIFICATION_POPUPS_KEY = 'gah-notification-popups';
+
+/** Per-storage-key failure messages, shown by the settings that own them. */
+export const STORAGE_MESSAGES: Record<string, string> = {
+  [THEME_KEY]: 'The theme choice could not be saved (this browser blocked storage or the quota is full); it applies for this session only.',
+  [CUSTOM_THEMES_KEY]: 'Custom themes could not be saved (this browser blocked storage or the quota is full); they apply for this session only.',
+  [NOTIFICATION_POPUPS_KEY]: 'The preference could not be saved (this browser blocked storage or the quota is full); it applies for this session only.',
+};
+
+/** The selection is deliberately not persisted: its definition is
+ * session-only, so persisting would leave a dangling id behind on reload. */
+export const SESSION_SELECTION_MESSAGE =
+  'The selection is session-only: its theme definition could not be saved, so the selection is not persisted either.';
 
 /** Local storage, or null when the browser blocks it. The getter itself can throw. */
 function localStorageOrNull(): Storage | null {
@@ -44,10 +61,17 @@ function safeGetItem(storage: Storage | null, key: string): string | null {
   }
 }
 
+function withStorageError(errors: Record<string, string>, key: string, message: string | null): Record<string, string> {
+  const next = { ...errors };
+  if (message === null) delete next[key];
+  else next[key] = message;
+  return next;
+}
+
 /** Resolve a persisted selection: a valid built-in id, a live custom id, or
  * the default. A stored custom id whose theme did not survive validation
  * falls back to a built-in theme, so corrupt storage never breaks startup.
- * This is the resolution main.tsx applies before first paint. */
+ * This is the resolution the store applies before first paint. */
 export function storedThemeSelection(stored: string | null, customThemes: readonly CustomTheme[]): ThemeSelection {
   if (stored === null) return DEFAULT_THEME;
   if (isTheme(stored) || customThemes.some((theme) => theme.id === stored)) return stored;
@@ -59,10 +83,13 @@ interface UiStoreState {
   /** User-defined themes, persisted in localStorage like the theme choice. */
   customThemes: CustomTheme[];
   /** Validate and persist the list, reverting to Dark if the applied theme
-   * was removed. Sets `storageError` when the write is refused. */
+   * was removed. Records a per-key failure when the write is refused, and
+   * persists a pending selection once the definition is durably saved. */
   saveCustomThemes: (themes: CustomTheme[]) => void;
-  /** Non-null when a write was refused: the change applies for this session only. */
-  storageError: string | null;
+  /** Per-storage-key write failures. A success on one key never clears another. */
+  storageErrors: Record<string, string>;
+  /** Why the last selection was refused (below the readability floor). */
+  themeError: string | null;
   profileOverride: string | null;
   /** Pop a new notification open under the bell for a few seconds. */
   notificationPopups: boolean;
@@ -87,46 +114,77 @@ const startingStorage = localStorageOrNull();
 const startingCustomThemes = startingStorage === null ? [] : readCustomThemes(startingStorage);
 
 export const useUiStore = create<UiStoreState>((set, get) => {
-  /** Try to persist; a refused write becomes a message, never an exception. */
-  const writeStorage = (write: () => void): void => {
+  /** Try to persist one key; a refused write is recorded for that key only
+   * and cleared by a later successful write to the same key. */
+  const writeStorage = (key: string, write: () => void): void => {
     try {
       write();
-      if (get().storageError !== null) set({ storageError: null });
+      if (get().storageErrors[key] !== undefined) {
+        set({ storageErrors: withStorageError(get().storageErrors, key, null) });
+      }
     } catch {
-      set({ storageError: STORAGE_ERROR_MESSAGE });
+      set({ storageErrors: withStorageError(get().storageErrors, key, STORAGE_MESSAGES[key]) });
     }
   };
   return {
-    theme: storedThemeSelection(safeGetItem(startingStorage, 'gah-theme'), startingCustomThemes),
+    theme: storedThemeSelection(safeGetItem(startingStorage, THEME_KEY), startingCustomThemes),
     customThemes: startingCustomThemes,
-    storageError: null,
+    storageErrors: {},
+    themeError: null,
     saveCustomThemes: (themes) => {
       const storage = localStorageOrNull();
       const result = storage === null
         ? { themes: sanitizeCustomThemes(themes), persisted: false }
         : writeCustomThemes(storage, themes);
-      set({ customThemes: result.themes, storageError: result.persisted ? null : STORAGE_ERROR_MESSAGE });
+      set({
+        customThemes: result.themes,
+        storageErrors: withStorageError(get().storageErrors, CUSTOM_THEMES_KEY, result.persisted ? null : STORAGE_MESSAGES[CUSTOM_THEMES_KEY]),
+      });
       const { theme } = get();
-      if (!isTheme(theme) && !result.themes.some((entry) => entry.id === theme)) {
+      const applied = result.themes.some((entry) => entry.id === theme);
+      if (!isTheme(theme) && !applied) {
         get().setTheme(DEFAULT_THEME);
+        return;
+      }
+      // The definition is durably stored now, so a session-only selection
+      // can be persisted at last.
+      if (result.persisted && !isTheme(theme) && applied && typeof window !== 'undefined') {
+        writeStorage(THEME_KEY, () => window.localStorage.setItem(THEME_KEY, theme));
       }
     },
     profileOverride: typeof window === 'undefined' ? null : readNavigation().profile,
-    notificationPopups: safeGetItem(startingStorage, 'gah-notification-popups') !== 'false',
+    notificationPopups: safeGetItem(startingStorage, NOTIFICATION_POPUPS_KEY) !== 'false',
     setNotificationPopups: (notificationPopups) => {
       if (typeof window !== 'undefined') {
-        writeStorage(() => window.localStorage.setItem('gah-notification-popups', String(notificationPopups)));
+        writeStorage(NOTIFICATION_POPUPS_KEY, () => window.localStorage.setItem(NOTIFICATION_POPUPS_KEY, String(notificationPopups)));
       }
       set({ notificationPopups });
     },
     setTheme: (theme) => {
-      const { customThemes } = get();
-      if (!isTheme(theme) && !customThemes.some((entry) => entry.id === theme)) return;
-      applyThemeSelection(theme, customThemes);
-      if (typeof window !== 'undefined') {
-        writeStorage(() => window.localStorage.setItem('gah-theme', theme));
+      const { customThemes, storageErrors } = get();
+      const custom = customThemes.find((entry) => entry.id === theme);
+      if (!custom && !isTheme(theme)) return;
+      // A theme below the readability floor is never applied or persisted:
+      // it cannot take over the app and survive reload.
+      if (custom) {
+        const violations = contrastFloorViolations(custom.tokens);
+        if (violations.length > 0) {
+          set({ themeError: `Refused to select "${custom.label}": ${violations.join(' ')}` });
+          return;
+        }
       }
-      set({ theme });
+      applyThemeSelection(theme, customThemes);
+      const next: Partial<UiStoreState> = { theme, themeError: null };
+      if (typeof window !== 'undefined') {
+        if (custom && storageErrors[CUSTOM_THEMES_KEY] !== undefined) {
+          // The definition is session-only; keep the selection session-only
+          // too, so a reload never sees a dangling id.
+          next.storageErrors = withStorageError(storageErrors, THEME_KEY, SESSION_SELECTION_MESSAGE);
+        } else {
+          writeStorage(THEME_KEY, () => window.localStorage.setItem(THEME_KEY, theme));
+        }
+      }
+      set(next);
     },
     setProfileOverride: (profile) => set({ profileOverride: profile }),
     pendingAction: null,
@@ -140,3 +198,12 @@ export const useUiStore = create<UiStoreState>((set, get) => {
     clearChatRequest: () => set({ chatRequest: null })
   };
 });
+
+// Apply the persisted selection (built-in or custom) before first paint: the
+// dashboard entry imports this module before its first render. This is the
+// boot application main.tsx used to perform inline; living next to the state
+// it resolves, it is also what startup tests can assert without a click.
+if (typeof document !== 'undefined') {
+  const { theme, customThemes } = useUiStore.getState();
+  applyThemeSelection(theme, customThemes);
+}
