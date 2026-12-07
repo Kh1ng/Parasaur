@@ -1,9 +1,8 @@
 import type { RequestHandler } from 'express';
 import { createHash, randomBytes } from 'node:crypto';
-import { readdirSync, rmSync, statSync } from 'node:fs';
-import { link, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
+import { link, mkdir, open, readFile, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { commitFileAtomic, durableWork, flushDirectory } from './atomicFile.js';
+import { commitFileAtomic, durableWork, flushDirectory, sweepTemporaryFiles } from './atomicFile.js';
 
 type Operation =
   | 'compute_output.discard'
@@ -48,13 +47,7 @@ type Operation =
   | 'cli_router.account'
   | 'cli_router.refresh';
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
-/** Identifies this server process in receipts, together with its pid. */
-const BOOT = randomBytes(8).toString('hex');
 type ReceiptState = 'reserved' | 'started' | 'completed' | 'failed';
-const alive = (pid: unknown) => {
-  if (!Number.isInteger(pid)) return false;
-  try { process.kill(pid as number, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM'; }
-};
 
 // JSON object order is not part of the request's meaning; array order is.
 function canonical(value: unknown): string {
@@ -70,33 +63,12 @@ function canonical(value: unknown): string {
  * A receipt appears under its name only when complete (the store needs hard
  * links), and a shutdown drain waits for receipt and audit writes already
  * started. The receipt records how far its request got: `reserved` (the
- * action has not run), `started`, then `completed` or `failed`. A retry may
- * run the action again only when the receipt is still `reserved` and the
- * process that wrote it has stopped.
+ * action had not started), `started`, then `completed` or `failed`. A key
+ * never runs twice: every retry gets 409 with the receipt's state.
  */
 export function mutationSafety(nodeId: string, directory = process.env.PARASAUR_MUTATION_STORE_PATH ?? resolve('config/mutations')): (operation: Operation) => RequestHandler {
   const syncDirectory = () => flushDirectory(directory, true);
-  // A stop can leave a temporary receipt behind. Live writes finish in
-  // seconds, so an hour-old temporary file has no writer.
-  try {
-    for (const name of readdirSync(directory)) {
-      const path = join(directory, name);
-      if (name.endsWith('.tmp') && Date.now() - statSync(path).mtimeMs > 60 * 60 * 1000) rmSync(path, { force: true });
-    }
-  } catch { /* No store yet. */ }
-
-  /** Move an abandoned `reserved` receipt aside so the key can be reserved again.
-   * Only one caller can move it; false when another already did. */
-  async function takeOver(path: string, abandoned: { boot?: string }): Promise<boolean> {
-    const aside = `${path}.${randomBytes(6).toString('hex')}.abandoned.tmp`;
-    try { await rename(path, aside); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
-    // ponytail: put back a receipt that another reclaimer created in between;
-    // a third concurrent reclaimer of one crashed key is not handled.
-    if (JSON.parse(await readFile(aside, 'utf8')).boot !== abandoned.boot) { await link(aside, path); await rm(aside, { force: true }); return false; }
-    await rm(aside, { force: true });
-    return true;
-  }
+  sweepTemporaryFiles(directory);
 
   let audit: Promise<unknown> = Promise.resolve();
   function append(record: object): Promise<void> {
@@ -152,7 +124,7 @@ export function mutationSafety(nodeId: string, directory = process.env.PARASAUR_
     if (!key || !/^[A-Za-z0-9_-]{16,128}$/.test(key)) return reject(400, 'idempotency_key_required', 'Supply an Idempotency-Key of 16–128 letters, digits, underscores, or hyphens.');
 
     const path = join(directory, `${operationId}.json`);
-    const receipt = { ...record, pid: process.pid, boot: BOOT };
+    const receipt = { ...record };
     try {
       await mkdir(directory, { recursive: true, mode: 0o700 });
       // ponytail: receipts are retained indefinitely; add indexed archival if
@@ -172,18 +144,14 @@ export function mutationSafety(nodeId: string, directory = process.env.PARASAUR_
         await syncDirectory();
         return true;
       });
-      let created = await create();
-      if (!created) {
+      if (!await create()) {
         // Malformed/partial receipts fail closed. They never authorize a retry.
-        let previous = JSON.parse(await readFile(path, 'utf8'));
-        if (previous.state === 'reserved' && previous.boot !== BOOT && !alive(previous.pid) && await takeOver(path, previous)) {
-          created = await create();
-          if (!created) previous = JSON.parse(await readFile(path, 'utf8'));
-        }
-        if (!created) {
-          if (previous.target_digest !== target) return reject(409, 'idempotency_conflict', 'This key was already used for different input.');
-          return reject(409, 'mutation_already_accepted', 'This operation was already accepted and will not run again. Refresh its status before taking another action.', previous.state ?? 'started');
-        }
+        const previous = JSON.parse(await readFile(path, 'utf8'));
+        if (previous.target_digest !== target) return reject(409, 'idempotency_conflict', 'This key was already used for different input.');
+        // `reserved`: the action had not started when the receipt was read
+        // (a stop, or a request still in progress). It never runs under this key.
+        if (previous.state === 'reserved') return reject(409, 'mutation_already_accepted', 'This key is reserved and its action had not started. It will not run under this key; refresh status, then use a new key if needed.', 'reserved');
+        return reject(409, 'mutation_already_accepted', 'This operation was already accepted and will not run again. Refresh its status before taking another action.', previous.state ?? 'started');
       }
       await append({ ...record, result: 'accepted', reason: 'authorized' });
       // From here a retry must assume the action may have run.

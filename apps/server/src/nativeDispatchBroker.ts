@@ -6,7 +6,7 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { opendir } from 'node:fs/promises';
 import type { NativeClaimBinding, NativeClaimHold, NativeResultAcknowledgement, NativeReservationRelease,NativeHeldWork } from '@git-agent-harness/contracts';
 import { canonicalWorkId,type ClaimsService } from './claimsService.js';
-import { commitFileAtomic, durableWork, flushDirectory } from './atomicFile.js';
+import { commitFileAtomic, durableWork, flushDirectory, sweepTemporaryFiles } from './atomicFile.js';
 
 export interface NativeDispatchBinding extends NativeClaimBinding {
   profile: string; repo_id: string; repo: string; work_id: string; mode: string;
@@ -190,6 +190,10 @@ export class NativeDispatchBroker {
       parent = next;
     }
     if (process.platform !== 'win32' && (lstatSync(this.root).mode & 0o077) !== 0) throw Error('Native broker root must be private');
+    // Journal and receipt replacements a stop cut short.
+    for (const entry of readdirSync(this.root, { withFileTypes: true })) {
+      if (entry.isDirectory() && isNativeRunId(entry.name)) sweepTemporaryFiles(join(this.root, entry.name));
+    }
   }
 
   /** Transfer central ownership without offering worker execution. The

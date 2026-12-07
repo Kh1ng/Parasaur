@@ -14,9 +14,9 @@
  */
 
 import { readFileSync, existsSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
 import type { ClaimLease, NativeClaimBinding, NativeClaimHold, NativeResultAcknowledgement, NativeReservationRelease } from '@git-agent-harness/contracts';
-import { commitFileAtomic, durableWork } from './atomicFile.js';
+import { commitFileAtomic, durableWork, sweepTemporaryFiles } from './atomicFile.js';
 
 const DEFAULT_LEASE_SECONDS = 15 * 60; // 15 min; renewal interval is lease/3, see central_claims.rs
 const MIN_LEASE_SECONDS = 60;
@@ -66,6 +66,7 @@ export class ClaimsService {
   constructor(configPath?: string, private readonly now: () => number = Date.now) {
     this.configPath = configPath || process.env.PARASAUR_CLAIMS_CONFIG_PATH || resolve(process.cwd(), 'config/claims-config.json');
     this.load();
+    sweepTemporaryFiles(dirname(this.configPath), `${basename(this.configPath)}.`);
   }
 
   private load() {

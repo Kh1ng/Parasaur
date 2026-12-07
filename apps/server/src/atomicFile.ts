@@ -3,10 +3,10 @@
  * either the previous contents or the new contents, never a torn write.
  */
 
-import { closeSync, fchmodSync, fsyncSync, mkdirSync, openSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, fchmodSync, fsyncSync, mkdirSync, openSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { mkdir, open, rename, rm } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
-import { dirname, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 /**
  * Write `data` to a new temporary file beside `path`, flush it, then rename it
@@ -163,6 +163,23 @@ function syncDirectory(directory: string, required: boolean): void {
     // Not supported for directories on this platform.
   } finally {
     closeSync(folder);
+  }
+}
+
+/**
+ * Remove temporary files that a stop left behind: names in `directory` that
+ * start with `prefix` and end in `.tmp`, older than an hour (a live write
+ * finishes in seconds). For startup; it never throws.
+ */
+export function sweepTemporaryFiles(directory: string, prefix = ''): void {
+  let names: string[];
+  try { names = readdirSync(directory); } catch { return; }
+  for (const name of names) {
+    if (!name.startsWith(prefix) || !name.endsWith('.tmp')) continue;
+    try {
+      const path = join(directory, name);
+      if (Date.now() - statSync(path).mtimeMs > 60 * 60 * 1000) rmSync(path, { force: true });
+    } catch { /* Try the next file. */ }
   }
 }
 

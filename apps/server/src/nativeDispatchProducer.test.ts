@@ -8,6 +8,7 @@ import type { NativeWorkerCatalog,ProfileSummary,RegisteredNode } from '@git-age
 import { NativeDispatchProducer } from './nativeDispatchProducer.js';
 import { NativeDispatchBroker,type NativeDispatchBinding,type NativeStartGrant } from './nativeDispatchBroker.js';
 import { ClaimsService } from './claimsService.js';
+import { drainDurableWork } from './atomicFile.js';
 import type { NativeWorkerHttpTransport } from './nativeWorkerTransport.js';
 
 function fixture() {
@@ -80,4 +81,12 @@ test('worker selection avoids unrelated native load and never adopts an ordinary
   assert.equal((await f.producer.reserve(f.request)).binding.node_id,'worker-b');
   const held=fixture();await held.claims.acquire('legacy-worker','test','#1');
   await assert.rejects(held.producer.reserve(held.request),/existing dispatch/);assert.equal(held.plans,0);assert.equal(held.preparations,0);
+});
+
+// Draining closes durable writes for the rest of this process, so this test runs last.
+test('once shutdown starts, no new native preparation is admitted',async()=>{
+  const f=fixture();
+  assert.equal(await drainDurableWork(5000),true);
+  await assert.rejects(f.producer.reserve(f.request),/accepts no new state changes/);
+  assert.equal(f.plans,0);assert.equal(f.preparations,0);
 });

@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import fs, { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import fs, { utimesSync, chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { FileHandle } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
-import { commitFileAtomic, drainDurableWork, durableWork, preserveCorruptFile, writeFileAtomic, writeScratchFile } from './atomicFile.js';
+import { commitFileAtomic, drainDurableWork, durableWork, preserveCorruptFile, sweepTemporaryFiles, writeFileAtomic, writeScratchFile } from './atomicFile.js';
 import { ClaimsService } from './claimsService.js';
 
 const modeOf = (path: string) => (statSync(path).mode & 0o777).toString(8);
@@ -134,6 +134,20 @@ test('commits to one file land in call order even when an earlier flush is slowe
     assert.equal(readFileSync(path, 'utf8'), '{"a":3}');
     assert.deepEqual(settled, [1, 2, 3]);
     assert.deepEqual(readdirSync(dir).sort(), ['probe', 'state.json']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the startup sweep removes only old temporary files with the given prefix', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gah-sweep-'));
+  try {
+    const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    for (const name of ['state.json.1.abc.tmp', 'other.json.1.abc.tmp', 'state.json']) { writeFileSync(join(dir, name), '{}'); utimesSync(join(dir, name), old, old); }
+    writeFileSync(join(dir, 'state.json.2.def.tmp'), '{}');
+    sweepTemporaryFiles(dir, 'state.json.');
+    assert.deepEqual(readdirSync(dir).sort(), ['other.json.1.abc.tmp', 'state.json', 'state.json.2.def.tmp']);
+    sweepTemporaryFiles(join(dir, 'missing'));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

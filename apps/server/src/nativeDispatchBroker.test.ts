@@ -1080,11 +1080,23 @@ test('the start token is not sent when the claim is lost while the start intent 
   assert.equal(journalOnDisk(f).start_offered, true, 'the intent stays for reconciliation');
 });
 
+test('a restart removes old temporary journal files left by a stop', async () => {
+  const f = fixture(); await f.broker.offerPrepared(f.run, f.binding.context_sha256);
+  const old = join(f.runPath, 'broker.json.1.abcdef.tmp'); const fresh = join(f.runPath, 'broker.json.2.abcdef.tmp');
+  writeFileSync(old, '{"torn":'); writeFileSync(fresh, '{"live":');
+  const hours = new Date(Date.now() - 2 * 60 * 60 * 1000); fs.utimesSync(old, hours, hours);
+  f.reload();
+  assert.equal(existsSync(old), false); assert.equal(existsSync(fresh), true);
+});
+
 // Draining closes durable writes for the rest of this process, so this test runs last.
 test('once shutdown starts, the broker admits no new dispatch work', async () => {
   const f = fixture(); await f.broker.offerPrepared(f.run, f.binding.context_sha256);
+  const starting = fixture(); starting.failStart(); await starting.broker.offerPrepared(starting.run, starting.binding.context_sha256);
   const other = fixture();
   assert.equal(await drainDurableWork(5000), true);
+  assert.deepEqual(await starting.broker.consumeStartGrant(starting.grant), { allowed: false, reason: 'authority_unavailable' });
+  assert.equal(journalOnDisk(starting).start_grant.consumed_at, undefined, 'no consumption was recorded');
   assert.deepEqual(await f.broker.authorizeOperation(operation(f)), { allowed: false, reason: 'authority_unavailable' });
   await assert.rejects(f.broker.reconcile(f.run));
   await assert.rejects(other.broker.offerPrepared(other.run, other.binding.context_sha256));
