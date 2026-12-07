@@ -4,7 +4,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync,mkdirSync,lstatSync,readFileSync,closeSync } from 'node:fs';
 import { join } from 'node:path';
-import type { RegisteredNode,ProfileSummary } from '@git-agent-harness/contracts';
+import type { NativeWorkerCatalog,RegisteredNode,ProfileSummary } from '@git-agent-harness/contracts';
 import { canonicalWorkId,type ClaimsService } from './claimsService.js';
 import { NativeDispatchBroker,isNativeRunId,nativeRunPath,type NativeDispatchView,type NativeDispatchBinding } from './nativeDispatchBroker.js';
 import { NativeWorkerHttpTransport } from './nativeWorkerTransport.js';
@@ -13,14 +13,23 @@ import { writeFileAtomic } from './atomicFile.js';
 import { NativeRouteRefusalError,runPlanNativeJob,runPrepareNativeJob,type NativeJobRequest,type NativeRouteRefusal } from './gahCli.js';
 
 interface Preparation {version:1;profile:string;work_id:string;run_id:string;node_id:string;phase:'preparing'|'prepared'}
+/** A cancelled start is not re-offered under a new run before this delay,
+ * however the cancellation was confirmed (offer reply or reconciliation). */
+const CANCELLED_RETRY_MS=5*60_000;
+// Reasons tied to the work item's own history or approval. Every other skip
+// (disabled, unready, logged out, quota, unreachable catalog) can clear by itself.
+const ITEM_REASONS=new Set(['already_attempted_after_capability_failure','operator_approval_required']);
 function mergeRouteRefusals(errors:NativeRouteRefusal[]):NativeRouteRefusal|undefined {
   const first=errors[0];
   if(!first) return;
   const skipped=errors.flatMap(error=>error.skipped);
   const capacity=errors.find(error=>error.kind==='no_eligible_backend'
     && (error.earliest_reset!==null || error.skipped.some(route=>route.reason==='max_concurrent_reached')));
+  // A worker that may recover outranks an approval another worker asks for.
+  const temporary=errors.find(error=>error.kind==='no_eligible_backend'
+    && (error.skipped.length===0 || error.skipped.some(route=>!ITEM_REASONS.has(route.reason))));
   const approval=errors.find(error=>error.kind==='approval_required');
-  const selected=capacity??approval??first;
+  const selected=capacity??temporary??approval??first;
   if(selected.kind==='approval_required') return {...selected,skipped};
   const resets=errors.flatMap(error=>error.kind==='no_eligible_backend'&&error.earliest_reset?[error.earliest_reset]:[]);
   const times=resets.map(Date.parse).filter(Number.isFinite);
@@ -93,6 +102,15 @@ export class NativeDispatchProducer {
       const bindingPath=join(run,'context','binding.json');
       let old:NativeDispatchView|undefined;
       if(existsSync(join(run,'broker.json'))) old=this.deps.broker.get(previous.run_id);
+      if(old?.phase==='cancelled' && previous.run_id!==scope.run) {
+        const retryAt=Date.parse(old.updated_at)+CANCELLED_RETRY_MS;
+        if(Date.now()<retryAt) {
+          const until=new Date(retryAt).toISOString();
+          throw new NativeRouteRefusalError({kind:'no_eligible_backend',preferred_backend:old.binding.backend,preferred_model:old.binding.model,
+            skipped:[{backend:old.binding.backend,backend_instance:old.binding.node_id,model:old.binding.model,reason:'native_start_cancelled',unavailable_until:until}],
+            earliest_reset:until});
+        }
+      }
       if(!old || !['terminal','cancelled'].includes(old.phase) || previous.run_id===scope.run) {
         if(!existsSync(bindingPath)) throw Error('Original native preparation is unconfirmed; inspect its run');
         const binding=read<NativeDispatchBinding>(bindingPath);
@@ -113,8 +131,18 @@ export class NativeDispatchProducer {
     const refused:string[]=[];
     const routeRefusals:NativeRouteRefusal[]=[];
     for(const node of workers) {
+      let catalog:NativeWorkerCatalog;
       try {
-        const catalog=await this.deps.transport.catalog({node_id:node.node_id,profile:scope.profile,repo_id:profile.repo_id,repo:profile.repo},AbortSignal.timeout(5000));
+        catalog=await this.deps.transport.catalog({node_id:node.node_id,profile:scope.profile,repo_id:profile.repo_id,repo:profile.repo},AbortSignal.timeout(5000));
+      } catch (error) {
+        // An unobservable worker is a fleet condition that can clear by itself.
+        refused.push(`${node.display_name||node.node_id}:${error instanceof Error?error.message:String(error)}`);
+        const backend=typeof request.args.backend==='string'?request.args.backend:'auto';
+        routeRefusals.push({kind:'no_eligible_backend',preferred_backend:backend,preferred_model:null,
+          skipped:[{backend,backend_instance:node.node_id,model:null,reason:'worker_catalog_unavailable',unavailable_until:null}],earliest_reset:null});
+        continue;
+      }
+      try {
         const planned=await (this.deps.plan??runPlanNativeJob)(request,catalog);
         if(identity({args:planned.args}).run!==scope.run || planned.args.profile!==scope.profile || planned.args.work_id!==scope.work) throw Error('Native route planner changed work identity');
         selected={node,request:planned};break;

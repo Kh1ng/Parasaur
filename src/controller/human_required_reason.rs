@@ -82,9 +82,9 @@ pub enum HumanRequiredReason {
     /// operator notified. A valid grant releases the durable hold and the
     /// existing loop re-selects the work automatically.
     ExternalApiApprovalRequired,
-    /// The central found no eligible worker route and the refusal has no
-    /// recovery time. Inspect the skipped routes and explicitly release the
-    /// work-item gate after correcting routing.
+    /// Every route candidate is excluded by this work item's own capability
+    /// history (local or central routing), so no retry can route it. Inspect
+    /// the skipped routes and release the work-item gate after correcting routing.
     NativeRouteUnavailable,
     /// Repeated native handoff responses were unconfirmed and the work item
     /// now requires an operator to inspect the central/worker connection.

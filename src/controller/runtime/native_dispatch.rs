@@ -166,7 +166,15 @@ pub(super) fn record_outcome(
     match offered {
         Ok(offered) => {
             if offered.phase == "cancelled" {
-                return defer_confirmed_cancellation(cfg, args, label, work_id, &offered.detail);
+                // Record the broker's run id: an adopted reservation keeps its original run.
+                return super::native_refusal::defer_cancelled(
+                    cfg,
+                    args,
+                    label,
+                    work_id,
+                    &offered.run_id,
+                    &offered.detail,
+                );
             }
             let detail = format!("Deferred {label}: {}", offered.detail);
             crate::events::record_with_run_id_and_reason_code(
@@ -204,31 +212,6 @@ pub(super) fn record_outcome(
             None => super::native_refusal::defer_unconfirmed(cfg, args, label, work_id, &error),
         },
     }
-}
-
-fn defer_confirmed_cancellation(
-    cfg: &GahConfig,
-    args: &DispatchArgs,
-    label: &str,
-    work_id: Option<&str>,
-    detail: &str,
-) -> Result<Option<String>> {
-    let route_state = super::route_state_fingerprint(cfg, &args.profile, crate::clock::now_utc())
-        .ok()
-        .map(|fingerprint| format!(" route_state={fingerprint}"))
-        .unwrap_or_default();
-    crate::events::record_with_run_id_and_reason_code(
-        cfg,
-        crate::events::EventType::DispatchFinished,
-        Some(&args.profile),
-        work_id,
-        args.run_id.as_deref(),
-        format!("{label}: native_handoff_cancelled: {detail}{route_state}"),
-        Some("native_handoff_retry"),
-    )?;
-    Ok(Some(format!(
-        "Deferred item {label}: native start was confirmed cancelled; retry uses bounded backoff"
-    )))
 }
 
 pub(super) fn apply_holds(

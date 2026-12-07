@@ -278,6 +278,14 @@ pub fn launched_no_backend(entry: &LedgerEntry) -> bool {
     )
 }
 
+/// A route refusal recorded before any backend started: it ran nothing, so
+/// it is not a repair attempt and charges no issue budget.
+pub fn refused_before_start(entry: &LedgerEntry) -> bool {
+    launched_no_backend(entry)
+        || (entry.failure_stage.as_deref() == Some(super::FailureStage::Route.as_str())
+            && entry.attempts_started == Some(0))
+}
+
 /// Native tracker issues use their provider-visible `#123` identity. Older
 /// GAH records used `TICKET-123`; retain that as a read alias so migrating to
 /// the tracker identity never forks history or re-dispatches completed work.

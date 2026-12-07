@@ -288,53 +288,318 @@ fn permanent_native_route_refusal_gates_only_that_work_item() {
     assert_eq!(super::decide_next_action(&snapshot).work_id(), Some("#200"));
 }
 
-#[test]
-fn transient_native_route_refusal_retries_after_bounded_backoff() {
-    let (tmp, mut cfg) = crate::ledger::test_util::test_config();
-    cfg.defaults.artifact_root = tmp.path().display().to_string();
-    let mut profile = crate::ledger::test_util::profile();
-    profile.artifact_root = tmp.path().display().to_string();
-    cfg.profiles.insert("real".into(), profile);
-    let args = native_args("#155");
-    let error = anyhow::Error::new(crate::routing::RouteError::NoEligibleBackend {
+/// A central-role config whose dispatches take the native path.
+fn native_config(extra_profile_toml: &str) -> (tempfile::TempDir, crate::config::GahConfig) {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("cfg.toml");
+    std::fs::write(
+        &path,
+        format!(
+            r#"
+[defaults]
+artifact_root = "{root}"
+node_role = "central"
+registry_central_url = "http://central.invalid"
+
+[profiles.real]
+display_name = "Real"
+repo_id = "repo"
+provider = "github"
+repo = "owner/real"
+local_path = "/tmp/real"
+artifact_root = "{root}"
+default_target_branch = "main"
+{extra_profile_toml}
+"#,
+            root = tmp.path().display()
+        ),
+    )
+    .unwrap();
+    let cfg = crate::config::load(Some(path.to_str().unwrap())).unwrap();
+    assert!(super::native_dispatch::enabled(&cfg).unwrap());
+    (tmp, cfg)
+}
+
+fn ticket_action(work_id: &str) -> crate::controller::NextAction {
+    crate::controller::NextAction::DispatchTicket {
+        work_id: Some(work_id.into()),
+        ticket_path: work_id.trim_start_matches('#').into(),
+        recommended_backend: None,
+        recommended_model: None,
+        reason: "test".into(),
+    }
+}
+
+fn admitted_args(action: &crate::controller::NextAction) -> crate::dispatch::DispatchArgs {
+    let mut args = native_args(action.work_id().unwrap());
+    args.route_admission = Some(crate::controller::RouteNodeAdmission::single_worker(
+        action.clone(),
+        Default::default(),
+    ));
+    args
+}
+
+fn no_route(reasons: &[&str]) -> crate::routing::RouteError {
+    crate::routing::RouteError::NoEligibleBackend {
         preferred_backend: "codex".into(),
-        preferred_model: Some("fixture-model".into()),
-        skipped: vec![crate::routing::SkippedBackend {
-            backend: "codex".into(),
-            backend_instance: Some("work".into()),
-            model: Some("fixture-model".into()),
-            reason: "max_concurrent_reached".into(),
-            unavailable_until: None,
-        }],
+        preferred_model: None,
+        skipped: reasons
+            .iter()
+            .map(|reason| crate::routing::SkippedBackend {
+                backend: "codex".into(),
+                backend_instance: Some("worker-a".into()),
+                model: None,
+                reason: (*reason).into(),
+                unavailable_until: None,
+            })
+            .collect(),
         earliest_reset: None,
-    });
-    assert!(crate::dispatch::capacity_deferred_error(&error));
+    }
+}
 
-    super::record_capacity_deferral(&cfg, &args, "dispatch_ticket", Some("#155"), &error).unwrap();
-    let events = crate::events::read_events(&cfg).unwrap();
-    let mut immediate = empty_snapshot();
-    immediate.available_tickets = vec![available_ticket("#155"), available_ticket("#200")];
-    let suppressed =
-        suppress_recent_capacity_deferrals(&cfg, &mut immediate, &events, &[], "real", "repo");
-    assert!(suppressed.contains("#155"));
-    assert_eq!(
-        super::decide_next_action(&immediate).work_id(),
-        Some("#200")
-    );
+fn offered(phase: &str) -> super::native_dispatch::Offered {
+    super::native_dispatch::Offered {
+        run_id: "adopted-run".into(),
+        detail: format!("native run adopted-run on worker worker-a: {phase}"),
+        phase: phase.into(),
+    }
+}
 
-    let future = crate::clock::now_utc() + time::Duration::minutes(6);
-    let route_state = route_state_fingerprint(&cfg, "real", future).ok();
-    let after_backoff = super::recently_capacity_deferred_work_ids(
-        &events,
-        &[],
+fn effective_gate(cfg: &crate::config::GahConfig, work_id: &str) -> Option<String> {
+    crate::ledger::effective_human_gate_from_entries(
+        &crate::ledger::read_entries(cfg).unwrap(),
         "real",
         "repo",
-        future,
-        route_state.as_deref(),
+        work_id,
+    )
+    .map(|gate| gate.reason_code.unwrap_or_default())
+}
+
+/// Select the action the way the loop does (stuck-loop check, then the
+/// decision event), then submit it with the given central answer.
+fn select_and_submit(
+    cfg: &crate::config::GahConfig,
+    action: &crate::controller::NextAction,
+    answer: impl FnOnce() -> anyhow::Result<super::native_dispatch::Offered>,
+) -> String {
+    assert_eq!(
+        crate::controller::recovery::read_stuck_loop(cfg, "real", action, None, None).unwrap(),
+        None,
+        "a selection that only met retryable refusals must not trip the stuck-loop gate"
     );
-    assert!(
-        !after_backoff.contains("#155"),
-        "transient route refusal is eligible again after the five-minute bound"
+    crate::controller::recovery::record_action_events(cfg, "real", action, action, None).unwrap();
+    super::run_dispatch_and_record_with_submit(
+        cfg,
+        action.kind(),
+        action.work_id(),
+        &admitted_args(action),
+        |_, _| answer(),
+    )
+    .unwrap()
+    .unwrap()
+}
+
+fn backed_off(cfg: &crate::config::GahConfig, work_id: &str, after: time::Duration) -> bool {
+    super::recently_capacity_deferred_work_ids(
+        &crate::events::read_events(cfg).unwrap(),
+        &crate::ledger::read_entries(cfg).unwrap(),
+        "real",
+        "repo",
+        crate::clock::now_utc() + after,
+        None,
+    )
+    .contains(work_id)
+}
+
+#[test]
+fn temporary_native_refusals_never_strand_work_after_the_worker_recovers() {
+    let (_tmp, cfg) = native_config("");
+    let action = ticket_action("#155");
+    // A logged-out worker, a disabled instance and a catalog timeout each clear by themselves.
+    for reasons in [
+        &["backend-wide: authentication_error"][..],
+        &["backend instance disabled"],
+        &[
+            "worker_catalog_unavailable",
+            "already_attempted_after_capability_failure",
+        ],
+        &["backend-wide: authentication_error"],
+    ] {
+        let outcome = select_and_submit(&cfg, &action, || Err(no_route(reasons).into()));
+        assert!(outcome.starts_with("Deferred item "), "{outcome}");
+        assert!(backed_off(&cfg, "#155", time::Duration::minutes(1)));
+    }
+    assert_eq!(effective_gate(&cfg, "#155"), None);
+
+    // The worker signs back in: once the backoff ends the item is selected and handed off.
+    assert!(!backed_off(&cfg, "#155", time::Duration::minutes(6)));
+    let outcome = select_and_submit(&cfg, &action, || Ok(offered("reserved")));
+    assert_eq!(
+        outcome,
+        "Deferred dispatch_ticket: native run adopted-run on worker worker-a: reserved"
+    );
+    assert_eq!(effective_gate(&cfg, "#155"), None);
+}
+
+#[test]
+fn untyped_native_refusals_escalate_only_after_three_in_a_row() {
+    let (_tmp, cfg) = native_config("");
+    let action = ticket_action("#155");
+    let untyped = || {
+        Err(anyhow::anyhow!(
+            "Central native reserve unconfirmed (HTTP 409)"
+        ))
+    };
+    for _ in 0..2 {
+        assert!(select_and_submit(&cfg, &action, untyped).starts_with("Deferred item "));
+    }
+    // A confirmed handoff in between ends the streak.
+    select_and_submit(&cfg, &action, || Ok(offered("reserved")));
+    for _ in 0..2 {
+        assert!(select_and_submit(&cfg, &action, untyped).starts_with("Deferred item "));
+    }
+    assert_eq!(effective_gate(&cfg, "#155"), None);
+    let outcome = super::run_dispatch_and_record_with_submit(
+        &cfg,
+        action.kind(),
+        action.work_id(),
+        &admitted_args(&action),
+        |_, _| untyped(),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(outcome.starts_with("Blocked "), "{outcome}");
+    assert_eq!(
+        effective_gate(&cfg, "#155").as_deref(),
+        Some("native_handoff_unconfirmed")
+    );
+}
+
+#[test]
+fn native_approval_gate_holds_although_the_coordinator_could_run_the_free_route() {
+    let candidates = r#"claude_path = "/bin/sh"
+opencode_path = "/bin/sh"
+
+[[profiles.real.routing.improve_candidates]]
+backend = "claude"
+model = "sonnet"
+priority = 0
+included_in_quota = true
+
+[[profiles.real.routing.improve_candidates]]
+backend = "opencode"
+model = "nous/glm-5.2"
+priority = 10
+requires_approval = true
+"#;
+    let (tmp, cfg) = native_config(candidates);
+    let _availability =
+        crate::test_support::AvailabilityEnvGuard::set(tmp.path().join("availability.json"));
+    let mut mr = needs_fix_mr("#155");
+    mr.review_generation = Some("generation-1".into());
+    let action = crate::controller::NextAction::FixMr {
+        work_id: Some("#155".into()),
+        branch: mr.branch.clone(),
+        mr_url: None,
+        review_generation: Some("generation-1".into()),
+        reason: "test".into(),
+    };
+    let mut args = admitted_args(&action);
+    args.mode = "fix".into();
+    args.dispatch_reason = Some("post_review_repair".into());
+    args.existing_branch = Some(mr.branch.clone());
+    args.expected_review_generation = Some("generation-1".into());
+    // The worker cannot run claude, so the central asks to approve the paid route.
+    let approval = crate::routing::RouteError::ApprovalRequired {
+        backend: "opencode".into(),
+        backend_instance: None,
+        model: Some("nous/glm-5.2".into()),
+        skipped: vec![crate::routing::SkippedBackend {
+            backend: "claude".into(),
+            backend_instance: Some("claude".into()),
+            model: Some("sonnet".into()),
+            reason: "backend CLI not installed".into(),
+            unavailable_until: None,
+        }],
+    };
+    for _ in 0..2 {
+        let outcome = super::run_dispatch_and_record_with_submit(
+            &cfg,
+            "fix_mr",
+            Some("#155"),
+            &args,
+            |_, _| Err(approval.clone().into()),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(outcome.starts_with("Blocked "), "{outcome}");
+    }
+
+    let entries = crate::ledger::read_entries(&cfg).unwrap();
+    assert_eq!(entries.len(), 1, "the gate is written once");
+    let mut snapshot = empty_snapshot();
+    crate::status::project_effective_mr_gates(
+        &cfg,
+        "real",
+        &cfg.profiles["real"],
+        &entries,
+        std::slice::from_ref(&mr),
+        &mut snapshot.blocked_work_items,
+    );
+    assert_eq!(
+        snapshot.blocked_work_items[0].reason_code.as_deref(),
+        Some("policy_approval")
+    );
+    snapshot.merge_requests = vec![mr, needs_fix_mr("#200")];
+    assert_eq!(super::decide_next_action(&snapshot).work_id(), Some("#200"));
+}
+
+#[test]
+fn refused_repair_consumes_no_repair_attempt_or_issue_budget() {
+    let (_tmp, cfg) = native_config("");
+    let mut mr = needs_fix_mr("#155");
+    mr.review_generation = Some("generation-1".into());
+    let action = crate::controller::NextAction::FixMr {
+        work_id: Some("#155".into()),
+        branch: mr.branch.clone(),
+        mr_url: None,
+        review_generation: Some("generation-1".into()),
+        reason: "test".into(),
+    };
+    let mut args = admitted_args(&action);
+    args.dispatch_reason = Some("post_review_repair".into());
+    args.existing_branch = Some(mr.branch.clone());
+    args.expected_review_generation = Some("generation-1".into());
+    let profile = &cfg.profiles["real"];
+    let mut repair =
+        crate::ledger::LedgerEntry::new("real", profile, "codex", "fix", "x", None, None);
+    repair.work_id = Some("#155".into());
+    repair.branch = Some(mr.branch.clone());
+    repair.dispatch_reason = Some("post_review_repair".into());
+    repair.review_contract_version = Some(crate::ledger::CURRENT_REVIEW_CONTRACT_VERSION);
+    repair.review_generation = Some("generation-1".into());
+    repair.attempts_started = Some(1);
+    crate::ledger::append(&cfg, &repair).unwrap();
+
+    let outcome =
+        super::run_dispatch_and_record_with_submit(&cfg, "fix_mr", Some("#155"), &args, |_, _| {
+            Err(no_route(&["already_attempted_after_capability_failure"]).into())
+        })
+        .unwrap()
+        .unwrap();
+    assert!(outcome.starts_with("Blocked "), "{outcome}");
+
+    let entries = crate::ledger::read_entries(&cfg).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(
+        crate::sync::count_current_fix_attempts_for_mrs(&entries, "real", "repo", &[mr])
+            .values()
+            .sum::<usize>(),
+        1
+    );
+    assert_eq!(
+        crate::dispatch::issue_budget_usages(&entries, "real", profile)["#155"].attempts,
+        1
     );
 }
 

@@ -477,8 +477,8 @@ pub(super) fn add_ledger_operations(manifest: &mut CapabilityManifest) {
         streaming: StreamingBehavior::None,
         idempotency: Idempotency::NonIdempotent,
         secret_fields: vec![],
-        remote_disposition: RemoteDisposition::RemoteAvailable,
-        local_only_reason: None,
+        remote_disposition: RemoteDisposition::LocalOnly,
+        local_only_reason: Some(LocalOnlyReason::FilesystemAccessRequired),
         documentation: Some(
             "Release a native routing gate without resetting prior attempts or budgets".to_string(),
         ),

@@ -267,12 +267,7 @@ pub(super) fn detect_stuck_loop(
         {
             break;
         }
-        // A prior selection that reached only local route contention made no
-        // agent call and explicitly deferred itself. It is an expected wait
-        // boundary, not evidence that the controller is spinning without a
-        // state change.
-        if event.event_type == "dispatch_finished" && event.details.contains(": deferred_capacity:")
-        {
+        if history::confirmed_retry(event) {
             break;
         }
         // Live bug (2026-08-04, #531): `defer_if_branch_attached` emits a

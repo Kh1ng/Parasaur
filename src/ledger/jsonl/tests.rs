@@ -341,6 +341,37 @@ fn review_noop_does_not_clear_a_paid_route_policy_gate() {
 }
 
 #[test]
+fn capability_history_route_refusal_gates_the_item_on_both_dispatch_paths() {
+    let profile = ledger_tests::profile();
+    let refusal = |reason: &str| crate::routing::RouteError::NoEligibleBackend {
+        preferred_backend: "codex".into(),
+        preferred_model: None,
+        skipped: vec![crate::routing::SkippedBackend {
+            backend: "codex".into(),
+            backend_instance: None,
+            model: None,
+            reason: reason.into(),
+            unavailable_until: None,
+        }],
+        earliest_reset: None,
+    };
+    let gate = |reason: &str| {
+        let mut entry =
+            super::super::LedgerEntry::new("test", &profile, "auto", "fix", "#651", None, None);
+        entry.work_id = Some("#651".into());
+        entry.record_route_refusal(&refusal(reason));
+        effective_human_gate_from_entries(&[entry], "test", &profile.repo_id, "#651")
+            .and_then(|gate| gate.reason_code)
+    };
+
+    assert_eq!(
+        gate("already_attempted_after_capability_failure").as_deref(),
+        Some("native_route_unavailable")
+    );
+    assert_eq!(gate("backend-wide: authentication_error"), None);
+}
+
+#[test]
 fn route_gate_release_clears_only_native_route_gates() {
     let profile = ledger_tests::profile();
     let mut gate =

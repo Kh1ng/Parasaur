@@ -487,7 +487,7 @@ pub fn plan_remediation(context: RemediationContext<'_>) -> RemediationPlan {
             reference,
             reason_code,
             RemediationAuthority::Operator,
-            "The central found no eligible worker route tied to this work item's routing history; correct worker routing, then release the route gate without resetting attempts",
+            "No eligible route remains: every candidate already failed a capability check for this work item; correct routing, then release the route gate without resetting attempts",
             route_gate_actions(profile_name, work_id),
         ),
         HumanRequiredReason::NativeHandoffUnconfirmed => no_auto(
@@ -680,17 +680,33 @@ mod tests {
 
     #[test]
     fn native_route_gate_release_preserves_attempt_history() {
-        let plan = plan_remediation(RemediationContext {
-            profile_name: "gah",
-            profile: &profile("github", MergePolicy::Auto, true),
-            work_id: Some("#1723"),
-            reference: None,
-            reason_code: HumanRequiredReason::NativeRouteUnavailable,
-            blocker_kind: Some("human_required"),
-            backend: None,
-            model: None,
-        });
-        let RemediationPlan::NoAutomaticRemediation { safe_actions, .. } = plan else {
+        let plans: Vec<_> = [
+            HumanRequiredReason::NativeRouteUnavailable,
+            HumanRequiredReason::NativeHandoffUnconfirmed,
+        ]
+        .into_iter()
+        .map(|reason_code| {
+            plan_remediation(RemediationContext {
+                profile_name: "gah",
+                profile: &profile("github", MergePolicy::Auto, true),
+                work_id: Some("#1723"),
+                reference: None,
+                reason_code,
+                blocker_kind: Some("human_required"),
+                backend: None,
+                model: None,
+            })
+        })
+        .collect();
+        // The server's contract test reads the same plans (nativeDispatchProducer.test.ts).
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/native-route-remediation.json");
+        let actual = serde_json::to_string_pretty(&plans).unwrap() + "\n";
+        if std::env::var_os("PARASAUR_UPDATE_CONTRACT_FIXTURES").is_some() {
+            std::fs::write(&fixture, &actual).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&fixture).unwrap(), actual);
+        let RemediationPlan::NoAutomaticRemediation { safe_actions, .. } = plans[0].clone() else {
             panic!("expected operator-gated remediation");
         };
         assert!(safe_actions.iter().any(|action| {

@@ -37,6 +37,7 @@ pub(crate) use action_execution::{action_dispatch_context, execute_action};
 pub(crate) use native_dispatch::enabled as native_dispatch_enabled;
 #[cfg(unix)]
 pub(crate) use native_dispatch::project_native_holds;
+pub(in crate::controller) use native_refusal::NATIVE_ROUTE_RETRY;
 #[path = "runtime/dispatch_state.rs"]
 mod dispatch_state;
 use dispatch_state::{

@@ -966,6 +966,21 @@ impl LedgerEntry {
                     .unwrap_or_default()
             ));
         }
+        // Every candidate is excluded by this item's own capability history,
+        // so no retry on either dispatch path can route it.
+        let class =
+            if matches!(error, RouteError::NoEligibleBackend { .. }) && error.is_item_scoped() {
+                self.human_required = true;
+                self.human_required_reason_code = Some(
+                    crate::controller::HumanRequiredReason::NativeRouteUnavailable
+                        .as_str()
+                        .to_string(),
+                );
+                self.error_summary = Some(error.to_string());
+                FailureClass::HumanBlocked
+            } else {
+                class
+            };
         self.set_failure(class, FailureStage::Route);
     }
 

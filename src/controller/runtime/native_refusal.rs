@@ -1,5 +1,14 @@
 use anyhow::Result;
 
+/// Reason code of a native refusal whose retry is confirmed safe: the central
+/// answered with a typed fleet refusal or confirmed the start cancelled. Such
+/// an outcome ends a stuck-loop streak, like a capacity deferral.
+pub(in crate::controller) const NATIVE_ROUTE_RETRY: &str = "native_route_retry";
+/// Reason code of an untyped (unconfirmed) native refusal. Counted separately
+/// and escalated after `MAX_UNCONFIRMED_HANDOFFS` in a row.
+const NATIVE_HANDOFF_UNCONFIRMED: &str = "native_handoff_retry";
+const MAX_UNCONFIRMED_HANDOFFS: usize = 3;
+
 pub(super) fn record_terminal_refusal(
     cfg: &crate::config::GahConfig,
     args: &crate::dispatch::DispatchArgs,
@@ -7,86 +16,24 @@ pub(super) fn record_terminal_refusal(
     work_id: Option<&str>,
     route: &crate::routing::RouteError,
 ) -> Result<Option<String>> {
-    let profile = crate::config::get_profile(cfg, &args.profile)?;
     let Some(work_id) = work_id else {
         return defer_unconfirmed(cfg, args, label, None, &anyhow::Error::new(route.clone()));
     };
     if !route.is_item_scoped() {
         return defer_route_refusal(cfg, args, label, Some(work_id), route);
     }
-    let mut entry = crate::ledger::LedgerEntry::new(
-        &args.profile,
-        profile,
-        &args.backend,
-        &args.mode,
-        &args.target,
-        args.run_id.clone(),
-        None,
-    );
-    entry.work_id = Some(work_id.to_string());
-    entry.dispatch_reason = args.dispatch_reason.clone();
+    let mut entry = gate_entry(cfg, args, work_id)?;
     entry.requested_model = args.model.clone();
-    entry.branch = args.existing_branch.clone().or_else(|| args.branch.clone());
-    entry.human_required = true;
+    // The shared projection gates item-scoped refusals on both dispatch paths.
     entry.record_route_refusal(route);
-    let reason_code = match route {
-        crate::routing::RouteError::ApprovalRequired { .. } => {
-            crate::controller::HumanRequiredReason::PolicyApproval
-        }
-        crate::routing::RouteError::NoEligibleBackend { .. } => {
-            crate::controller::HumanRequiredReason::NativeRouteUnavailable
-        }
-    };
-    entry.human_required_reason_code = Some(reason_code.as_str().to_string());
-    if matches!(route, crate::routing::RouteError::NoEligibleBackend { .. }) {
-        entry.error_summary = Some(route.to_string());
-    }
-    entry.set_failure(
-        crate::ledger::FailureClass::HumanBlocked,
-        crate::ledger::FailureStage::Route,
-    );
-    if args.expected_review_generation.is_some()
-        && (args.mode == "review" || args.dispatch_reason.as_deref() == Some("post_review_repair"))
-    {
-        entry.review_contract_version = Some(crate::ledger::REVIEW_CONTRACT_VERSION);
-        entry.review_generation = args.expected_review_generation.clone();
-    }
-
-    let appended = crate::ledger::append_human_gate_if_transition(cfg, &entry)?;
-    let error = anyhow::Error::new(route.clone());
-    let message = entry
-        .error_summary
-        .clone()
-        .unwrap_or_else(|| route.to_string());
-    if appended {
-        crate::events::record_dispatch_error(
-            cfg,
-            crate::events::EventType::HumanRequired,
-            Some(&args.profile),
-            Some(work_id),
-            args.run_id.as_deref(),
-            format!("Blocked {label}: {message}"),
-            Some(reason_code.as_str()),
-            &error,
-        )?;
-    }
-    if appended {
-        crate::notifications::notify_terminal_failure(
-            cfg,
-            profile,
-            crate::notifications::TerminalFailurePayload {
-                profile: &entry.profile,
-                work_id,
-                run_id: args.run_id.as_deref().unwrap_or("unknown"),
-                failure_class: entry.failure_class.as_deref().unwrap_or("backend_error"),
-                failure_stage: entry.failure_stage.as_deref(),
-                attempt_count: entry.attempts_started,
-                error_summary: entry.error_summary.as_deref(),
-                mr_url: entry.mr_url.as_deref().or(entry.branch.as_deref()),
-            },
-        );
-    }
-    Ok(Some(format!("Blocked {label}: {message}")))
+    append_gate(
+        cfg,
+        args,
+        label,
+        work_id,
+        &entry,
+        &anyhow::Error::new(route.clone()),
+    )
 }
 
 pub(super) fn defer_route_refusal(
@@ -96,22 +43,39 @@ pub(super) fn defer_route_refusal(
     work_id: Option<&str>,
     route: &crate::routing::RouteError,
 ) -> Result<Option<String>> {
-    let route_state = super::route_state_fingerprint(cfg, &args.profile, crate::clock::now_utc())
-        .ok()
-        .map(|fingerprint| format!(" route_state={fingerprint}"))
-        .unwrap_or_default();
-    crate::events::record_dispatch_error(
+    record_retry(
         cfg,
-        crate::events::EventType::DispatchFinished,
-        Some(&args.profile),
+        args,
         work_id,
         args.run_id.as_deref(),
-        format!("{label}: native_route_unavailable: {route}{route_state}"),
-        Some("native_handoff_retry"),
+        format!("{label}: native_route_unavailable: {route}"),
+        NATIVE_ROUTE_RETRY,
         &anyhow::Error::new(route.clone()),
     )?;
     Ok(Some(format!(
         "Deferred item {label}: native route is temporarily unavailable: {route}; retry uses bounded backoff"
+    )))
+}
+
+pub(super) fn defer_cancelled(
+    cfg: &crate::config::GahConfig,
+    args: &crate::dispatch::DispatchArgs,
+    label: &str,
+    work_id: Option<&str>,
+    run_id: &str,
+    detail: &str,
+) -> Result<Option<String>> {
+    record_retry(
+        cfg,
+        args,
+        work_id,
+        Some(run_id),
+        format!("{label}: native_handoff_cancelled: {detail}"),
+        NATIVE_ROUTE_RETRY,
+        &anyhow::anyhow!("native start cancelled"),
+    )?;
+    Ok(Some(format!(
+        "Deferred item {label}: native start was confirmed cancelled; retry uses bounded backoff"
     )))
 }
 
@@ -122,11 +86,52 @@ pub(super) fn defer_unconfirmed(
     work_id: Option<&str>,
     error: &anyhow::Error,
 ) -> Result<Option<String>> {
-    let events = crate::events::read_events(cfg)?;
-    let consecutive = consecutive_unconfirmed(&events, &args.profile, work_id);
-    if consecutive + 1 >= MAX_UNCONFIRMED_HANDOFFS {
-        return record_unconfirmed_gate(cfg, args, label, work_id, error, consecutive + 1);
+    if let Some(work_id) = work_id {
+        let attempts =
+            consecutive_unconfirmed(&crate::events::read_events(cfg)?, &args.profile, work_id) + 1;
+        if attempts >= MAX_UNCONFIRMED_HANDOFFS {
+            let mut entry = gate_entry(cfg, args, work_id)?;
+            entry.human_required = true;
+            entry.human_required_reason_code = Some(
+                crate::controller::HumanRequiredReason::NativeHandoffUnconfirmed
+                    .as_str()
+                    .to_string(),
+            );
+            entry.error_summary = Some(format!(
+                "native handoff remained unconfirmed after {attempts} attempts: {error:#}"
+            ));
+            entry.set_failure(
+                crate::ledger::FailureClass::HarnessError,
+                crate::ledger::FailureStage::Route,
+            );
+            return append_gate(cfg, args, label, work_id, &entry, error);
+        }
     }
+    record_retry(
+        cfg,
+        args,
+        work_id,
+        args.run_id.as_deref(),
+        format!("{label}: native_handoff_unconfirmed: {error:#}"),
+        NATIVE_HANDOFF_UNCONFIRMED,
+        error,
+    )?;
+    Ok(Some(format!(
+        "Deferred item {label}: native handoff unconfirmed: {error:#}; retry uses bounded backoff"
+    )))
+}
+
+/// Journal a retryable native outcome with the route-state fingerprint the
+/// backoff reader compares against.
+fn record_retry(
+    cfg: &crate::config::GahConfig,
+    args: &crate::dispatch::DispatchArgs,
+    work_id: Option<&str>,
+    run_id: Option<&str>,
+    details: String,
+    reason_code: &str,
+    error: &anyhow::Error,
+) -> Result<()> {
     let route_state = super::route_state_fingerprint(cfg, &args.profile, crate::clock::now_utc())
         .ok()
         .map(|fingerprint| format!(" route_state={fingerprint}"))
@@ -136,60 +141,49 @@ pub(super) fn defer_unconfirmed(
         crate::events::EventType::DispatchFinished,
         Some(&args.profile),
         work_id,
-        args.run_id.as_deref(),
-        format!("{label}: native_handoff_unconfirmed: {error:#}{route_state}"),
-        Some("native_handoff_retry"),
+        run_id,
+        format!("{details}{route_state}"),
+        Some(reason_code),
         error,
-    )?;
-    Ok(Some(format!(
-        "Deferred item {label}: native handoff unconfirmed: {error:#}; retry uses bounded backoff"
-    )))
+    )
 }
 
-const MAX_UNCONFIRMED_HANDOFFS: usize = 3;
-
+/// Untyped refusals since this item's last other outcome. A confirmed handoff
+/// (`work_deferred`), any other finished dispatch or a gate ends the streak.
 fn consecutive_unconfirmed(
     events: &[crate::events::ControllerEvent],
     profile: &str,
-    work_id: Option<&str>,
+    work_id: &str,
 ) -> usize {
-    let Some(work_id) = work_id else {
-        return 0;
-    };
     let work_id = crate::work_claim::normalize_work_identity(work_id);
     let mut count = 0;
     for event in events.iter().rev().filter(|event| {
         event.profile.as_deref() == Some(profile)
-            && event.event_type == crate::events::EventType::DispatchFinished.as_str()
             && event
                 .work_id
                 .as_deref()
                 .is_some_and(|id| crate::work_claim::normalize_work_identity(id) == work_id)
     }) {
-        if event.reason_code.as_deref() == Some("native_handoff_retry")
-            && event.details.contains("native_handoff_unconfirmed:")
-        {
-            count += 1;
-        } else {
-            break;
+        match event.event_type.as_str() {
+            "dispatch_finished"
+                if event.reason_code.as_deref() == Some(NATIVE_HANDOFF_UNCONFIRMED) =>
+            {
+                count += 1
+            }
+            "dispatch_finished" | "work_deferred" | "human_required" => break,
+            _ => {}
         }
     }
     count
 }
 
-fn record_unconfirmed_gate(
+/// A pre-start gate row: nothing launched (`attempts_started` stays 0), and
+/// review-derived rows carry the selected generation so status projects them.
+fn gate_entry(
     cfg: &crate::config::GahConfig,
     args: &crate::dispatch::DispatchArgs,
-    label: &str,
-    work_id: Option<&str>,
-    error: &anyhow::Error,
-    attempts: usize,
-) -> Result<Option<String>> {
-    let Some(work_id) = work_id else {
-        return Ok(Some(format!(
-            "Deferred item {label}: native handoff unconfirmed: {error:#}; retry uses bounded backoff"
-        )));
-    };
+    work_id: &str,
+) -> Result<crate::ledger::LedgerEntry> {
     let profile = crate::config::get_profile(cfg, &args.profile)?;
     let mut entry = crate::ledger::LedgerEntry::new(
         &args.profile,
@@ -202,45 +196,48 @@ fn record_unconfirmed_gate(
     );
     entry.work_id = Some(work_id.to_string());
     entry.dispatch_reason = args.dispatch_reason.clone();
-    entry.human_required = true;
-    entry.human_required_reason_code = Some(
-        crate::controller::HumanRequiredReason::NativeHandoffUnconfirmed
-            .as_str()
-            .to_string(),
-    );
-    entry.error_summary = Some(format!(
-        "native handoff remained unconfirmed after {attempts} attempts: {error:#}"
-    ));
-    entry.set_failure(
-        crate::ledger::FailureClass::HarnessError,
-        crate::ledger::FailureStage::Route,
-    );
+    entry.branch = args.existing_branch.clone().or_else(|| args.branch.clone());
     if args.expected_review_generation.is_some()
         && (args.mode == "review" || args.dispatch_reason.as_deref() == Some("post_review_repair"))
     {
         entry.review_contract_version = Some(crate::ledger::REVIEW_CONTRACT_VERSION);
         entry.review_generation = args.expected_review_generation.clone();
     }
-    let appended = crate::ledger::append_human_gate_if_transition(cfg, &entry)?;
-    if appended {
+    Ok(entry)
+}
+
+/// Append the gate once per transition; only a new gate journals and notifies.
+fn append_gate(
+    cfg: &crate::config::GahConfig,
+    args: &crate::dispatch::DispatchArgs,
+    label: &str,
+    work_id: &str,
+    entry: &crate::ledger::LedgerEntry,
+    error: &anyhow::Error,
+) -> Result<Option<String>> {
+    let message = entry
+        .error_summary
+        .clone()
+        .unwrap_or_else(|| format!("{error:#}"));
+    if crate::ledger::append_human_gate_if_transition(cfg, entry)? {
         crate::events::record_dispatch_error(
             cfg,
             crate::events::EventType::HumanRequired,
             Some(&args.profile),
             Some(work_id),
             args.run_id.as_deref(),
-            entry.error_summary.clone().unwrap_or_default(),
-            Some(crate::controller::HumanRequiredReason::NativeHandoffUnconfirmed.as_str()),
+            format!("Blocked {label}: {message}"),
+            entry.human_required_reason_code.as_deref(),
             error,
         )?;
         crate::notifications::notify_terminal_failure(
             cfg,
-            profile,
+            crate::config::get_profile(cfg, &args.profile)?,
             crate::notifications::TerminalFailurePayload {
                 profile: &entry.profile,
                 work_id,
                 run_id: args.run_id.as_deref().unwrap_or("unknown"),
-                failure_class: entry.failure_class.as_deref().unwrap_or("harness_error"),
+                failure_class: entry.failure_class.as_deref().unwrap_or("human_blocked"),
                 failure_stage: entry.failure_stage.as_deref(),
                 attempt_count: entry.attempts_started,
                 error_summary: entry.error_summary.as_deref(),
@@ -248,9 +245,7 @@ fn record_unconfirmed_gate(
             },
         );
     }
-    Ok(Some(format!(
-        "Blocked {label}: native handoff remained unconfirmed after {attempts} attempts; {error:#}"
-    )))
+    Ok(Some(format!("Blocked {label}: {message}")))
 }
 
 #[cfg(test)]
