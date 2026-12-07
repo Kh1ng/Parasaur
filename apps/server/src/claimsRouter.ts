@@ -3,8 +3,8 @@ import { ClaimConflictError, type ClaimsService } from './claimsService.js';
 
 /** Central participates under its own identity and locally configured profiles;
  * remote execution nodes participate only under their registry declarations.
- * Profile discovery failure must never grant a local lease. Store mutations
- * remain synchronous after authorization, preserving claim arbitration. */
+ * Profile discovery failure must never grant a local lease. The store runs
+ * mutations one at a time after authorization, preserving claim arbitration. */
 export function claimsRouter(deps: {
   claims: () => ClaimsService;
   localNodeId: string;
@@ -45,10 +45,10 @@ export function claimsRouter(deps: {
       }
       try {
         if (action === 'release') {
-          claims.release(nodeId, profile, workId);
+          await claims.release(nodeId, profile, workId);
           return void res.json({ success: true });
         }
-        return void res.json(claims[action](nodeId, profile, workId, req.body.lease_seconds));
+        return void res.json(await claims[action](nodeId, profile, workId, req.body.lease_seconds));
       } catch (error) {
         if (error instanceof ClaimConflictError) {
           return void res.status(409).json({ error: 'Conflict', message: error.message, held_by: error.heldBy });

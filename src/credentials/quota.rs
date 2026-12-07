@@ -71,7 +71,7 @@ pub(crate) fn refresh(id: &str, path: &Path) -> Result<QuotaObservationRecord> {
             // data; that empty check also clears an earlier exhausted reading.
             (CredentialKind::ApiKey, "mistral", _) => {
                 Ok(crate::usage::mistral_key::budget_exhausted(secret)?
-                    .then(|| exhausted(info, OffsetDateTime::now_utc()))
+                    .then(|| exhausted(info, crate::clock::now_utc()))
                     .into_iter()
                     .collect())
             }
@@ -96,7 +96,7 @@ fn refresh_selected_at(
     if current.revision != selected.revision {
         anyhow::bail!("credential changed during quota check");
     }
-    publish(&selected.info, path, OffsetDateTime::now_utc(), result)
+    publish(&selected.info, path, crate::clock::now_utc(), result)
 }
 
 /// Reuse the cached dashboard session; sign in again only when Mistral rejects
@@ -148,13 +148,13 @@ fn refresh_mistral_login_with(
 // Replacing a key can change its billing account. Clear that source before the
 // replacement is acknowledged; other sources and ambient accounts stay active.
 pub(crate) fn updated(info: &CredentialInfo, path: &Path) -> Result<()> {
-    let mut record = unknown(info, OffsetDateTime::now_utc());
+    let mut record = unknown(info, crate::clock::now_utc());
     record.usage_source = Some("credential_updated".into());
     quota_store::append(path, &record)
 }
 
 pub(crate) fn removed(info: &CredentialInfo, path: &Path) -> Result<()> {
-    let mut record = unknown(info, OffsetDateTime::now_utc());
+    let mut record = unknown(info, crate::clock::now_utc());
     record.usage_source = Some("credential_removed".into());
     quota_store::append(path, &record)
 }

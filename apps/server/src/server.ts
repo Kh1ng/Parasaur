@@ -109,7 +109,7 @@ import { nativeDispatchAuthority, nativeContinuationAuthority } from './nativeDi
 import { runReceiveNativeResult } from './gahCli.js';
 import { chooseDefaultProfile, defaultProfile } from './defaultProfile.js';
 import { nativeWorkerRouter, type NativeWorker } from './nativeWorker.js';
-import { backendForProfile, helperRouteFor, readSettings as readManagerChatSettings, setBackendForProfile, validHelperRoute, writeSettings as writeManagerChatSettings } from './managerChat/settingsStore.js';
+import { backendForProfile, quotaRouteForProfile, helperRouteFor, readSettings as readManagerChatSettings, setBackendForProfile, validHelperRoute, writeSettings as writeManagerChatSettings } from './managerChat/settingsStore.js';
 import { gatewayBaseUrl, gatewayApiKey, gatewayHealth, recall } from './managerChat/memoryGatewayClient.js';
 import { readGatewaySettings, writeGatewaySettings } from './gatewaySettingsStore.js';
 import { detectTailscaleIPv4 } from './tailscaleDetect.js';
@@ -132,7 +132,8 @@ import {
   listChatPrsForProfile as listManagerChatPrs,
   startChatFromPr as startManagerChatFromPr,
   startSeededChat,
-  enqueueManagerWake as enqueueManagerChatWake
+  enqueueManagerWake as enqueueManagerChatWake,
+  findProfileInfo as findChatProfileInfo
 } from './managerChat/ManagerChatManager.js';
 import { ChatRewindError, rewindChatSession, undoChatRewind } from './managerChat/chatRewind.js';
 import { PreviewTargetRefusedError } from './managerChat/previewProxy.js';
@@ -165,6 +166,7 @@ import {
   skillBindingSummary
 } from './skillBank.js';
 import { readLog as readManagerChatLog, visibleEvents as visibleChatEvents } from './managerChat/sessionLog.js';
+import { chatAttachmentRateLimit, createChatAttachmentRouter } from './managerChat/chatAttachmentRoutes.js';
 import {
   getPendingCommits,
   readAdminUpdateState,
@@ -464,6 +466,9 @@ export function createServer(
     };
     if (configDeps.activityFeed?.record(event)) sessionStore.broadcast({ type: 'activity.event', event });
   }));
+  // Attachment uploads and discards write files: rate-limited per client
+  // before auth, so a flood is refused before it costs an auth check.
+  app.use('/api/manager-chat/attachments', chatAttachmentRateLimit());
   // All API reads and mutations share one boundary, including future routes.
   // Direct same-origin loopback access remains local; /health stays public.
   app.use('/api', authMiddleware);
@@ -2381,6 +2386,17 @@ export function createServer(
     try { res.json({ accounts: await chatAccounts(profile, backend, nodeId) }); }
     catch { res.status(502).json({ error: 'chat_accounts_unavailable', message: 'Cannot read accounts on this execution node. Check its connection and Parasaur version, then retry.' }); }
   });
+
+  // Chat attachment uploads (manager chat): one file per request, raw
+  // octet-stream body (see chatAttachmentRoutes.ts). Rate-limited by the
+  // chatAttachmentRateLimit mount above, then the global /api auth
+  // middleware; the router adds its own worker-role refusal.
+  app.use('/api/manager-chat/attachments', createChatAttachmentRouter({
+    defaultProfile,
+    nodeRole: node.role === 'worker' ? 'worker' : 'central',
+    profileExists: async (profile) => !!(await findChatProfileInfo(profile)),
+    defaultBackend: (profile) => quotaRouteForProfile(profile)?.backend ?? backendForProfile(profile)
+  }));
 
   // WP2 chat sessions: a session is one conversation bound to one worktree.
   // List/create/archive are plain REST (the UI's session rail); turns

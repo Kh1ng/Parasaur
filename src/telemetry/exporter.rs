@@ -12,7 +12,6 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use time::format_description::well_known::Rfc3339;
-use time::OffsetDateTime;
 
 /// Cross-process exclusive lock guarding writes into a telemetry repo, so
 /// concurrent exporters (e.g. an automatic post-attempt export racing a
@@ -232,9 +231,9 @@ impl TelemetryExporter {
 
     /// Export telemetry records from ledger entries
     pub fn export_from_entries(&mut self, entries: &[LedgerEntry]) -> Result<()> {
-        let exported_at = OffsetDateTime::now_utc()
+        let exported_at = crate::clock::now_utc()
             .format(&Rfc3339)
-            .unwrap_or_else(|_| OffsetDateTime::now_utc().unix_timestamp().to_string());
+            .unwrap_or_else(|_| crate::clock::now_utc().unix_timestamp().to_string());
 
         let records_to_export = entries
             .iter()
@@ -251,9 +250,9 @@ impl TelemetryExporter {
         &mut self,
         cfg: &crate::config::GahConfig,
     ) -> Result<Option<String>> {
-        let exported_at = OffsetDateTime::now_utc()
+        let exported_at = crate::clock::now_utc()
             .format(&Rfc3339)
-            .unwrap_or_else(|_| OffsetDateTime::now_utc().unix_timestamp().to_string());
+            .unwrap_or_else(|_| crate::clock::now_utc().unix_timestamp().to_string());
         let mut pending = Vec::new();
         let mut watermark: Option<String> = None;
         crate::ledger::visit_entries(cfg, |entry| {
@@ -307,9 +306,9 @@ impl TelemetryExporter {
         &mut self,
         store_records: &[crate::quota_store::QuotaObservationRecord],
     ) -> Result<()> {
-        let exported_at = OffsetDateTime::now_utc()
+        let exported_at = crate::clock::now_utc()
             .format(&Rfc3339)
-            .unwrap_or_else(|_| OffsetDateTime::now_utc().unix_timestamp().to_string());
+            .unwrap_or_else(|_| crate::clock::now_utc().unix_timestamp().to_string());
 
         let new_records = extract_quota_observation_records(store_records, &exported_at)
             .into_iter()

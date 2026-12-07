@@ -6,7 +6,9 @@ import { parseDispatchExecutionOptions } from './dispatchExecutionOptions.js';
  */
 
 import { WebSocket, WebSocketServer } from 'ws';
-import { requiresFleetAuthentication, trustedLanWebSocketMode, webSocketAccessValid, webSocketCanApprovePairing } from './webSocketAuth.js';
+import { requiresFleetAuthentication, trustedLanWebSocketMode, webSocketAccessValid, webSocketCanApprovePairing, webSocketAttachmentPrincipal } from './webSocketAuth.js';
+import { listChatAttachments, mayUseAttachment } from './managerChat/chatAttachments.js';
+import { chatSessionStoreOptions } from './managerChat/chatSessions.js';
 import { SERVER_VERSION } from './server.js';
 import { createServerPushBus } from './serverPushBus.js';
 import type { AuthHealthMonitor } from './authHealth.js';
@@ -509,7 +511,12 @@ async function handleSendCommand(ws: WebSocket, message: Extract<ClientMessage, 
 
 async function handleManagerChatSend(ws: WebSocket, message: Extract<ClientMessage, { type: 'manager.chat.send' }>, requestId: string) {
   try {
-    const { turn, cancelled } = await sendManagerChatMessage(message.profile, message.message, requestId, message.sessionId, undefined, message.nodeId);
+    // The WS principal rides the send: the manager applies the attachment
+    // access rule (mayUseAttachment) to this message's ids and to every
+    // earlier attachment a text-only follow-up would replay.
+    const principal = webSocketAttachmentPrincipal(ws);
+    if (!principal) throw new Error('This connection is no longer authorized.');
+    const { turn, cancelled } = await sendManagerChatMessage(message.profile, message.message, requestId, message.sessionId, undefined, message.nodeId, { attachmentPrincipal: principal }, message.attachments);
 
     // Send a reply for both outcomes: a cancelled turn reports its partial
     // text plus `cancelled: true` so the client can resolve its in-flight
@@ -576,12 +583,28 @@ async function handleManagerChatSteer(ws: WebSocket, message: Extract<ClientMess
 
 async function handleManagerChatHistoryRequest(ws: WebSocket, message: Extract<ClientMessage, { type: 'manager.chat.historyRequest' }>, requestId: string) {
   const view = getManagerChatSessionView(message.profile, message.sessionId);
+  // The same attachment access rule as send, applied to descriptors: the
+  // owner sees everything, a paired device or GitLab identity its own
+  // uploads, a credentialless socket none. Descriptors whose bytes are gone
+  // are marked unavailable instead of rendering as usable files.
+  const principal = webSocketAttachmentPrincipal(ws) ?? { kind: 'credentialless' as const };
+  const stored = new Map(listChatAttachments(message.profile, message.sessionId ?? 'default', chatSessionStoreOptions)
+    .map((attachment) => [attachment.id, attachment]));
+  const turns = view.turns.map((turn) => {
+    if (!turn.attachments || turn.attachments.length === 0) return turn;
+    const visible = turn.attachments.flatMap((attachment) => {
+      const current = stored.get(attachment.id);
+      if (!current) return principal.kind === 'owner' ? [{ ...attachment, unavailable: true }] : [];
+      return mayUseAttachment(principal, current.uploadedBy) ? [attachment] : [];
+    });
+    return { ...turn, attachments: visible.length > 0 ? visible : undefined };
+  });
   const payload: ServerMessage = {
     type: 'manager.chat.history',
     requestId,
     profile: message.profile,
     ...(message.sessionId ? { sessionId: message.sessionId } : {}),
-    turns: view.turns,
+    turns,
     cursor: view.cursor,
     streaming: view.streaming,
     permission: view.permission,

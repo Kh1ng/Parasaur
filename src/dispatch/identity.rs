@@ -1,9 +1,7 @@
-use std::time::{SystemTime, UNIX_EPOCH};
-
 pub(in crate::dispatch) fn timestamp() -> String {
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+    let seconds: u64 = crate::clock::now_utc()
+        .unix_timestamp()
+        .try_into()
+        .unwrap_or_default();
     format!("{seconds}-{}", uuid::Uuid::new_v4().simple())
 }

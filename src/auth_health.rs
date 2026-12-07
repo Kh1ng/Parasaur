@@ -359,9 +359,9 @@ pub fn classify_opencode(auth_list: &str, models: &str) -> Vec<(String, AuthHeal
 /// Whether a failed chat turn or dispatch attempt failed to authenticate.
 /// Uses the dispatch failure parser's markers so there is one list.
 pub fn is_auth_failure(backend: &str, text: &str) -> bool {
-    crate::quota_parser::parse(backend, text, time::OffsetDateTime::now_utc()).is_some_and(
-        |failure| failure.kind == crate::quota_parser::FailureKind::AuthenticationError,
-    )
+    crate::quota_parser::parse(backend, text, crate::clock::now_utc()).is_some_and(|failure| {
+        failure.kind == crate::quota_parser::FailureKind::AuthenticationError
+    })
 }
 
 fn run(executable: &Path, args: &[&str], env: &[(&str, &Path)]) -> Option<std::process::Output> {
@@ -666,7 +666,7 @@ fn claude_instance_probes_with(
 /// Every login this node can check, plus logins dispatch found dead.
 /// Backends whose CLI is not installed are skipped, not reported missing.
 pub fn probe_node() -> AuthHealthReport {
-    let now = time::OffsetDateTime::now_utc();
+    let now = crate::clock::now_utc();
     let mut probes = Vec::new();
     if let Ok(config) = crate::config::load(None) {
         probes.extend(claude_instance_probes(&config));

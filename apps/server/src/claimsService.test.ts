@@ -13,87 +13,87 @@ function tempClaimsPath(): string {
   return join(mkdtempSync(join(tmpdir(), 'gah-claims-test-')), 'claims-config.json');
 }
 
-test('a fresh claim is granted and reports the claiming node', () => {
+test('a fresh claim is granted and reports the claiming node', async () => {
   const service = new ClaimsService(tempClaimsPath());
-  const lease = service.acquire('node-a', 'gah', 'ticket-1');
+  const lease = await service.acquire('node-a', 'gah', 'ticket-1');
   assert.equal(lease.node_id, 'node-a');
   assert.equal(lease.profile, 'gah');
   assert.equal(lease.work_id, 'ticket-1');
   assert.ok(Date.parse(lease.expires_at) > Date.now());
 });
 
-test('a second node cannot acquire a claim already held by another node', () => {
+test('a second node cannot acquire a claim already held by another node', async () => {
   const service = new ClaimsService(tempClaimsPath());
-  service.acquire('node-a', 'gah', 'ticket-1');
-  assert.throws(() => service.acquire('node-b', 'gah', 'ticket-1'), ClaimConflictError);
+  await service.acquire('node-a', 'gah', 'ticket-1');
+  await assert.rejects(async () => service.acquire('node-b', 'gah', 'ticket-1'), ClaimConflictError);
 });
 
-test('the same node re-acquiring its own claim is idempotent, not a conflict', () => {
+test('the same node re-acquiring its own claim is idempotent, not a conflict', async () => {
   const service = new ClaimsService(tempClaimsPath());
-  const first = service.acquire('node-a', 'gah', 'ticket-1');
-  const second = service.acquire('node-a', 'gah', 'ticket-1');
+  const first = await service.acquire('node-a', 'gah', 'ticket-1');
+  const second = await service.acquire('node-a', 'gah', 'ticket-1');
   assert.equal(second.node_id, 'node-a');
   assert.equal(second.claimed_at, first.claimed_at, 'claimed_at must not reset on idempotent re-acquire');
 });
 
-test('different profiles with the same work_id do not collide', () => {
+test('different profiles with the same work_id do not collide', async () => {
   const service = new ClaimsService(tempClaimsPath());
-  service.acquire('node-a', 'gah', 'ticket-1');
+  await service.acquire('node-a', 'gah', 'ticket-1');
   // Must not throw -- distinct (profile, work_id) key.
-  const lease = service.acquire('node-b', 'sportsball', 'ticket-1');
+  const lease = await service.acquire('node-b', 'sportsball', 'ticket-1');
   assert.equal(lease.node_id, 'node-b');
 });
 
-test('renew extends expiry and requires holding the claim', () => {
+test('renew extends expiry and requires holding the claim', async () => {
   const service = new ClaimsService(tempClaimsPath());
-  const acquired = service.acquire('node-a', 'gah', 'ticket-1', 60);
-  const renewed = service.renew('node-a', 'gah', 'ticket-1', 120);
+  const acquired = await service.acquire('node-a', 'gah', 'ticket-1', 60);
+  const renewed = await service.renew('node-a', 'gah', 'ticket-1', 120);
   assert.ok(Date.parse(renewed.expires_at) >= Date.parse(acquired.expires_at));
-  assert.throws(() => service.renew('node-b', 'gah', 'ticket-1'), ClaimConflictError, 'a node that never held the claim cannot renew it');
+  await assert.rejects(async () => service.renew('node-b', 'gah', 'ticket-1'), ClaimConflictError, 'a node that never held the claim cannot renew it');
 });
 
-test('renewing a nonexistent claim is a conflict, not a silent success', () => {
+test('renewing a nonexistent claim is a conflict, not a silent success', async () => {
   const service = new ClaimsService(tempClaimsPath());
-  assert.throws(() => service.renew('node-a', 'gah', 'never-claimed'), ClaimConflictError);
+  await assert.rejects(async () => service.renew('node-a', 'gah', 'never-claimed'), ClaimConflictError);
 });
 
-test('release is idempotent and a no-op for a claim you never held', () => {
+test('release is idempotent and a no-op for a claim you never held', async () => {
   const service = new ClaimsService(tempClaimsPath());
-  service.acquire('node-a', 'gah', 'ticket-1');
-  service.release('node-b', 'gah', 'ticket-1'); // no-op, must not throw or steal
+  await service.acquire('node-a', 'gah', 'ticket-1');
+  await service.release('node-b', 'gah', 'ticket-1'); // no-op, must not throw or steal
   assert.equal(service.getLease('gah', 'ticket-1')?.node_id, 'node-a');
-  service.release('node-a', 'gah', 'ticket-1');
+  await service.release('node-a', 'gah', 'ticket-1');
   assert.equal(service.getLease('gah', 'ticket-1'), undefined);
-  service.release('node-a', 'gah', 'ticket-1'); // already gone, still must not throw
+  await service.release('node-a', 'gah', 'ticket-1'); // already gone, still must not throw
 });
 
-test('an expired claim is treated as available for a different node', () => {
+test('an expired claim is treated as available for a different node', async () => {
   // The server clamps lease_seconds to a minimum, so a real acquire can't
   // produce an already-expired lease -- simulate the clock instead by
   // rewriting the persisted file's expires_at into the past directly.
   const path = tempClaimsPath();
   const service = new ClaimsService(path);
-  service.acquire('node-a', 'gah', 'ticket-1', 60);
+  await service.acquire('node-a', 'gah', 'ticket-1', 60);
 
   const data = JSON.parse(readFileSync(path, 'utf8'));
   data.leases[0].expires_at = new Date(Date.now() - 1000).toISOString();
   writeFileSync(path, JSON.stringify(data));
 
   const reloaded = new ClaimsService(path);
-  const lease = reloaded.acquire('node-b', 'gah', 'ticket-1');
+  const lease = await reloaded.acquire('node-b', 'gah', 'ticket-1');
   assert.equal(lease.node_id, 'node-b', 'an expired lease must not block a new acquire');
 });
 
-test('claims persist across ClaimsService instances backed by the same file', () => {
+test('claims persist across ClaimsService instances backed by the same file', async () => {
   const path = tempClaimsPath();
   const first = new ClaimsService(path);
-  first.acquire('node-a', 'gah', 'ticket-1');
+  await first.acquire('node-a', 'gah', 'ticket-1');
 
   const second = new ClaimsService(path);
   assert.equal(second.getLease('gah', 'ticket-1')?.node_id, 'node-a');
 });
 
-test('a corrupt claims store fails loudly and is never overwritten', () => {
+test('a corrupt claims store fails loudly and is never overwritten', async () => {
   const path = tempClaimsPath();
   const corrupt = '{not json';
   writeFileSync(path, corrupt);
@@ -107,14 +107,14 @@ test('a corrupt claims store fails loudly and is never overwritten', () => {
   assert.equal(readFileSync(path, 'utf8'), corrupt);
 });
 
-test('claims use atomic owner-only replacement', { skip: process.platform === 'win32' }, () => {
+test('claims use atomic owner-only replacement', { skip: process.platform === 'win32' }, async () => {
   const path = tempClaimsPath();
   const service = new ClaimsService(path);
-  service.acquire('node-a', 'gah', 'ticket-1');
+  await service.acquire('node-a', 'gah', 'ticket-1');
   const oldContents = readFileSync(path, 'utf8');
   const oldFile = openSync(path, 'r');
   try {
-    service.acquire('node-a', 'gah', 'ticket-2');
+    await service.acquire('node-a', 'gah', 'ticket-2');
     assert.equal(readFileSync(oldFile, 'utf8'), oldContents, 'an open descriptor keeps the pre-rename file');
   } finally {
     closeSync(oldFile);
@@ -126,18 +126,18 @@ test('claims use atomic owner-only replacement', { skip: process.platform === 'w
   assert.deepEqual(readdirSync(join(path, '..')).filter(name => name.includes('.tmp-')), []);
 });
 
-test('independent writers are explicitly last-write-wins and leave valid JSON', () => {
+test('independent writers are explicitly last-write-wins and leave valid JSON', async () => {
   const path = tempClaimsPath();
   const first = new ClaimsService(path);
-  first.acquire('node-a', 'gah', 'ticket-1');
+  await first.acquire('node-a', 'gah', 'ticket-1');
 
   // The second writer loads the state holding ticket-1, then the first
   // writer records ticket-3 before the second writer saves. The second
   // writer's whole-file replacement clobbers ticket-3: last write wins,
   // and the store stays valid JSON either way.
   const second = new ClaimsService(path);
-  first.acquire('node-a', 'gah', 'ticket-3');
-  second.acquire('node-b', 'gah', 'ticket-2');
+  await first.acquire('node-a', 'gah', 'ticket-3');
+  await second.acquire('node-b', 'gah', 'ticket-2');
 
   const stored = JSON.parse(readFileSync(path, 'utf8'));
   assert.deepEqual(
@@ -145,4 +145,12 @@ test('independent writers are explicitly last-write-wins and leave valid JSON', 
     ['ticket-1', 'ticket-2']
   );
   assert.equal(new ClaimsService(path).getLease('gah', 'ticket-2')?.node_id, 'node-b');
+});
+
+test('two nodes acquiring the same work while a commit is in flight get exactly one lease', async () => {
+  const service = new ClaimsService(tempClaimsPath());
+  const results = await Promise.allSettled([service.acquire('node-a', 'gah', 'ticket-1'), service.acquire('node-b', 'gah', 'ticket-1')]);
+  assert.deepEqual(results.map(result => result.status), ['fulfilled', 'rejected']);
+  assert.ok((results[1] as PromiseRejectedResult).reason instanceof ClaimConflictError);
+  assert.equal(service.getLease('gah', 'ticket-1')?.node_id, 'node-a');
 });

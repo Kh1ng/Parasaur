@@ -405,6 +405,7 @@ fn repair_truncated_tail_at(path: &Path, dry_run: bool) -> Result<TailRepair> {
         path.file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("ledger"),
+        // host-clock: prevents backup-name collisions when a test clock is frozen.
         OffsetDateTime::now_utc().unix_timestamp_nanos(),
     ));
     if !dry_run {

@@ -638,7 +638,7 @@ pub fn refresh_codex_quota(
         CODEX_QUOTA_TIMEOUT,
         environment,
     )?;
-    let windows = codex_rate_limit_windows(&response, model, time::OffsetDateTime::now_utc());
+    let windows = codex_rate_limit_windows(&response, model, crate::clock::now_utc());
     if windows.is_empty() {
         anyhow::bail!("Codex app-server returned no rate-limit data");
     }

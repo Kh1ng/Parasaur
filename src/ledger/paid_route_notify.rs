@@ -34,7 +34,7 @@ pub(crate) fn notify_paid_route_skips(
     let (Some(work_id), Some(diagnostics)) = (entry.work_id.as_deref(), diagnostics) else {
         return;
     };
-    let now = OffsetDateTime::now_utc();
+    let now = crate::clock::now_utc();
     let alternative = diagnostics
         .candidates
         .iter()
