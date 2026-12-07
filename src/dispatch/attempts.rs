@@ -269,7 +269,7 @@ pub(super) fn external_env_vars_for_work_item(
     let Some(work_id) = work_id else {
         return Vec::new();
     };
-    let Ok(entries) = ledger::read_entries(cfg) else {
+    let Ok(entries) = ledger::read_external_approval_entries(cfg) else {
         return Vec::new();
     };
     let allowed = ledger::active_external_approval_env_vars_from_entries(

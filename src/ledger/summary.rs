@@ -1249,14 +1249,16 @@ pub fn usage_summary_for_backend(
     model: Option<&str>,
     session_id: Option<&str>,
 ) -> Result<BackendUsageSummary> {
-    let entries = read_entries(cfg)?;
     let cutoff = (OffsetDateTime::now_utc() - time::Duration::days(7))
         .format(&Rfc3339)
         .unwrap_or_default();
     let mut out = BackendUsageSummary::default();
-    for entry in &entries {
+    // Streamed: every dispatch worker calls this, so a full copy of the
+    // ledger per worker scaled peak memory with history x workers (#1681).
+    super::visit_entries(cfg, |entry| {
+        let entry = &entry;
         if is_capacity_deferral(entry) {
-            continue;
+            return Ok(());
         }
         let same_backend = entry.effective_backend == backend;
         let same_model = model
@@ -1288,7 +1290,8 @@ pub fn usage_summary_for_backend(
                 out.strong_runs_this_session += 1;
             }
         }
-    }
+        Ok(())
+    })?;
     Ok(out)
 }
 

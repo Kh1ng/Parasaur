@@ -4,7 +4,6 @@ use std::io::Write;
 #[test]
 #[ignore = "controlled memory probe; requires PARASAUR_TEST_LEDGER_MEMORY_RESULT"]
 fn active_workers_do_not_need_full_ledger_snapshots() {
-    let _lock = serial();
     let result = std::env::var("PARASAUR_TEST_LEDGER_MEMORY_RESULT")
         .expect("measurement output path required");
     let workers: usize = std::env::var("PARASAUR_TEST_LEDGER_MEMORY_WORKERS")
@@ -17,6 +16,35 @@ fn active_workers_do_not_need_full_ledger_snapshots() {
         .parse()
         .unwrap();
     assert!((1..=48).contains(&passes));
+    measure_controller_memory(workers, passes, 64, &result);
+}
+
+/// Issue #1681: each dispatch worker used to parse the whole ledger several
+/// times while its backend ran, so peak RSS grew with history x workers
+/// (about 4.4x a 64 MiB ledger at four workers). Workers now stream or
+/// filter the ledger; only the controller thread holds one copy at a time.
+#[test]
+fn parallel_workers_do_not_each_materialize_the_ledger() {
+    let tmp = test_tempdir();
+    let result = tmp.path().join("report.json");
+    let sample = measure_controller_memory(4, 1, 128, result.to_str().unwrap());
+    let peak_bytes = sample["peakRssKiB"].as_u64().unwrap() * 1024;
+    let ledger_bytes = sample["ledgerBytes"].as_u64().unwrap();
+    assert!(
+        peak_bytes < 2 * ledger_bytes,
+        "controller peak RSS {peak_bytes} B is not bounded by 2x the {ledger_bytes} B ledger: {sample}"
+    );
+}
+
+/// Run a real controller with `workers` blocked fake-provider workers over a
+/// ledger of `entries` 512 KiB records; return the last /proc sample.
+fn measure_controller_memory(
+    workers: usize,
+    passes: usize,
+    entries: usize,
+    result: &str,
+) -> serde_json::Value {
+    let _lock = serial();
     let tmp = test_tempdir();
     let (repo, home, cfg) = setup_fix_dispatch_repo(&tmp, "validation_commands = [\"true\"]\n");
     fs::create_dir_all(repo.join("docs/tickets")).unwrap();
@@ -37,7 +65,7 @@ fn active_workers_do_not_need_full_ledger_snapshots() {
     entry.error_summary = Some("x".repeat(512 * 1024));
     let ledger = tmp.path().join("ledger.jsonl");
     let mut file = fs::File::create(&ledger).unwrap();
-    for id in 0..64 {
+    for id in 0..entries {
         entry.work_id = Some(format!("FIXTURE-{id}"));
         serde_json::to_writer(&mut file, &entry).unwrap();
         writeln!(file).unwrap();
@@ -160,4 +188,5 @@ fn active_workers_do_not_need_full_ledger_snapshots() {
             "probe requires real pass boundaries; use the debug binary with its explicit fixture hook");
         assert!(log.contains("factory module disabled; stopping before another iteration"));
     }
+    samples.pop().unwrap()
 }
