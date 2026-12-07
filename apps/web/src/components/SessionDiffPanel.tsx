@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { FileDiff, RefreshCw, X } from 'lucide-react';
 import type { GitDiffResult } from '@git-agent-harness/contracts';
 import { gahApi } from '../api/client.js';
-import { DiffView } from './DiffView.js';
+import { DiffViewSafe } from './DiffView.js';
 import { formatLineRange, type DiffComment, type DiffLineSelection } from '../lib/diffComments.js';
 
 interface SessionDiffPanelProps {
@@ -17,9 +17,12 @@ interface SessionDiffPanelProps {
 
 /** Diff of a chat session's own worktree (uncommitted changes, or the branch
  * against its base). Line selections become pending review comments via
- * onAddComment; the chat page attaches them to the next outgoing message. */
+ * onAddComment; the chat page attaches them to the next outgoing message.
+ * The parent keys this component by checkout identity so a project, node or
+ * session switch never leaves the previous patch selectable. */
 export function SessionDiffPanel({ profile, sessionId, nodeId, onAddComment, onClose }: SessionDiffPanelProps) {
   const [mode, setMode] = useState<'worktree' | 'base'>('worktree');
+  const [whitespace, setWhitespace] = useState(false);
   const [diff, setDiff] = useState<GitDiffResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -33,7 +36,7 @@ export function SessionDiffPanel({ profile, sessionId, nodeId, onAddComment, onC
     setLoading(true);
     setError(null);
     gahApi
-      .getGitDiff(profile, { sessionId: sessionId ?? undefined, nodeId, mode })
+      .getGitDiff(profile, { sessionId: sessionId ?? undefined, nodeId, mode, whitespace })
       .then((result) => {
         if (mine !== requestRef.current) return;
         setDiff(result);
@@ -45,7 +48,7 @@ export function SessionDiffPanel({ profile, sessionId, nodeId, onAddComment, onC
       .finally(() => {
         if (mine === requestRef.current) setLoading(false);
       });
-  }, [profile, sessionId, nodeId, mode, refreshKey]);
+  }, [profile, sessionId, nodeId, mode, whitespace, refreshKey]);
 
   const submitComment = () => {
     if (!selection || !commentText.trim()) return;
@@ -84,11 +87,23 @@ export function SessionDiffPanel({ profile, sessionId, nodeId, onAddComment, onC
           </p>
         )}
         {diff?.readOnly && <p className="mb-2 text-xs text-warning">This session is read-only; showing its recorded branch only.</p>}
+        {diff?.truncated && (
+          <p role="status" className="mb-2 rounded-md border border-warning/40 bg-warning/10 px-2 py-1 text-xs text-warning">
+            The diff exceeded the server's size or file budget and was cut short.
+          </p>
+        )}
+        {!!diff?.hiddenFiles?.length && (
+          <p role="status" className="mb-2 rounded-md border border-subtle bg-raised px-2 py-1 text-xs text-muted">
+            Hidden (sensitive path, content never read): {diff.hiddenFiles.join(', ')}
+          </p>
+        )}
         {diff && (
-          <DiffView
+          <DiffViewSafe
             patch={diff.patch}
             emptyMessage={mode === 'worktree' ? 'No uncommitted changes.' : 'No committed changes against the base.'}
             onSelectLines={setSelection}
+            hideWhitespace={whitespace}
+            onToggleWhitespace={setWhitespace}
           />
         )}
         {selection && (

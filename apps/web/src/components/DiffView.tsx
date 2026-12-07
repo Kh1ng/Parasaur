@@ -1,14 +1,6 @@
-import { useEffect, useMemo, useState } from 'react';
+import { Component, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ChevronDown, ChevronRight, Columns, Eye, EyeOff, FileDiff, MessageSquarePlus, Rows, X } from 'lucide-react';
-import {
-  applyHideWhitespace,
-  countAdded,
-  countDeleted,
-  countDiffLines,
-  parseUnifiedDiff,
-  type DiffFile,
-  type DiffLine
-} from '../lib/diff.js';
+import { diffFileStats, parseUnifiedDiff, type DiffFile, type DiffLine } from '../lib/diff.js';
 import { formatLineRange, type DiffLineSelection } from '../lib/diffComments.js';
 
 export interface DiffViewProps {
@@ -21,15 +13,32 @@ export interface DiffViewProps {
   onSelectLines?: (selection: DiffLineSelection | null) => void;
   /** Files with more content lines than this start collapsed. Default 400. */
   collapseThreshold?: number;
+  /** Cap on total rendered rows across all files; more files load on
+   * demand. Default 2000. */
+  maxRenderedRows?: number;
+  /** Server-side `git diff -w` state; the toggle refetches via
+   * onToggleWhitespace. When no handler is given the toggle is hidden. */
+  hideWhitespace?: boolean;
+  onToggleWhitespace?: (hide: boolean) => void;
   className?: string;
   emptyMessage?: string;
 }
 
+/** Selection is tracked by file, side and real line number -- never by row
+ * index -- so it stays correct across hunks, layouts and whitespace refetches. */
 interface Selection {
   path: string;
-  /** Index into the file's flattened line list. */
-  anchor: number;
-  current: number;
+  side: 'old' | 'new';
+  anchorLine: number;
+  currentLine: number;
+}
+
+interface RowEntry {
+  key: string;
+  path: string;
+  side: 'old' | 'new';
+  number: number;
+  line: DiffLine;
 }
 
 interface SplitRow {
@@ -63,8 +72,23 @@ function toSplitRows(lines: DiffLine[]): SplitRow[] {
   return rows;
 }
 
-function flattenLines(file: DiffFile): DiffLine[] {
-  return file.hunks.flatMap((hunk) => hunk.lines);
+/** One selectable entry per rendered row button, in display order. */
+function fileEntries(file: DiffFile, layout: 'unified' | 'split'): RowEntry[] {
+  const entries: RowEntry[] = [];
+  for (const hunk of file.hunks) {
+    for (const line of hunk.lines) {
+      if (line.type === 'meta') continue;
+      // Unified: del rows select on the old side, everything else on new.
+      // Split: del/context rows own the left (old) button, add rows the
+      // right (new) button -- one button per row either way.
+      const splitSide = line.type === 'add' ? 'new' : 'old';
+      const side = layout === 'split' ? splitSide : line.type === 'del' ? 'old' : 'new';
+      const number = side === 'old' ? line.oldLine : line.newLine;
+      if (number === null) continue;
+      entries.push({ key: `${file.path}|${side}|${number}`, path: file.path, side, number, line });
+    }
+  }
+  return entries;
 }
 
 function lineClass(line: DiffLine | null): string {
@@ -88,125 +112,189 @@ function marker(line: DiffLine | null): string {
   return ' ';
 }
 
-const STATUS_LABEL: Record<DiffFile['status'], string> = {
-  added: 'added',
-  deleted: 'deleted',
-  modified: 'modified',
-  renamed: 'renamed'
-};
-
 function statusClass(status: DiffFile['status']): string {
   if (status === 'added') return 'text-good';
-  if (status === 'deleted') return 'text-critical';
-  if (status === 'renamed') return 'text-accent';
+  if (status === 'deleted' || status === 'binary') return 'text-critical';
+  if (status === 'renamed' || status === 'copied') return 'text-accent';
   return 'text-muted';
 }
 
-function buildSelection(file: DiffFile, selection: Selection): DiffLineSelection {
-  const lines = flattenLines(file);
-  const from = Math.min(selection.anchor, selection.current);
-  const to = Math.max(selection.anchor, selection.current);
-  const picked = lines.slice(from, to + 1).filter((line) => line.type !== 'meta');
-  const side: 'old' | 'new' = picked.every((line) => line.type === 'del') ? 'old' : 'new';
-  const numberOf = (line: DiffLine) => (side === 'old' ? line.oldLine : line.newLine) ?? 0;
-  const first = picked[0];
-  const last = picked[picked.length - 1];
+/** Builds the comment selection from the current range; returns null when
+ * the pick has no real line numbers (never emits line 0). */
+function buildSelection(file: DiffFile, layout: 'unified' | 'split', selection: Selection): DiffLineSelection | null {
+  const entries = fileEntries(file, layout).filter(
+    (entry) => entry.side === selection.side
+      && entry.number >= Math.min(selection.anchorLine, selection.currentLine)
+      && entry.number <= Math.max(selection.anchorLine, selection.currentLine)
+  );
+  if (entries.length === 0) return null;
+  const startLine = entries[0].number;
+  const endLine = entries[entries.length - 1].number;
+  if (startLine < 1 || endLine < 1) return null;
   return {
     path: file.path,
-    side,
-    startLine: numberOf(first),
-    endLine: numberOf(last),
-    lines: picked.map((line) => line.text)
+    side: selection.side,
+    startLine,
+    endLine,
+    lines: entries.map((entry) => `${marker(entry.line)}${entry.line.text}`)
   };
 }
 
+/** Renders the raw patch if the viewer itself ever throws, so a diff is
+ * never lost to a blank screen. */
+class DiffErrorBoundary extends Component<{ patch: string; children: ReactNode }, { error: Error | null }> {
+  state: { error: Error | null } = { error: null };
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="rounded-md border border-critical/40 bg-critical/10 p-3">
+          <p className="mb-2 text-xs text-critical">The diff viewer hit an error; showing the raw patch.</p>
+          <pre className="max-h-96 overflow-auto whitespace-pre-wrap text-[11px] text-secondary">{this.props.patch}</pre>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+/** DiffView wrapped in an error boundary; use this at the call sites. */
+export function DiffViewSafe(props: DiffViewProps) {
+  return (
+    <DiffErrorBoundary patch={props.patch}>
+      <DiffView {...props} />
+    </DiffErrorBoundary>
+  );
+}
+
 /** Reusable unified-diff viewer: per-file sections, line numbers, add/remove
- * colouring from the theme tokens, unified/split toggle, hide-whitespace
- * toggle, collapsed large files, and optional line-range selection for
- * review comments. */
+ * colouring from the theme tokens, unified/split toggle, server-side
+ * hide-whitespace toggle, collapsed large files, a total rendered-row cap,
+ * and keyboard-navigable line-range selection for review comments. */
 export function DiffView({
   patch,
   showControls = true,
   onSelectLines,
   collapseThreshold = 400,
+  maxRenderedRows = 2000,
+  hideWhitespace = false,
+  onToggleWhitespace,
   className = '',
   emptyMessage = 'No diff.'
 }: DiffViewProps) {
   const [layout, setLayout] = useState<'unified' | 'split'>('unified');
-  const [hideWhitespace, setHideWhitespace] = useState(false);
-  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [rowBudget, setRowBudget] = useState(maxRenderedRows);
   const [selection, setSelection] = useState<Selection | null>(null);
+  const [activeKey, setActiveKey] = useState<string | null>(null);
+  const buttonRefs = useRef(new Map<string, HTMLButtonElement>());
 
   const files = useMemo(() => parseUnifiedDiff(patch), [patch]);
-  const visibleFiles = useMemo(
-    () => (hideWhitespace ? files.map(applyHideWhitespace).filter((file) => file.hunks.length > 0) : files),
-    [files, hideWhitespace]
-  );
 
-  // A new patch (or a first render) resets collapse state to "large files
-  // collapsed" and drops any stale selection.
+  // A new patch (or a whitespace refetch) resets collapse, budget and any
+  // stale selection so nothing from the previous target stays selectable.
   useEffect(() => {
-    setCollapsed(new Set(files.filter((file) => countDiffLines(file) > collapseThreshold).map((file) => file.path)));
+    setExpanded(new Set());
+    setRowBudget(maxRenderedRows);
     setSelection(null);
-  }, [files, collapseThreshold]);
+    setActiveKey(null);
+  }, [patch, hideWhitespace, maxRenderedRows]);
 
   const selectable = onSelectLines !== undefined;
 
-  const handleLineClick = (file: DiffFile, index: number, shiftKey: boolean) => {
-    if (!selectable) return;
+  const navEntries = useMemo(
+    () => files.filter((file) => diffFileStats(file).total <= collapseThreshold || expanded.has(file.path)).flatMap((file) => fileEntries(file, layout)),
+    [files, layout, expanded, collapseThreshold]
+  );
+
+  const pick = (entry: RowEntry, extend: boolean) => {
     setSelection((previous) => {
-      if (shiftKey && previous && previous.path === file.path) {
-        return { ...previous, current: index };
+      if (extend && previous && previous.path === entry.path && previous.side === entry.side) {
+        return { ...previous, currentLine: entry.number };
       }
-      return { path: file.path, anchor: index, current: index };
+      return { path: entry.path, side: entry.side, anchorLine: entry.number, currentLine: entry.number };
     });
   };
 
-  const isSelected = (file: DiffFile, index: number) =>
-    !!selection && selection.path === file.path && index >= Math.min(selection.anchor, selection.current) && index <= Math.max(selection.anchor, selection.current);
+  const onButtonKeyDown = (event: React.KeyboardEvent, entry: RowEntry) => {
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+    event.preventDefault();
+    const index = navEntries.findIndex((candidate) => candidate.key === entry.key);
+    const next = navEntries[Math.min(navEntries.length - 1, Math.max(0, index + (event.key === 'ArrowDown' ? 1 : -1)))];
+    if (!next) return;
+    setActiveKey(next.key);
+    buttonRefs.current.get(next.key)?.focus();
+    if (event.shiftKey) {
+      // Extend the range from the existing anchor, or anchor at the row the
+      // navigation started from when no selection exists yet.
+      setSelection((previous) => {
+        const base = previous && previous.path === next.path && previous.side === next.side
+          ? previous
+          : { path: entry.path, side: entry.side, anchorLine: entry.number, currentLine: entry.number };
+        return { ...base, currentLine: next.number };
+      });
+    }
+  };
 
-  const gutter = (file: DiffFile, index: number, line: DiffLine | null, side: 'old' | 'new') => {
-    const number = line === null ? null : side === 'old' ? line.oldLine : line.newLine;
-    const selected = index >= 0 && isSelected(file, index);
-    const common = `w-10 shrink-0 select-none px-1 text-right tabular-nums ${selected ? 'text-accent font-semibold' : 'text-muted'}`;
-    if (!selectable || index < 0 || line === null) return <span className={common}>{number ?? ''}</span>;
+  const isSelected = (entry: RowEntry) =>
+    !!selection && selection.path === entry.path && selection.side === entry.side
+    && entry.number >= Math.min(selection.anchorLine, selection.currentLine)
+    && entry.number <= Math.max(selection.anchorLine, selection.currentLine);
+
+  const gutterButton = (entry: RowEntry, className = '') => {
+    const selected = isSelected(entry);
     return (
-      <button type="button" className={`${common} cursor-pointer hover:text-primary`} aria-pressed={selected}
-        aria-label={`Select ${side} line ${number ?? ''} in ${file.path}`}
-        onClick={(event) => handleLineClick(file, index, event.shiftKey)}>
-        {number ?? ''}
+      <button
+        type="button"
+        ref={(el) => { if (el) buttonRefs.current.set(entry.key, el); else buttonRefs.current.delete(entry.key); }}
+        className={`w-10 shrink-0 select-none px-1 text-right tabular-nums hover:text-primary ${selected ? 'font-semibold text-accent' : 'text-muted'} ${className}`}
+        tabIndex={activeKey === null ? (navEntries[0]?.key === entry.key ? 0 : -1) : activeKey === entry.key ? 0 : -1}
+        aria-label={`Line ${entry.number} (${entry.side}) in ${entry.path}`}
+        aria-pressed={selected}
+        onFocus={() => setActiveKey(entry.key)}
+        onClick={(event) => pick(entry, event.shiftKey)}
+        onKeyDown={(event) => onButtonKeyDown(event, entry)}
+      >
+        {entry.number}
       </button>
     );
   };
 
-  const renderUnifiedLine = (file: DiffFile, line: DiffLine, index: number) => (
-    <div key={index} className={`grid grid-cols-[2.5rem_2.5rem_minmax(0,1fr)] ${lineClass(line)}`}>
-      {gutter(file, index, line, 'old')}
-      {gutter(file, index, line, 'new')}
-      <span className={`whitespace-pre-wrap break-all px-2 ${isSelected(file, index) ? 'bg-accent/20' : ''}`}>
-        <span className={`mr-1 inline-block w-3 select-none ${markerClass(line)}`}>{marker(line)}</span>
-        <span className={line.type === 'meta' ? 'text-muted italic' : 'text-primary'}>{line.text}</span>
-      </span>
-    </div>
+  const plainGutter = (value: number | null) => (
+    <span className="w-10 shrink-0 select-none px-1 text-right tabular-nums text-muted">{value ?? ''}</span>
   );
 
-  const renderSplitRow = (file: DiffFile, rowIndex: number, row: SplitRow, rowLines: DiffLine[]) => {
-    const leftIndex = row.left === null ? -1 : rowLines.indexOf(row.left);
-    const rightIndex = row.right === null ? -1 : rowLines.indexOf(row.right);
-    const leftSelected = leftIndex >= 0 && isSelected(file, leftIndex);
-    const rightSelected = rightIndex >= 0 && isSelected(file, rightIndex);
+  const renderUnifiedLine = (line: DiffLine, entry: RowEntry | undefined, lineIndex: number) => {
+    const selected = entry ? isSelected(entry) : false;
+    return (
+      <div key={lineIndex} className={`grid grid-cols-[2.5rem_2.5rem_minmax(0,1fr)] ${lineClass(line)}`}>
+        {entry && selectable && entry.side === 'old' ? gutterButton(entry) : plainGutter(line.oldLine)}
+        {entry && selectable && entry.side === 'new' ? gutterButton(entry) : plainGutter(line.newLine)}
+        <span className={`whitespace-pre-wrap break-all px-2 ${selected ? 'bg-accent/20' : ''}`}>
+          <span className={`mr-1 inline-block w-3 select-none ${markerClass(line)}`}>{marker(line)}</span>
+          <span className={line.type === 'meta' ? 'italic text-muted' : 'text-primary'}>{line.text}</span>
+        </span>
+      </div>
+    );
+  };
+
+  const renderSplitRow = (row: SplitRow, rowIndex: number, byLine: Map<DiffLine, RowEntry>) => {
+    const leftEntry = row.left ? byLine.get(row.left) : undefined;
+    const rightEntry = row.right && row.left !== row.right ? byLine.get(row.right) : undefined;
     return (
       <div key={rowIndex} className="grid grid-cols-2 divide-x divide-subtle">
         <div className={`grid grid-cols-[2.5rem_minmax(0,1fr)] ${lineClass(row.left)}`}>
-          {gutter(file, leftIndex, row.left, 'old')}
-          <span className={`whitespace-pre-wrap break-all px-2 ${leftSelected ? 'bg-accent/20' : ''}`}>
+          {selectable && leftEntry ? gutterButton(leftEntry) : plainGutter(row.left?.oldLine ?? null)}
+          <span className={`whitespace-pre-wrap break-all px-2 ${leftEntry && isSelected(leftEntry) ? 'bg-accent/20' : ''}`}>
             {row.left && (<><span className={`mr-1 inline-block w-3 select-none ${markerClass(row.left)}`}>{marker(row.left)}</span>
               <span className="text-primary">{row.left.text}</span></>)}
           </span>
         </div>
         <div className={`grid grid-cols-[2.5rem_minmax(0,1fr)] ${lineClass(row.right)}`}>
-          {gutter(file, rightIndex, row.right, 'new')}
-          <span className={`whitespace-pre-wrap break-all px-2 ${rightSelected ? 'bg-accent/20' : ''}`}>
+          {selectable && rightEntry ? gutterButton(rightEntry) : plainGutter(row.right?.newLine ?? null)}
+          <span className={`whitespace-pre-wrap break-all px-2 ${rightEntry && isSelected(rightEntry) ? 'bg-accent/20' : ''}`}>
             {row.right && row.left !== row.right && (<><span className={`mr-1 inline-block w-3 select-none ${markerClass(row.right)}`}>{marker(row.right)}</span>
               <span className="text-primary">{row.right.text}</span></>)}
           </span>
@@ -219,6 +307,82 @@ export function DiffView({
     return <p className={`text-xs text-muted ${className}`}>{emptyMessage}</p>;
   }
 
+  // Derive the collapsed set and row cap during render (no post-paint
+  // effect), so a huge file never renders its rows before collapsing.
+  let usedRows = 0;
+  let shown = 0;
+  let capped = 0;
+  const sections: ReactNode[] = [];
+  for (const file of files) {
+    const stats = diffFileStats(file);
+    const isCollapsed = stats.total > collapseThreshold && !expanded.has(file.path);
+    const cost = isCollapsed ? 0 : stats.total;
+    if (shown > 0 && usedRows + cost > rowBudget) {
+      capped += 1;
+      continue;
+    }
+    usedRows += cost;
+    shown += 1;
+    const byLine = new Map(fileEntries(file, layout).map((entry) => [entry.line, entry] as const));
+    const selectedHere = selection?.path === file.path ? buildSelection(file, layout, selection) : null;
+    sections.push(
+      <section key={file.path} className="mb-2 overflow-hidden rounded-md border border-subtle">
+        <header className="flex flex-wrap items-center gap-2 border-b border-subtle bg-raised px-3 py-1.5">
+          <button type="button" className="text-muted hover:text-primary" disabled={stats.total <= collapseThreshold}
+            aria-label={isCollapsed ? `Expand ${file.path}` : `Collapse ${file.path}`}
+            aria-expanded={!isCollapsed}
+            onClick={() => setExpanded((current) => {
+              const next = new Set(current);
+              if (next.has(file.path)) next.delete(file.path); else next.add(file.path);
+              return next;
+            })}>
+            {isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+          </button>
+          <FileDiff size={13} className="shrink-0 text-muted" />
+          <span className="min-w-0 flex-1 break-all text-primary">{file.path}</span>
+          <span className={`shrink-0 ${statusClass(file.status)}`}>{file.status}</span>
+          <span className="shrink-0 tabular-nums text-good">+{stats.added}</span>
+          <span className="shrink-0 tabular-nums text-critical">-{stats.deleted}</span>
+          {file.note && <span className="shrink-0 italic text-muted">{file.note}</span>}
+          {selectable && selectedHere && (
+            <>
+              <button type="button" className="btn-primary !px-2 !py-0.5 text-[11px]"
+                onClick={() => onSelectLines(selectedHere)}>
+                <MessageSquarePlus size={12} /> Comment on {formatLineRange(selectedHere.startLine, selectedHere.endLine)}
+              </button>
+              <button type="button" className="btn-secondary !px-2 !py-0.5 text-[11px]" aria-label="Clear selection"
+                onClick={() => { setSelection(null); onSelectLines(null); }}>
+                <X size={12} />
+              </button>
+            </>
+          )}
+        </header>
+        {!isCollapsed && (
+          <div className="overflow-x-auto py-1">
+            {file.raw !== null ? (
+              <pre className="whitespace-pre-wrap break-all px-3 py-1 text-secondary">{file.raw}</pre>
+            ) : (
+              file.hunks.map((hunk, hunkIndex) => (
+                <div key={hunkIndex}>
+                  <div className="bg-overlay/5 px-3 py-0.5 text-muted">{hunk.header}</div>
+                  {layout === 'unified'
+                    ? hunk.lines.map((line, lineIndex) => renderUnifiedLine(line, byLine.get(line), lineIndex))
+                    : toSplitRows(hunk.lines).map((row, rowIndex) => renderSplitRow(row, rowIndex, byLine))}
+                </div>
+              ))
+            )}
+          </div>
+        )}
+        {isCollapsed && (
+          <button type="button" className="block w-full px-3 py-2 text-left text-muted hover:text-primary"
+            onClick={() => setExpanded((current) => new Set(current).add(file.path))}>
+            Show all {stats.total} lines in {file.path}
+          </button>
+        )}
+      </section>
+    );
+  }
+
   return (
     <div className={`text-[11px] font-mono ${className}`}>
       {showControls && (
@@ -229,81 +393,28 @@ export function DiffView({
             onClick={() => setLayout((current) => (current === 'split' ? 'unified' : 'split'))}>
             {layout === 'split' ? <Rows size={13} /> : <Columns size={13} />}
           </button>
-          <button type="button" className="btn-secondary !px-2 !py-1 text-xs" aria-pressed={hideWhitespace}
-            aria-label={hideWhitespace ? 'Show whitespace changes' : 'Hide whitespace changes'}
-            title={hideWhitespace ? 'Show whitespace changes' : 'Hide whitespace changes'}
-            onClick={() => setHideWhitespace((current) => !current)}>
-            {hideWhitespace ? <Eye size={13} /> : <EyeOff size={13} />}
-          </button>
+          {onToggleWhitespace && (
+            <button type="button" className="btn-secondary !px-2 !py-1 text-xs" aria-pressed={hideWhitespace}
+              aria-label={hideWhitespace ? 'Show whitespace changes' : 'Hide whitespace changes'}
+              title={hideWhitespace ? 'Show whitespace changes' : 'Hide whitespace changes (refetches with git -w)'}
+              onClick={() => {
+                // The refetch changes the patch; clear the selection now so
+                // it can never point at rows of the pre-toggle diff.
+                setSelection(null);
+                onSelectLines?.(null);
+                onToggleWhitespace(!hideWhitespace);
+              }}>
+              {hideWhitespace ? <Eye size={13} /> : <EyeOff size={13} />}
+            </button>
+          )}
         </div>
       )}
-
-      {visibleFiles.length === 0 && <p className="text-xs text-muted">{hideWhitespace ? 'No changes once whitespace is ignored.' : emptyMessage}</p>}
-
-      {visibleFiles.map((file) => {
-        const total = countDiffLines(file);
-        const isCollapsed = collapsed.has(file.path);
-        const flat = flattenLines(file);
-        const flatIndex = new Map(flat.map((line, index) => [line, index] as const));
-        const selectedHere = selection?.path === file.path ? buildSelection(file, selection) : null;
-        return (
-          <section key={file.path} className="mb-2 overflow-hidden rounded-md border border-subtle">
-            <header className="flex flex-wrap items-center gap-2 border-b border-subtle bg-raised px-3 py-1.5">
-              <button type="button" className="text-muted hover:text-primary" disabled={total <= collapseThreshold}
-                aria-label={isCollapsed ? `Expand ${file.path}` : `Collapse ${file.path}`}
-                aria-expanded={!isCollapsed}
-                onClick={() => setCollapsed((current) => {
-                  const next = new Set(current);
-                  if (next.has(file.path)) next.delete(file.path); else next.add(file.path);
-                  return next;
-                })}>
-                {isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
-              </button>
-              <FileDiff size={13} className="shrink-0 text-muted" />
-              <span className="min-w-0 flex-1 break-all text-primary">{file.path}</span>
-              <span className={`shrink-0 ${statusClass(file.status)}`}>{STATUS_LABEL[file.status]}</span>
-              <span className="shrink-0 tabular-nums text-good">+{countAdded(file)}</span>
-              <span className="shrink-0 tabular-nums text-critical">-{countDeleted(file)}</span>
-              {selectable && selectedHere && (
-                <>
-                  <button type="button" className="btn-primary !px-2 !py-0.5 text-[11px]"
-                    onClick={() => onSelectLines(selectedHere)}>
-                    <MessageSquarePlus size={12} /> Comment on {formatLineRange(selectedHere.startLine, selectedHere.endLine)}
-                  </button>
-                  <button type="button" className="btn-secondary !px-2 !py-0.5 text-[11px]" aria-label="Clear selection"
-                    onClick={() => { setSelection(null); onSelectLines(null); }}>
-                    <X size={12} />
-                  </button>
-                </>
-              )}
-            </header>
-            {!isCollapsed && (
-              <div className="overflow-x-auto py-1">
-                {file.hunks.map((hunk, hunkIndex) => (
-                  <div key={hunkIndex}>
-                    <div className="bg-overlay/5 px-3 py-0.5 text-muted">{hunk.header}</div>
-                    {layout === 'unified'
-                      ? hunk.lines.map((line) => renderUnifiedLine(file, line, flatIndex.get(line) ?? 0))
-                      : toSplitRows(hunk.lines).map((row, rowIndex) => renderSplitRow(file, rowIndex, row, hunk.lines))}
-                  </div>
-                ))}
-                {total > collapseThreshold && (
-                  <button type="button" className="block px-3 py-1 text-left text-muted hover:text-primary"
-                    onClick={() => setCollapsed((current) => { const next = new Set(current); next.delete(file.path); return next; })}>
-                    Show all {total} lines
-                  </button>
-                )}
-              </div>
-            )}
-            {isCollapsed && (
-              <button type="button" className="block w-full px-3 py-2 text-left text-muted hover:text-primary"
-                onClick={() => setCollapsed((current) => { const next = new Set(current); next.delete(file.path); return next; })}>
-                Show all {total} lines in {file.path}
-              </button>
-            )}
-          </section>
-        );
-      })}
+      {sections}
+      {capped > 0 && (
+        <button type="button" className="btn-secondary !px-2 !py-1 text-[11px]" onClick={() => setRowBudget((budget) => budget + maxRenderedRows)}>
+          Show {capped} more file{capped === 1 ? '' : 's'} ({usedRows}/{rowBudget} rows rendered)
+        </button>
+      )}
     </div>
   );
 }

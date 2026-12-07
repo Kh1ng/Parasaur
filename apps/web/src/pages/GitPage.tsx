@@ -9,7 +9,7 @@ import { gahApi, GahApiError, type GitWorktreeSummary } from '../api/client.js';
 import { PageHeader } from '../components/ui/PageHeader.js';
 import { EmptyState, LoadingState, ErrorState } from '../components/ui/EmptyState.js';
 import { CommitPrDialog } from '../components/CommitPrDialog.js';
-import { DiffView } from '../components/DiffView.js';
+import { DiffViewSafe } from '../components/DiffView.js';
 import { OpenLocalCheckout } from '../components/OpenLocalCheckout.js';
 import type { ChatPrSummary, GitDiffResult } from '@git-agent-harness/contracts';
 
@@ -40,18 +40,26 @@ export function GitPage() {
   const [reviewOpen, setReviewOpen] = useState(false);
   const [reviewTarget, setReviewTarget] = useState<ChatPrSummary | null>(null);
 
-  // Uncommitted diff for the Status tab, loaded on demand.
+  // Uncommitted diff for the Status tab, loaded on demand. Keyed to the
+  // profile + owning node so switching projects never shows the old patch.
   const [diffOpen, setDiffOpen] = useState(false);
   const [diff, setDiff] = useState<GitDiffResult | null>(null);
   const [diffLoading, setDiffLoading] = useState(false);
   const [diffError, setDiffError] = useState<string | null>(null);
+  const [diffWhitespace, setDiffWhitespace] = useState(false);
   const diffRequest = useRef(0);
-  const loadDiff = async () => {
+  useEffect(() => {
+    // A project switch must not leave the previous checkout's patch visible.
+    setDiff(null);
+    setDiffError(null);
+    setDiffWhitespace(false);
+  }, [profile]);
+  const loadDiff = async (whitespace = diffWhitespace) => {
     const mine = ++diffRequest.current;
     setDiffLoading(true);
     setDiffError(null);
     try {
-      const result = await gahApi.getGitDiff(profile, { mode: 'worktree', nodeId: status?.ownerNodeId });
+      const result = await gahApi.getGitDiff(profile, { mode: 'worktree', nodeId: status?.ownerNodeId, whitespace });
       if (mine !== diffRequest.current) return;
       setDiff(result);
     } catch (e) {
@@ -64,6 +72,11 @@ export function GitPage() {
     const next = !diffOpen;
     setDiffOpen(next);
     if (next) void loadDiff();
+  };
+  const toggleDiffWhitespace = () => {
+    const next = !diffWhitespace;
+    setDiffWhitespace(next);
+    void loadDiff(next);
   };
 
   // Only the newest load may show its result. The page first asks for a default project name,
@@ -167,7 +180,22 @@ export function GitPage() {
             <div className="card-padded">
               {diffLoading && !diff && <p className="text-xs text-muted">Loading diff…</p>}
               {diffError && <p role="alert" className="text-xs text-critical">{diffError} <button type="button" className="underline" onClick={() => void loadDiff()}>Retry</button></p>}
-              {diff && <DiffView patch={diff.patch} emptyMessage="No uncommitted changes." className="max-h-[32rem] overflow-y-auto" />}
+              {diff?.truncated && (
+                <p role="status" className="mb-2 rounded-md border border-warning/40 bg-warning/10 px-2 py-1 text-xs text-warning">The diff exceeded the server's size or file budget and was cut short.</p>
+              )}
+              {!!diff?.hiddenFiles?.length && (
+                <p role="status" className="mb-2 rounded-md border border-subtle bg-raised px-2 py-1 text-xs text-muted">Hidden (sensitive path, content never read): {diff.hiddenFiles.join(', ')}</p>
+              )}
+              {diff && (
+                <DiffViewSafe
+                  key={`${profile}|${status?.ownerNodeId ?? ''}|worktree|${diffWhitespace}`}
+                  patch={diff.patch}
+                  emptyMessage="No uncommitted changes."
+                  className="max-h-[32rem] overflow-y-auto"
+                  hideWhitespace={diffWhitespace}
+                  onToggleWhitespace={toggleDiffWhitespace}
+                />
+              )}
             </div>
           )}
           {status.changes.length === 0 ? (

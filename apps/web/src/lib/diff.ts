@@ -1,8 +1,14 @@
 /**
  * Minimal unified-diff parser for the diff viewer. Parses the plain patch
- * text the server already produces (`git diff --no-color`) into per-file
- * hunks of typed lines with old/new line numbers. No dependency: the format
- * is small and stable.
+ * text the server produces (`git diff --no-color`) into per-file hunks of
+ * typed lines with old/new line numbers. No dependency: the format is small
+ * and stable.
+ *
+ * Hunk content is recognized by counting down the hunk header's old/new
+ * line counts, so a changed line that begins with `-- ` or `++ ` (a removed
+ * SQL comment, say) is never mistaken for a file header. File headers are
+ * only read outside hunks. Anything the parser does not understand (e.g. a
+ * combined `diff --cc` section) is kept verbatim on the file's `raw` field.
  */
 
 export type DiffLineType = 'context' | 'add' | 'del' | 'meta';
@@ -27,7 +33,7 @@ export interface DiffHunk {
   lines: DiffLine[];
 }
 
-export type DiffFileStatus = 'added' | 'deleted' | 'modified' | 'renamed';
+export type DiffFileStatus = 'added' | 'deleted' | 'modified' | 'renamed' | 'copied' | 'binary';
 
 export interface DiffFile {
   oldPath: string;
@@ -35,23 +41,68 @@ export interface DiffFile {
   /** Display path: the new path, or the old path for deletions. */
   path: string;
   status: DiffFileStatus;
+  /** One-line explanation for entries without hunks (binary, mode-only,
+   * pure rename), or extra detail for renames/copies. */
+  note: string | null;
+  /** Verbatim patch text for a section the structured parser does not
+   * handle (combined diffs). Rendered as raw text instead of rows. */
+  raw: string | null;
   hunks: DiffHunk[];
 }
 
 const HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/;
+const GIT_HEADER = /^diff --git (.+)$/;
+const COMBINED_HEADER = /^diff --(?:cc|combined) /;
+const QUOTED = /^"((?:[^"\\]|\\.)*)"$/;
 
-/** Strips git's `a/`/`b/` prefixes and C-style quoting from a diff path. */
-function cleanPath(raw: string): string {
-  let path = raw.trim();
-  if (path.startsWith('"') && path.endsWith('"') && path.length > 1) {
-    try {
-      path = JSON.parse(path) as string;
-    } catch {
-      path = path.slice(1, -1);
+/** Decodes git's C-style path quoting (octal escapes are bytes, not JSON). */
+export function unquoteGitPath(raw: string): string {
+  const quoted = QUOTED.exec(raw);
+  if (!quoted) return raw;
+  const inner = quoted[1];
+  const simple: Record<string, number> = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, '\\': 92 };
+  const bytes: number[] = [];
+  const encoder = new TextEncoder();
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (ch === '\\' && i + 1 < inner.length) {
+      const next = inner[i + 1];
+      if (next in simple) {
+        bytes.push(simple[next]);
+        i += 1;
+        continue;
+      }
+      const octal = /^[0-7]{3}/.exec(inner.slice(i + 1));
+      if (octal) {
+        bytes.push(Number.parseInt(octal[0], 8));
+        i += 3;
+        continue;
+      }
+      bytes.push(...encoder.encode(next));
+      i += 1;
+      continue;
     }
+    bytes.push(...encoder.encode(ch));
   }
+  return new TextDecoder('utf-8', { fatal: false }).decode(new Uint8Array(bytes));
+}
+
+/** Strips git's `a/`/`b/` prefixes and quoting from a diff path. */
+function cleanPath(raw: string): string {
+  const path = unquoteGitPath(raw.trim());
   if (path === '/dev/null') return path;
   return path.replace(/^[ab]\//, '');
+}
+
+/** Splits `diff --git a/x b/y` into the two raw paths, honoring quoting. */
+function splitGitHeader(rest: string): [string, string] {
+  const twoQuoted = /^("(?:[^"\\]|\\.)*") ("(?:[^"\\]|\\.)*")$/.exec(rest);
+  if (twoQuoted) return [twoQuoted[1], twoQuoted[2]];
+  // Unquoted paths may contain spaces; the b/ prefix marks the split. The
+  // ---/+++ lines correct the paths whenever they are present.
+  const splitAt = rest.indexOf(' b/');
+  if (splitAt > 0) return [rest.slice(0, splitAt), rest.slice(splitAt + 1)];
+  return [rest, rest];
 }
 
 export function parseUnifiedDiff(patch: string): DiffFile[] {
@@ -59,132 +110,160 @@ export function parseUnifiedDiff(patch: string): DiffFile[] {
   const lines = patch.split('\n');
   // A patch ending in a newline yields a trailing '' that is not a line.
   if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+
   let current: DiffFile | null = null;
   let hunk: DiffHunk | null = null;
   let oldLine = 0;
   let newLine = 0;
+  let remainingOld = 0;
+  let remainingNew = 0;
+  let rawLines: string[] | null = null;
 
+  const inHunk = () => remainingOld > 0 || remainingNew > 0;
   const finishHunk = () => {
     if (current && hunk) current.hunks.push(hunk);
     hunk = null;
+    remainingOld = 0;
+    remainingNew = 0;
+  };
+  const finishFile = () => {
+    finishHunk();
+    if (current && rawLines) current.raw = rawLines.join('\n');
+    rawLines = null;
+    current = null;
+  };
+  const startFile = (oldRaw: string, newRaw: string): DiffFile => {
+    finishFile();
+    const oldPath = cleanPath(oldRaw);
+    const newPath = cleanPath(newRaw);
+    current = {
+      oldPath,
+      newPath,
+      path: newPath === '/dev/null' ? oldPath : newPath,
+      status: 'modified',
+      note: null,
+      raw: null,
+      hunks: []
+    };
+    files.push(current);
+    return current;
   };
 
   for (const raw of lines) {
     const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
-    if (line.startsWith('diff --git ')) {
-      finishHunk();
-      const match = /^diff --git "?a\/(.*?)"? "?b\/(.*?)"?$/.exec(line) ?? /^diff --git a\/(.*) b\/(.*)$/.exec(line);
-      const oldPath = match ? cleanPath(`a/${match[1]}`) : '';
-      const newPath = match ? cleanPath(`b/${match[2]}`) : '';
-      current = { oldPath, newPath, path: newPath || oldPath, status: 'modified', hunks: [] };
-      files.push(current);
+    const gitHeader = GIT_HEADER.exec(line);
+    const combinedHeader = !gitHeader && COMBINED_HEADER.test(line);
+
+    // A file header always starts a new file — even when a malformed hunk's
+    // line counts never reached zero, it must not be read as hunk content.
+    if (gitHeader || combinedHeader) {
+      finishFile();
+      if (combinedHeader) {
+        // Combined (merge) diff: keep the section verbatim.
+        current = { oldPath: '', newPath: '', path: line, status: 'modified', note: 'Combined diff (merge commit); shown as raw text.', raw: null, hunks: [] };
+        files.push(current);
+        rawLines = [line];
+      } else if (gitHeader) {
+        const [oldRaw, newRaw] = splitGitHeader(gitHeader[1]);
+        startFile(oldRaw, newRaw);
+      }
+      continue;
+    }
+    if (current && rawLines) {
+      rawLines.push(line);
       continue;
     }
     if (!current) continue;
-    if (line.startsWith('--- ')) {
-      current.oldPath = cleanPath(line.slice(4));
-      if (current.oldPath === '/dev/null') current.status = 'added';
-      else if (current.newPath !== '/dev/null' && current.oldPath !== current.newPath && current.status === 'modified') current.status = 'renamed';
+
+    // A "\ No newline at end of file" marker belongs to the open hunk even
+    // when it trails the final content line (counts already at zero).
+    if (hunk && line.startsWith('\\')) {
+      hunk.lines.push({ type: 'meta', text: line, oldLine: null, newLine: null });
       continue;
     }
-    if (line.startsWith('+++ ')) {
-      current.newPath = cleanPath(line.slice(4));
-      if (current.newPath === '/dev/null') current.status = 'deleted';
-      current.path = current.newPath === '/dev/null' ? current.oldPath : current.newPath;
-      if (current.oldPath !== '/dev/null' && current.newPath !== '/dev/null' && current.oldPath !== current.newPath && current.status === 'modified') current.status = 'renamed';
+
+    if (!inHunk()) {
+      // Extended header lines, only valid between hunks / before the first
+      // hunk -- never inside one, where `-- x` is a removed line.
+      if (line.startsWith('--- ')) {
+        current.oldPath = cleanPath(line.slice(4));
+        if (current.oldPath === '/dev/null') current.status = 'added';
+        continue;
+      }
+      if (line.startsWith('+++ ')) {
+        current.newPath = cleanPath(line.slice(4));
+        if (current.newPath === '/dev/null') current.status = 'deleted';
+        current.path = current.newPath === '/dev/null' ? current.oldPath : current.newPath;
+        if (current.oldPath !== '/dev/null' && current.newPath !== '/dev/null' && current.oldPath !== current.newPath && current.status === 'modified') current.status = 'renamed';
+        continue;
+      }
+      if (line.startsWith('new file mode ')) { current.status = 'added'; continue; }
+      if (line.startsWith('deleted file mode ')) { current.status = 'deleted'; continue; }
+      if (line.startsWith('rename from ')) { current.status = 'renamed'; current.note = `Renamed from ${unquoteGitPath(line.slice(12))}`; current.oldPath = unquoteGitPath(line.slice(12)); continue; }
+      if (line.startsWith('rename to ')) { current.newPath = unquoteGitPath(line.slice(10)); current.path = current.newPath; continue; }
+      if (line.startsWith('copy from ')) { current.status = 'copied'; current.note = `Copied from ${unquoteGitPath(line.slice(10))}`; continue; }
+      if (line.startsWith('copy to ')) { current.newPath = unquoteGitPath(line.slice(8)); current.path = current.newPath; continue; }
+      if (line.startsWith('old mode ') || line.startsWith('new mode ')) {
+        if (!current.note) current.note = `Mode changed (${line})`;
+        continue;
+      }
+      if (line.startsWith('Binary files ') || line.startsWith('GIT binary patch')) {
+        current.status = 'binary';
+        current.note = 'Binary file';
+        continue;
+      }
+      // index/similarity/dissimilarity lines and other meta: ignored.
+      const header = HUNK_HEADER.exec(line);
+      if (header) {
+        oldLine = Number(header[1]);
+        newLine = Number(header[3]);
+        remainingOld = header[2] === undefined ? 1 : Number(header[2]);
+        remainingNew = header[4] === undefined ? 1 : Number(header[4]);
+        hunk = {
+          header: line,
+          oldStart: oldLine,
+          oldCount: remainingOld,
+          newStart: newLine,
+          newCount: remainingNew,
+          lines: []
+        };
+      }
       continue;
     }
-    const header = HUNK_HEADER.exec(line);
-    if (header) {
-      finishHunk();
-      oldLine = Number(header[1]);
-      newLine = Number(header[3]);
-      hunk = {
-        header: line,
-        oldStart: oldLine,
-        oldCount: header[2] === undefined ? 1 : Number(header[2]),
-        newStart: newLine,
-        newCount: header[4] === undefined ? 1 : Number(header[4]),
-        lines: []
-      };
-      continue;
-    }
-    if (!hunk) continue; // file meta (index, mode, similarity, ...)
+
+    // Inside a hunk: every line is content, whatever it starts with.
+    if (!hunk) continue;
     if (line.startsWith('\\')) {
       hunk.lines.push({ type: 'meta', text: line, oldLine: null, newLine: null });
     } else if (line.startsWith('+')) {
       hunk.lines.push({ type: 'add', text: line.slice(1), oldLine: null, newLine: newLine++ });
+      remainingNew -= 1;
     } else if (line.startsWith('-')) {
       hunk.lines.push({ type: 'del', text: line.slice(1), oldLine: oldLine++, newLine: null });
+      remainingOld -= 1;
     } else {
       // ' ' context, or a bare empty line some tools emit for empty context.
       hunk.lines.push({ type: 'context', text: line.startsWith(' ') ? line.slice(1) : line, oldLine: oldLine++, newLine: newLine++ });
+      remainingOld -= 1;
+      remainingNew -= 1;
     }
   }
-  finishHunk();
+  finishFile();
   return files;
 }
 
-/** Total number of content lines (context/add/del) across a file's hunks. */
-export function countDiffLines(file: DiffFile): number {
-  return file.hunks.reduce((sum, hunk) => sum + hunk.lines.filter((line) => line.type !== 'meta').length, 0);
-}
-
-export function countAdded(file: DiffFile): number {
-  return file.hunks.reduce((sum, hunk) => sum + hunk.lines.filter((line) => line.type === 'add').length, 0);
-}
-
-export function countDeleted(file: DiffFile): number {
-  return file.hunks.reduce((sum, hunk) => sum + hunk.lines.filter((line) => line.type === 'del').length, 0);
-}
-
-/** Whitespace-insensitive comparison key, mirroring `git diff -w`. */
-export function normalizeWhitespace(text: string): string {
-  return text.replace(/\s+/g, ' ').trim();
-}
-
-/** Rewrites a hunk's lines the way `git diff -w` would: removed/added pairs
- * whose only difference is whitespace become context lines. Line numbers
- * keep their original meaning (old number from the del, new from the add). */
-export function hideWhitespaceInHunk(lines: DiffLine[]): DiffLine[] {
-  const out: DiffLine[] = [];
-  let i = 0;
-  while (i < lines.length) {
-    if (lines[i].type !== 'del') {
-      out.push(lines[i]);
-      i += 1;
-      continue;
+/** Content/added/deleted counts in one pass. */
+export function diffFileStats(file: DiffFile): { total: number; added: number; deleted: number } {
+  let total = 0;
+  let added = 0;
+  let deleted = 0;
+  for (const hunk of file.hunks) {
+    for (const line of hunk.lines) {
+      if (line.type === 'meta') continue;
+      total += 1;
+      if (line.type === 'add') added += 1;
+      else if (line.type === 'del') deleted += 1;
     }
-    let delEnd = i;
-    while (delEnd < lines.length && lines[delEnd].type === 'del') delEnd += 1;
-    let addEnd = delEnd;
-    while (addEnd < lines.length && lines[addEnd].type === 'add') addEnd += 1;
-    const dels = lines.slice(i, delEnd);
-    const remainingAdds = lines.slice(delEnd, addEnd);
-    const unmatchedDels: DiffLine[] = [];
-    const paired: DiffLine[] = [];
-    for (const del of dels) {
-      const index = remainingAdds.findIndex((add) => normalizeWhitespace(add.text) === normalizeWhitespace(del.text));
-      if (index >= 0) {
-        const [add] = remainingAdds.splice(index, 1);
-        paired.push({ type: 'context', text: del.text, oldLine: del.oldLine, newLine: add.newLine });
-      } else {
-        unmatchedDels.push(del);
-      }
-    }
-    out.push(...unmatchedDels, ...paired, ...remainingAdds);
-    i = addEnd;
   }
-  return out;
-}
-
-/** Applies hide-whitespace to every hunk, dropping hunks left with no
- * content lines. */
-export function applyHideWhitespace(file: DiffFile): DiffFile {
-  return {
-    ...file,
-    hunks: file.hunks
-      .map((hunk) => ({ ...hunk, lines: hideWhitespaceInHunk(hunk.lines) }))
-      .filter((hunk) => hunk.lines.some((line) => line.type !== 'meta'))
-  };
+  return { total, added, deleted };
 }

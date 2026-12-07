@@ -365,6 +365,22 @@ export async function resolveSessionCwd(
   return { cwd: session.worktreePath, session };
 }
 
+/** Read-only session lookup for inspection endpoints (diff, status): unlike
+ * resolveSessionCwd it never runs `git worktree add` -- a pruned worktree
+ * stays pruned and is reported as read-only with its recorded branch. */
+export async function peekSessionCwd(
+  profile: string,
+  sessionId: string,
+  profileInfo: Pick<ProfileSummary, 'repo_id' | 'local_path' | 'worktree_base'>,
+  opts?: ChatSessionStoreOptions
+): Promise<{ kind: 'worktree'; cwd: string; session: ChatSessionSummary } | { kind: 'read-only'; branch: string; session: ChatSessionSummary } | null> {
+  const session = getSession(profile, sessionId, opts);
+  if (!session || session.archivedAt !== null) return null;
+  if (!session.worktreePath) return { kind: 'read-only', branch: session.branch, session };
+  if (!existsSync(session.worktreePath)) return { kind: 'read-only', branch: session.branch, session };
+  return { kind: 'worktree', cwd: session.worktreePath, session };
+}
+
 /** Records session activity (called after each turn). */
 export function touchSession(profile: string, sessionId: string, opts?: ChatSessionStoreOptions): void {
   const sessions = readIndex(profile, opts);

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ExternalLink, GitCommit, GitPullRequest, RefreshCw, X } from 'lucide-react';
 import type { ChatPrSummary, GitReviewState, HelperSuggestion, MergeRequest } from '@git-agent-harness/contracts';
 import { ExternalAnchor } from './ExternalAnchor.js';
-import { DiffView } from './DiffView.js';
+import { DiffViewSafe } from './DiffView.js';
 import { gahApi } from '../api/client.js';
 import { ciLabelFor, stateLabelFor } from '../lib/reviewLabels.js';
 
@@ -33,6 +33,7 @@ export function CommitPrDialog({ profile, sessionId, nodeId, onClose, onChanged,
   const [title, setTitle] = useState('');
   const [body, setBody] = useState('');
   const [draft, setDraft] = useState(false);
+  const [diffWhitespace, setDiffWhitespace] = useState(false);
   const [continueDirty, setContinueDirty] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -47,11 +48,11 @@ export function CommitPrDialog({ profile, sessionId, nodeId, onClose, onChanged,
   const titleRevision = useRef(0);
   const bodyRevision = useRef(0);
 
-  const load = async (requestedBase?: string) => {
+  const load = async (requestedBase?: string, whitespace = diffWhitespace) => {
     setBusy(true);
     setError(null);
     try {
-      const next = await gahApi.getGitReview(profile, { sessionId, nodeId, base: requestedBase || undefined });
+      const next = await gahApi.getGitReview(profile, { sessionId, nodeId, base: requestedBase || undefined, whitespace });
       messageRevision.current++;
       titleRevision.current++;
       bodyRevision.current++;
@@ -308,7 +309,12 @@ export function CommitPrDialog({ profile, sessionId, nodeId, onClose, onChanged,
                 <section aria-label="Committed diff" className="space-y-2">
                   <h4 className="text-xs font-medium">Committed diff</h4>
                   <div className="max-h-96 overflow-y-auto">
-                    <DiffView patch={review.patch} emptyMessage="No committed diff." />
+                    <DiffViewSafe
+                      patch={review.patch}
+                      emptyMessage="No committed diff."
+                      hideWhitespace={diffWhitespace}
+                      onToggleWhitespace={(hide) => { setDiffWhitespace(hide); void load(base, hide); }}
+                    />
                   </div>
                 </section>
                 <div className="flex flex-wrap items-center gap-3">

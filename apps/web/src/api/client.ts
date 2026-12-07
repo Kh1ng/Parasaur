@@ -392,8 +392,8 @@ export interface GahDataSource {
   inheritSkillBindings(data: Omit<SkillBindingUpdate, 'skillIds'>): Promise<SkillBindingSummary>;
   recallContext(profile: string, query: string): Promise<{ context: string; memoryCount: number }>;
   getGitStatus(profile: string, sessionId?: string, nodeId?: string): Promise<{ branch: string; changes: { status: string; path: string }[]; cwd: string | null; readOnly?: boolean; ownerNodeId: string; ownerNodeName: string }>;
-  getGitReview(profile: string, options?: { sessionId?: string; nodeId?: string; base?: string }): Promise<GitReviewState>;
-  getGitDiff(profile: string, options?: { sessionId?: string; nodeId?: string; mode?: 'worktree' | 'base'; base?: string }): Promise<GitDiffResult>;
+  getGitReview(profile: string, options?: { sessionId?: string; nodeId?: string; base?: string; whitespace?: boolean }): Promise<GitReviewState>;
+  getGitDiff(profile: string, options?: { sessionId?: string; nodeId?: string; mode?: 'worktree' | 'base'; base?: string; whitespace?: boolean }): Promise<GitDiffResult>;
   suggestGitProse(profile: string, data: { kind: 'commit_message' | 'pr_summary'; sessionId?: string; nodeId?: string; files?: string[]; base?: string }): Promise<HelperSuggestion>;
   getHelperUsage(limit?: number): Promise<{ records: HelperUsageRecord[] }>;
   getGitBranches(profile: string): Promise<{ branches: string[]; current: string }>;
@@ -794,7 +794,13 @@ export const gahApi: GahDataSource = {
     return getJson('/api/git/status', { profile, sessionId, nodeId });
   },
   getGitReview(profile, options = {}) {
-    return getJson<GitReviewState>('/api/git/review', { profile, ...options });
+    return getJson<GitReviewState>('/api/git/review', {
+      profile,
+      sessionId: options.sessionId,
+      nodeId: options.nodeId,
+      base: options.base,
+      w: options.whitespace ? '1' : undefined
+    });
   },
   getGitDiff(profile, options = {}) {
     return getJson<GitDiffResult>('/api/git/diff', {
@@ -802,7 +808,8 @@ export const gahApi: GahDataSource = {
       sessionId: options.sessionId,
       nodeId: options.nodeId,
       mode: options.mode,
-      base: options.base
+      base: options.base,
+      w: options.whitespace ? '1' : undefined
     });
   },
   suggestGitProse(profile, data) {

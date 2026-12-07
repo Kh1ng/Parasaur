@@ -1001,6 +1001,13 @@ export interface GitDiffResult {
   base: string | null;
   patch: string;
   readOnly?: boolean;
+  /** True when the server hit its file/byte budget and cut the patch short. */
+  truncated?: boolean;
+  /** Changed files omitted because they match the sensitive-path rule;
+   * their content is never returned. */
+  hiddenFiles?: string[];
+  /** True when the patch was produced with `git diff -w`. */
+  whitespace?: boolean;
 }
 
 export interface GitReviewCommit {

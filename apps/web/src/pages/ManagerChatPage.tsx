@@ -15,7 +15,7 @@ import { ProviderPicker, type ProviderSelection, type ProviderPickerProps } from
 import { ProjectRail } from '../components/ProjectRail.js';
 import { CommitPrDialog } from '../components/CommitPrDialog.js';
 import { SessionDiffPanel } from '../components/SessionDiffPanel.js';
-import { formatDiffCommentsForMessage, formatLineRange, type DiffComment } from '../lib/diffComments.js';
+import { formatLineRange, withDiffComments, type DiffComment } from '../lib/diffComments.js';
 import { ChatSessionDetailDrawer } from '../components/ChatSessionDetailDrawer.js';
 import { OpenLocalCheckout } from '../components/OpenLocalCheckout.js';
 import { gahApi } from '../api/client.js';
@@ -509,9 +509,11 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewPortDraft, setPreviewPortDraft] = useState('');
   /** Diff panel for the active session's worktree, and the line comments
-   * collected from it that ride along with the next outgoing message. */
+   * collected from it that ride along with the next outgoing message.
+   * Comments are keyed to the checkout identity (profile/session/node) so a
+   * switch never sends them to the wrong checkout; they survive reconnects. */
   const [diffOpen, setDiffOpen] = useState(false);
-  const [pendingComments, setPendingComments] = useState<DiffComment[]>([]);
+  const [pendingComments, setPendingComments] = useState<{ key: string; items: DiffComment[] } | null>(null);
   /** WP3: mixed-content detection — an HTTPS dashboard embedding an HTTP
    * preview gets blocked by the browser. A blocked frame keeps an
    * accessible-but-empty contentDocument (about:blank); a loaded frame is
@@ -600,6 +602,14 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   const chosenNode = nodeChoice?.profile === profile && nodeChoice.sessionId === sessionId ? nodeChoice.nodeId
     : activeSession?.nodeId ?? currentProfileInfo?.node_id ?? centralNodeId ?? '';
   const selectedNode = nodeSnapshot.nodes.find(node => node.nodeId === chosenNode);
+  // Pending diff comments are keyed to the checkout identity
+  // (profile/session/node): a switch drops them, a reconnect keeps them.
+  const checkoutKey = `${profile}|${sessionId ?? ''}|${chosenNode ?? ''}`;
+  const activeComments = pendingComments?.key === checkoutKey ? pendingComments.items : [];
+  useEffect(() => {
+    setPendingComments(null);
+    setDiffOpen(false);
+  }, [profile, sessionId, chosenNode]);
   const nodeReady = !nodeSnapshot.loading && !nodeSnapshot.error && !!(selectedNode?.eligible ?? selectedNode?.chatCapable);
   const accountLabelScope = JSON.stringify([profile, skillBackend, chosenNode]);
   const backendInstanceLabels = accountLabels?.scope === accountLabelScope ? accountLabels.labels : {};
@@ -797,7 +807,6 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
     setPreviewOpen(false);
     setPreviewPortDraft('');
     setDiffOpen(false);
-    setPendingComments([]);
     steeringRequestIds.current.clear();
     if (sessionId && sessionId !== DEFAULT_CONVERSATION_ID) {
       gahApi
@@ -1360,11 +1369,10 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
       }
     }
     // Pending diff comments ride along as a quoted file/line text block in
-    // the same message field — no schema change — and clear once sent.
-    if (pendingComments.length > 0) {
-      message = `${formatDiffCommentsForMessage(pendingComments)}\n\n${message}`;
-      setPendingComments([]);
-    }
+    // the same message field — no schema change. A slash command is never
+    // decorated. Comments clear only once the message has been handed to an
+    // open socket (the WS layer has no per-message ack).
+    message = withDiffComments(message, activeComments);
     const requestId = generateRequestId();
     setTurns((prev) => [...prev, {
       role: 'user',
@@ -1382,6 +1390,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
         message,
         ...(sessionId ? { sessionId } : {})
       });
+      if (isConnected) setPendingComments(null);
       return;
     }
     setPendingRequest({ id: requestId, profile, nodeId: chosenNode, nodeName: selectedNode?.displayName });
@@ -1393,6 +1402,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
       message,
       ...(sessionId ? { sessionId } : {})
     });
+    if (isConnected) setPendingComments(null);
   };
 
   const handleCancel = () => {
@@ -2081,23 +2091,29 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
         {diffOpen && currentProfileInfo && (
           <div className="mx-auto mt-2 w-full max-w-3xl shrink-0 overflow-hidden rounded-xl border border-subtle bg-card">
             <SessionDiffPanel
+              key={checkoutKey}
               profile={profile}
               sessionId={sessionId}
               nodeId={chosenNode || undefined}
-              onAddComment={(comment) => setPendingComments((current) => [...current, comment])}
+              onAddComment={(comment) => setPendingComments((current) => ({
+                key: checkoutKey,
+                items: [...(current?.key === checkoutKey ? current.items : []), comment]
+              }))}
               onClose={() => setDiffOpen(false)}
             />
           </div>
         )}
-        {pendingComments.length > 0 && (
+        {activeComments.length > 0 && (
           <div className="mx-auto mt-2 flex w-full max-w-3xl shrink-0 flex-wrap items-center gap-1.5" aria-label="Pending diff comments attached to the next message">
             <span className="text-[11px] text-muted">Next message quotes:</span>
-            {pendingComments.map((comment, index) => (
+            {activeComments.map((comment, index) => (
               <span key={index} className="inline-flex max-w-full items-center gap-1 rounded-md border border-subtle bg-raised px-2 py-0.5 text-[11px] text-secondary">
                 <span className="shrink-0 font-mono text-primary">{comment.path} {formatLineRange(comment.startLine, comment.endLine)}</span>
                 <span className="truncate" title={comment.text}>{comment.text}</span>
                 <button type="button" aria-label={`Remove comment on ${comment.path}`} className="shrink-0 text-muted hover:text-primary"
-                  onClick={() => setPendingComments((current) => current.filter((_, i) => i !== index))}>
+                  onClick={() => setPendingComments((current) => current && current.key === checkoutKey
+                    ? { key: checkoutKey, items: current.items.filter((_, i) => i !== index) }
+                    : current)}>
                   <X size={11} />
                 </button>
               </span>

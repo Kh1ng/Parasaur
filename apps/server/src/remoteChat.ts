@@ -1,6 +1,16 @@
 /** A remote agent implements the same adapter as a local agent. Only the
  * registered worker chooses paths and launches processes; central keeps history. */
 import { createHash, randomUUID } from 'node:crypto';
+
+/** A worker answered with an HTTP error; the status travels with the error
+ * so central can map client errors (4xx) through instead of turning them
+ * into a generic 502. */
+export class WorkerRequestError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+    this.name = 'WorkerRequestError';
+  }
+}
 import type { RegistryService } from './registryService.js';
 import { linkTo } from './workerLink.js';
 import type { ManagerAdapter } from './managerChat/registry.js';
@@ -26,7 +36,7 @@ export function workerChatConnection(registry: RegistryService, nodeId: string, 
     assertRegistration();
     if (!response.ok) {
       await response.body?.cancel();
-      throw new Error(`Worker chat request failed (${response.status}). Check this node's profile and backend readiness.`);
+      throw new WorkerRequestError(response.status, `Worker chat request failed (${response.status}). Check this node's profile and backend readiness.`);
     }
     return response;
   };

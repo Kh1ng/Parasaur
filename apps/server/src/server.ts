@@ -136,11 +136,12 @@ import {
 } from './managerChat/ManagerChatManager.js';
 import { PreviewTargetRefusedError } from './managerChat/previewProxy.js';
 import { reclaimChatSessions } from './managerChat/chatMaintenance.js';
-import { getSession, listAllChatSessions, resolveSessionCwd, chatSessionStoreOptions } from './managerChat/chatSessions.js';
+import { getSession, listAllChatSessions, peekSessionCwd, resolveSessionCwd, chatSessionStoreOptions } from './managerChat/chatSessions.js';
 import { usageRollup } from './managerChat/usageRollup.js';
 import { MessagingBridge } from './managerChat/messagingBridge.js';
 import { projectRoutes } from './projectRoutes.js';
 import { chatNodes, chatRoute, configureChatRouting } from './chatRouting.js';
+import { WorkerRequestError } from './remoteChat.js';
 import { cliRouterRouter, type createCliRouterQuotaObserver } from './cliRouter.js';
 import { timed } from './serverTiming.js';
 import type { AuthHealthMonitor, AuthHealthProber } from './authHealth.js';
@@ -2760,6 +2761,19 @@ export function createServer(
     return { kind: 'checkout', cwd: resolved.cwd };
   }
 
+  /** Read-only variant of resolveGitTarget for inspection routes: a pruned
+   * session worktree is reported as read-only, never rematerialized with
+   * `git worktree add`. */
+  async function resolveGitTargetReadOnly(profile: string, sessionId?: string): Promise<GitTarget> {
+    const profileInfo = await resolveProfileInfo(profile);
+    if (!profileInfo) return { kind: 'error', status: 404, error: 'Profile not found' };
+    if (!sessionId) return { kind: 'checkout', cwd: profileInfo.local_path };
+    const peeked = await peekSessionCwd(profile, sessionId, profileInfo, chatSessionStoreOptions);
+    if (!peeked) return { kind: 'error', status: 404, error: 'Chat session not found' };
+    if (peeked.kind === 'read-only') return { kind: 'read-only', branch: peeked.branch };
+    return { kind: 'checkout', cwd: peeked.cwd };
+  }
+
   app.get('/api/git/status', async (req, res) => {
     const profile = typeof req.query.profile === 'string' ? req.query.profile : defaultProfile();
     const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : undefined;
@@ -2788,10 +2802,11 @@ export function createServer(
     const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : undefined;
     const nodeId = typeof req.query.nodeId === 'string' ? req.query.nodeId : undefined;
     const base = typeof req.query.base === 'string' ? req.query.base : undefined;
+    const whitespace = req.query.w === '1' || req.query.w === 'true';
     try {
       const route = await chatRoute(profile, nodeId, undefined, false);
       const review = route.remote
-        ? await route.remote.request<Record<string, unknown>>({ action: 'git-review', sessionId, base })
+        ? await route.remote.request<Record<string, unknown>>({ action: 'git-review', sessionId, base, whitespace })
         : await (async () => {
           const target = await resolveGitTarget(route.profileName, sessionId);
           if (target.kind === 'error') throw new Error(target.error);
@@ -2816,7 +2831,7 @@ export function createServer(
               readOnly: true
             };
           }
-          const state = await getGitReviewState(target.cwd, base);
+          const state = await getGitReviewState(target.cwd, base, { whitespace });
           return {
             ...state,
             provider: profileInfo.provider,
@@ -2836,41 +2851,61 @@ export function createServer(
     }
   });
 
-  app.get('/api/git/diff', async (req, res) => {
+  // Starts git processes, so it sits behind the process limiter like the
+  // other work-starting routes.
+  app.get('/api/git/diff', processLimiter, async (req, res) => {
     const profile = typeof req.query.profile === 'string' ? req.query.profile : defaultProfile();
-    const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : undefined;
-    const nodeId = typeof req.query.nodeId === 'string' ? req.query.nodeId : undefined;
+    // A supplied-but-malformed scope field (empty or repeated parameter,
+    // wrong type) is a client error; it must never fall through to the
+    // shared profile checkout.
+    const sessionIdRaw = req.query.sessionId;
+    if (sessionIdRaw !== undefined && (typeof sessionIdRaw !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(sessionIdRaw))) {
+      return res.status(400).json({ error: 'Invalid chat session identity' });
+    }
+    const nodeIdRaw = req.query.nodeId;
+    if (nodeIdRaw !== undefined && (typeof nodeIdRaw !== 'string' || !nodeIdRaw || nodeIdRaw.length > 128)) {
+      return res.status(400).json({ error: 'Invalid node identity' });
+    }
+    const baseRaw = req.query.base;
+    if (baseRaw !== undefined && typeof baseRaw !== 'string') return res.status(400).json({ error: 'Invalid base branch' });
     const mode = req.query.mode === 'base' ? 'base' : req.query.mode === 'worktree' ? 'worktree' : null;
     if (!mode) return res.status(400).json({ error: "mode must be 'worktree' or 'base'" });
-    const base = typeof req.query.base === 'string' ? req.query.base : undefined;
+    const whitespace = req.query.w === '1' || req.query.w === 'true';
+    const sessionId = sessionIdRaw as string | undefined;
+    const nodeId = nodeIdRaw as string | undefined;
+    const base = baseRaw as string | undefined;
     try {
       const route = await chatRoute(profile, nodeId, undefined, false);
       let result: object;
       if (route.remote) {
-        result = await route.remote.request<object>({ action: 'git-diff', sessionId, mode, base });
+        result = await route.remote.request<object>({ action: 'git-diff', sessionId, mode, base, whitespace });
       } else {
-        const target = await resolveGitTarget(route.profileName, sessionId);
+        const target = await resolveGitTargetReadOnly(route.profileName, sessionId);
         if (target.kind === 'error') return res.status(target.status).json({ error: target.error });
         if (target.kind === 'read-only') {
           result = { mode, branch: target.branch, base: null, patch: '', readOnly: true };
         } else if (mode === 'worktree') {
-          const diff = getWorktreeDiff(target.cwd);
-          result = { mode, branch: diff.branch, base: null, patch: diff.patch };
+          const diff = await getWorktreeDiff(target.cwd, { whitespace });
+          result = { mode, branch: diff.branch, base: null, patch: diff.patch, truncated: diff.truncated, hiddenFiles: diff.hiddenFiles, whitespace };
         } else {
-          const diff = getBranchDiff(target.cwd, base);
-          result = { mode, branch: diff.branch, base: diff.base, patch: diff.patch };
+          const diff = await getBranchDiff(target.cwd, base, { whitespace });
+          result = { mode, branch: diff.branch, base: diff.base, patch: diff.patch, truncated: diff.truncated, whitespace };
         }
       }
       const identity = getCoordinatorIdentity(undefined, coordinatorPort);
       res.json({ ...result, ownerNodeId: route.nodeId ?? identity.node_id, ownerNodeName: route.nodeName ?? identity.display_name });
     } catch (error) {
+      // A worker's 4xx is a client error (read-only session, invalid base,
+      // unknown session), not a server fault: pass the status through.
+      if (error instanceof WorkerRequestError && error.status >= 400 && error.status < 500) {
+        return res.status(error.status).json({ error: 'git_diff_failed', message: error.message });
+      }
       const detail = error instanceof Error ? error.message : '';
-      const message = detail === 'A named branch is required'
-        || detail === 'Session is read-only and has no writable checkout'
-        || /^Base branch '[^'\r\n]+' is unavailable locally$/.test(detail)
-        ? detail
-        : 'Failed to read git diff';
-      res.status(502).json({ error: 'Failed to read git diff', message });
+      const clientError = detail === 'A named branch is required'
+        || detail === 'Invalid base branch'
+        || /^Base branch '[^'\r\n]+' is unavailable locally$/.test(detail);
+      if (clientError) return res.status(400).json({ error: 'git_diff_failed', message: detail });
+      res.status(502).json({ error: 'Failed to read git diff', message: 'Failed to read git diff' });
     }
   });
 

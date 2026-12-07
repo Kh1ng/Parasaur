@@ -931,3 +931,127 @@ test('git routes reject stale sessions and expose worktree-less sessions as read
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+/** GET /api/git/diff: mode/scope validation, read-only sessions, no
+ * rematerialized worktrees, and 4xx (not 502) for client errors. */
+test('GET /api/git/diff validates mode and scope and serves both diff modes', { timeout: 30_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'gah-git-diff-route-'));
+  const checkout = join(root, 'checkout');
+  execFileSync('mkdir', ['-p', checkout]);
+  execFileSync('git', ['init', '--quiet', '--initial-branch=main'], { cwd: checkout });
+  execFileSync('git', ['config', 'user.email', 't@t'], { cwd: checkout });
+  execFileSync('git', ['config', 'user.name', 't'], { cwd: checkout });
+  writeFileSync(join(checkout, 'README.md'), '# repo\n');
+  execFileSync('git', ['add', '.'], { cwd: checkout });
+  execFileSync('git', ['commit', '--quiet', '-m', 'init'], { cwd: checkout });
+  const origin = join(root, 'origin.git');
+  execFileSync('git', ['init', '--quiet', '--bare', '--initial-branch=main', origin]);
+  execFileSync('git', ['-C', checkout, 'remote', 'add', 'origin', origin]);
+  execFileSync('git', ['-C', checkout, 'push', '-q', '-u', 'origin', 'main']);
+  execFileSync('git', ['-C', checkout, 'switch', '-q', '-c', 'feat/diff']);
+  writeFileSync(join(checkout, 'committed.txt'), 'in branch\n');
+  execFileSync('git', ['-C', checkout, 'add', 'committed.txt']);
+  execFileSync('git', ['-C', checkout, 'commit', '--quiet', '-m', 'branch change']);
+  writeFileSync(join(checkout, 'dirty.txt'), 'uncommitted\n');
+
+  const profile = 'git-diff-route';
+  const profileListPath = join(root, 'profile-list.json');
+  const worktreeBase = join(root, 'worktrees');
+  writeFileSync(profileListPath, JSON.stringify([{
+    name: profile,
+    display_name: 'Git Diff Route',
+    provider: 'github',
+    repo: 'owner/repo',
+    repo_id: 'repo',
+    local_path: checkout,
+    worktree_base: worktreeBase,
+    web_url: 'https://github.com/owner/repo',
+    max_parallel_workers: null,
+    max_open_managed_mrs: 1,
+    manager_wake_autonomy: null,
+    validation_timeout_seconds: 300
+  }]));
+
+  const savedEnv = { ...process.env };
+  process.env.PARASAUR_BINARY = join(gitFixtures, 'gah', 'gah');
+  process.env.PARASAUR_FIXTURE_PROFILE_LIST = profileListPath;
+  process.env.PARASAUR_CHAT_STATE_DIR = join(root, 'chat');
+  process.env.PARASAUR_GATEWAY_SETTINGS_PATH = join(root, 'gateway.json');
+  process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH = join(root, 'manager-chat.json');
+  process.env.PARASAUR_COORDINATOR_IDENTITY_PATH = join(root, 'coordinator-identity.json');
+  resetCachedCoordinatorIdentity();
+
+  const profileInfo = { repo_id: 'repo', local_path: checkout, worktree_base: worktreeBase };
+  const app = createServer({});
+  const server = http.createServer(app);
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  try {
+    const diff = (query: string) => fetch(`${baseUrl}/api/git/diff?profile=${profile}${query}`);
+
+    // Unknown mode is a 400.
+    assert.equal((await diff('&mode=all')).status, 400);
+    assert.equal((await diff('')).status, 400, 'missing mode is a 400');
+
+    // Empty or repeated session ids must not fall through to the profile checkout.
+    assert.equal((await diff('&mode=worktree&sessionId=')).status, 400);
+    const repeated = await fetch(`${baseUrl}/api/git/diff?profile=${profile}&mode=worktree&sessionId=a&sessionId=b`);
+    assert.equal(repeated.status, 400, 'repeated session id is rejected, not routed to local_path');
+
+    // Unknown session: 404, and the shared checkout is untouched.
+    assert.equal((await diff('&mode=worktree&sessionId=nope')).status, 404);
+    const log = execFileSync('git', ['log', '--oneline'], { cwd: checkout }).toString();
+    assert.equal(log.trim().split('\n').length, 2, 'no commit was created in the shared checkout');
+    assert.equal(execFileSync('git', ['-C', checkout, 'worktree', 'list', '--porcelain'], { encoding: 'utf8' }).split('\n').filter((line) => line.startsWith('worktree ')).length, 1, 'no worktree was materialized');
+
+    // Worktree mode: uncommitted changes of the profile checkout.
+    const worktree = await diff('&mode=worktree');
+    assert.equal(worktree.status, 200);
+    const worktreeBody = await worktree.json() as { mode: string; branch: string; patch: string; truncated: boolean; hiddenFiles?: string[] };
+    assert.equal(worktreeBody.mode, 'worktree');
+    assert.equal(worktreeBody.branch, 'feat/diff');
+    assert.match(worktreeBody.patch, /dirty\.txt/);
+    assert.equal(worktreeBody.truncated, false);
+
+    // Base mode: committed branch changes against main.
+    const base = await diff('&mode=base');
+    assert.equal(base.status, 200);
+    const baseBody = await base.json() as { mode: string; base: string; patch: string };
+    assert.equal(baseBody.mode, 'base');
+    assert.equal(baseBody.base, 'main');
+    assert.match(baseBody.patch, /committed\.txt/);
+    assert.doesNotMatch(baseBody.patch, /dirty\.txt/);
+
+    // w=1 asks git for -w.
+    const ws = await diff('&mode=worktree&w=1');
+    assert.equal((await ws.json() as { whitespace?: boolean }).whitespace, true);
+
+    // Invalid base is a 400 client error, not a 502.
+    assert.equal((await diff('&mode=base&base=--upload-pack%3Dx')).status, 400);
+    // Unavailable base is a 400 too.
+    assert.equal((await diff('&mode=base&base=no-such-branch')).status, 400);
+
+    // A worktree-less session reports read-only instead of reading the profile checkout.
+    const session = await createSession({ profile, profileInfo, backend: 'codex', worktree: false }, { stateDir: join(root, 'chat') });
+    const readOnly = await diff(`&mode=worktree&sessionId=${session.id}`);
+    assert.equal(readOnly.status, 200);
+    assert.deepEqual(await readOnly.json(), {
+      mode: 'worktree',
+      branch: session.branch,
+      base: null,
+      patch: '',
+      readOnly: true,
+      ownerNodeId: JSON.parse(readFileSync(process.env.PARASAUR_COORDINATOR_IDENTITY_PATH, 'utf8')).node_id,
+      ownerNodeName: JSON.parse(readFileSync(process.env.PARASAUR_COORDINATOR_IDENTITY_PATH, 'utf8')).display_name
+    });
+    // The read-only session must not have read the profile checkout's dirty state.
+    const prPatch = (await (await diff(`&mode=worktree&sessionId=${session.id}`)).json() as { patch: string }).patch;
+    assert.equal(prPatch, '');
+  } finally {
+    await new Promise<void>((done) => server.close(() => done()));
+    process.env = savedEnv;
+    resetCachedCoordinatorIdentity();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

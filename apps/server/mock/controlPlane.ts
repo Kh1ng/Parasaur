@@ -2047,7 +2047,10 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
       mode,
       branch: session?.branch ?? 'feat/mock-control-plane-1087',
       base: mode === 'base' ? 'main' : null,
-      patch
+      patch,
+      truncated: false,
+      hiddenFiles: [],
+      whitespace: req.query.w === '1' || req.query.w === 'true'
     } satisfies GitDiffResult);
   });
   app.get('/api/git/log', (_req, res) => {

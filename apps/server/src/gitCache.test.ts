@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test, describe } from 'node:test';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { commitGitChanges, getBranchDiff, getGitReviewState, getGitStatusCached, getGitWorktreesCached, getReviewChangesForHelper, getReviewHelperPatch, getSelectedChangesForHelper, getSelectedChangesPatch, getWorktreeDiff, parseWorktreeList } from './gitCache.js';
@@ -208,7 +208,7 @@ test('getGitReviewState separates dirty files from the committed PR diff', async
 });
 
 describe('getWorktreeDiff', () => {
-  test('includes tracked edits and untracked files, keyed to HEAD', () => {
+  test('includes tracked edits and untracked files, keyed to HEAD', async () => {
     const dir = initRepo();
     writeFileSync(join(dir, 'tracked.txt'), 'original\n');
     execFileSync('git', ['-C', dir, 'add', 'tracked.txt']);
@@ -216,7 +216,7 @@ describe('getWorktreeDiff', () => {
     writeFileSync(join(dir, 'tracked.txt'), 'changed\n');
     writeFileSync(join(dir, 'brand-new.txt'), 'new file\n');
 
-    const { branch, patch } = getWorktreeDiff(dir);
+    const { branch, patch, truncated, hiddenFiles } = await getWorktreeDiff(dir);
 
     assert.equal(branch, 'main');
     assert.match(patch, /diff --git a\/tracked\.txt b\/tracked\.txt/);
@@ -224,17 +224,71 @@ describe('getWorktreeDiff', () => {
     assert.match(patch, /\+changed/);
     assert.match(patch, /diff --git a\/brand-new\.txt b\/brand-new\.txt/);
     assert.match(patch, /\+new file/);
+    assert.equal(truncated, false);
+    assert.deepEqual(hiddenFiles, []);
   });
 
-  test('is empty when the worktree is clean', () => {
+  test('joins file chunks without a phantom blank line between them', async () => {
     const dir = initRepo();
-    const { patch } = getWorktreeDiff(dir);
+    writeFileSync(join(dir, 'a.txt'), 'one\n');
+    writeFileSync(join(dir, 'b.txt'), 'two\n');
+    const { patch } = await getWorktreeDiff(dir);
+    // Each chunk ends in a newline; joining must not insert another, which
+    // the browser parser would read as a blank context row.
+    assert.doesNotMatch(patch, /\n\ndiff --git/);
+    assert.match(patch, /\+one\ndiff --git a\/b\.txt/);
+  });
+
+  test('hides sensitive paths without reading them and lists them as hidden', async () => {
+    const dir = initRepo();
+    writeFileSync(join(dir, '.env.production'), 'SECRET=do-not-send\n');
+    writeFileSync(join(dir, 'id_rsa'), 'PRIVATE KEY\n');
+    writeFileSync(join(dir, 'normal.txt'), 'ok\n');
+
+    const { patch, hiddenFiles } = await getWorktreeDiff(dir);
+
+    assert.doesNotMatch(patch, /SECRET|PRIVATE KEY/);
+    assert.doesNotMatch(patch, /\.env\.production|id_rsa/);
+    assert.match(patch, /normal\.txt/);
+    assert.deepEqual(hiddenFiles.sort(), ['.env.production', 'id_rsa']);
+  });
+
+  test('skips untracked entries that are not regular files (symlink to a directory)', async () => {
+    const dir = initRepo();
+    const outside = mkdtempSync(join(tmpdir(), 'gah-gitdiff-outside-'));
+    writeFileSync(join(outside, 'null'), 'outside content\n');
+    symlinkSync(outside, join(dir, 'link-dir'));
+    writeFileSync(join(dir, 'real.txt'), 'inside\n');
+
+    const { patch, truncated } = await getWorktreeDiff(dir);
+
+    assert.doesNotMatch(patch, /outside content/);
+    assert.match(patch, /real\.txt/);
+    assert.equal(truncated, true, 'the skipped non-regular entry is reported');
+  });
+
+  test('passes -w so whitespace-only changes are omitted', async () => {
+    const dir = initRepo();
+    writeFileSync(join(dir, 'f.txt'), 'const a = 1;\n');
+    execFileSync('git', ['-C', dir, 'add', 'f.txt']);
+    execFileSync('git', ['-C', dir, 'commit', '-m', 'add f']);
+    writeFileSync(join(dir, 'f.txt'), 'const  a  =  1;\n');
+
+    const plain = await getWorktreeDiff(dir);
+    assert.match(plain.patch, /-const a = 1;/);
+    const ws = await getWorktreeDiff(dir, { whitespace: true });
+    assert.equal(ws.patch, '', 'whitespace-only change is hidden with -w');
+  });
+
+  test('is empty when the worktree is clean', async () => {
+    const dir = initRepo();
+    const { patch } = await getWorktreeDiff(dir);
     assert.equal(patch, '');
   });
 });
 
 describe('getBranchDiff', () => {
-  test('returns the committed branch diff against the default base', () => {
+  test('returns the committed branch diff against the default base', async () => {
     const origin = mkdtempSync(join(tmpdir(), 'gah-gitdiff-origin-'));
     execFileSync('git', ['init', '--bare', '--initial-branch=main', origin]);
     const dir = initRepo();
@@ -246,7 +300,7 @@ describe('getBranchDiff', () => {
     execFileSync('git', ['-C', dir, 'commit', '-m', 'branch change']);
     writeFileSync(join(dir, 'dirty.txt'), 'uncommitted\n');
 
-    const { branch, base, patch } = getBranchDiff(dir);
+    const { branch, base, patch } = await getBranchDiff(dir);
 
     assert.equal(branch, 'feature/diff');
     assert.equal(base, 'main');
@@ -255,9 +309,14 @@ describe('getBranchDiff', () => {
     assert.doesNotMatch(patch, /dirty\.txt/);
   });
 
-  test('rejects a detached HEAD', () => {
+  test('rejects a detached HEAD', async () => {
     const dir = initRepo();
     execFileSync('git', ['-C', dir, 'checkout', '--detach', 'HEAD']);
-    assert.throws(() => getBranchDiff(dir), /A named branch is required/);
+    await assert.rejects(getBranchDiff(dir), /A named branch is required/);
+  });
+
+  test('rejects an invalid base name as a client error', async () => {
+    const dir = initRepo();
+    await assert.rejects(getBranchDiff(dir, '--upload-pack=x'), /Invalid base branch/);
   });
 });

@@ -1,5 +1,6 @@
 import type { ManagerAdapter } from './managerChat/registry.js';
 import type { HelperTaskResult } from './managerChat/helperTasks.js';
+import type { GitDiffResult } from '@git-agent-harness/contracts';
 
 type TurnInput = Parameters<ManagerAdapter['runTurn']>[1];
 export type WorkerChatEvent =
@@ -71,6 +72,7 @@ type WorkerChatReply = import('./gahCli.js').SubscriptionRoute[] | import('./gah
   | { branch: string; commit: string }
   | { success: true }
   | { accounts: import('@git-agent-harness/contracts').ChatAccountInfo[] }
+  | GitDiffResult
   | { version: string | null };
 const timestamp = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 const optionalString = (value: unknown): value is string | undefined => value === undefined || typeof value === 'string';
@@ -210,6 +212,30 @@ export function parseWorkerChatReply(value: unknown, request: Record<string, unk
     return { models: choices(value.models, true), reasoningEfforts: choices(value.reasoningEfforts),
       currentModelId: value.currentModelId, currentReasoningEffortId: value.currentReasoningEffortId,
       contextUsage, ...(value.bundledRuntime === undefined ? {} : { bundledRuntime: value.bundledRuntime }) };
+  }
+  if (request.action === 'git-diff') {
+    // Bounded reply schema: the mode must match what central asked for, the
+    // patch stays under the diff budget, and hidden files are names only.
+    if (!object(value) || (value.mode !== 'worktree' && value.mode !== 'base') || value.mode !== request.mode) throw invalid();
+    if (typeof value.branch !== 'string' || !value.branch || value.branch.length > 256) throw invalid();
+    if (!nullableString(value.base) || (typeof value.base === 'string' && value.base.length > 256)) throw invalid();
+    if (typeof value.patch !== 'string' || value.patch.length > 1_500_000) throw invalid();
+    if (value.readOnly !== undefined && typeof value.readOnly !== 'boolean') throw invalid();
+    if (value.truncated !== undefined && typeof value.truncated !== 'boolean') throw invalid();
+    if (value.whitespace !== undefined && typeof value.whitespace !== 'boolean') throw invalid();
+    if (value.hiddenFiles !== undefined && (!Array.isArray(value.hiddenFiles) || value.hiddenFiles.length > 100
+      || value.hiddenFiles.some((path) => typeof path !== 'string' || !path || path.length > 300))) throw invalid();
+    const result: GitDiffResult = {
+      mode: value.mode,
+      branch: value.branch,
+      base: value.base,
+      patch: value.patch,
+      ...(value.readOnly === undefined ? {} : { readOnly: value.readOnly }),
+      ...(value.truncated === undefined ? {} : { truncated: value.truncated }),
+      ...(value.whitespace === undefined ? {} : { whitespace: value.whitespace }),
+      ...(Array.isArray(value.hiddenFiles) ? { hiddenFiles: value.hiddenFiles as string[] } : {})
+    };
+    return result;
   }
   if (request.action === 'commands' && Array.isArray(value)) {
     return value.map(entry => {
