@@ -421,6 +421,9 @@ export interface GahDataSource {
   updateChatSession(profile: string, sessionId: string, patch: { backend?: string; backendInstance?: string | null; model?: string | null; reasoningEffort?: string | null; title?: string }): Promise<ChatSessionSummary>;
   archiveChatSession(profile: string, sessionId: string): Promise<ChatSessionSummary>;
   restoreChatSession(profile: string, sessionId: string): Promise<ChatSessionSummary>;
+  /** Rewinds the conversation (never the files) to the start of user turn `turn`. */
+  rewindChatSession(profile: string, sessionId: string, turn: number): Promise<import('@git-agent-harness/contracts').ChatRewindResult>;
+  undoChatRewind(profile: string, sessionId: string): Promise<{ undone: true }>;
   /** Uploads one file as a chat attachment of the session and returns the
    * stored descriptor whose id the send message echoes back. */
   uploadChatAttachment(profile: string, sessionId: string, file: File): Promise<import('@git-agent-harness/contracts').ChatAttachment>;
@@ -906,6 +909,12 @@ export const gahApi: GahDataSource = {
   },
   restoreChatSession(profile, sessionId) {
     return postJson<ChatSessionSummary, { profile: string; sessionId: string }>('/api/manager-chat/sessions/restore', { profile, sessionId });
+  },
+  rewindChatSession(profile, sessionId, turn) {
+    return postJson('/api/manager-chat/sessions/rewind', { profile, sessionId, turn });
+  },
+  undoChatRewind(profile, sessionId) {
+    return postJson('/api/manager-chat/sessions/rewind/undo', { profile, sessionId });
   },
   uploadChatAttachment(profile, sessionId, file) {
     // Raw octet-stream body (one file per request): the name travels as a

@@ -422,6 +422,25 @@ export async function restoreChatSession(profile: string, sessionId: string) {
   return storeSession(rememberWorkspace(await restoreSession(profile, sessionId, profileInfo, chatSessionStoreOptions), route), chatSessionStoreOptions);
 }
 
+/** Claims a conversation for an operation that must not overlap a turn
+ * (rewind). Returns the release function, or null when busy. */
+export function tryClaimConversation(profile: string, sessionId: string): (() => void) | null {
+  const key = chatKey(profile, sessionId);
+  if (activeProfiles.has(key)) return null;
+  activeProfiles.add(key);
+  return () => { activeProfiles.delete(key); };
+}
+
+/** Session log options for one session (honours the test state dir). */
+export function sessionLogOptions(sessionId: string): SessionLogOptions {
+  return { ...logOptions, sessionId };
+}
+
+/** Tells subscribed clients to refetch a session's transcript. */
+export function publishChatUpdated(profile: string, sessionId: string, requestId: string): void {
+  updatedPublisher?.({ type: 'manager.chat.updated', requestId, profile, sessionId });
+}
+
 /** WP3 preview state for one session (null when none). */
 export function getChatPreview(profile: string, sessionId: string) {
   if (getSession(profile, sessionId, chatSessionStoreOptions)?.remoteWorkspace) return null;

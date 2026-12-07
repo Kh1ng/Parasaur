@@ -100,6 +100,46 @@ export function appendEvents(profile: string, events: ChatSessionEvent[], opts: 
   appendFileSync(path, payload, 'utf8');
 }
 
+/** The events a transcript and model history are built from: a rewind
+ * hides earlier events of its turn and later, and a rewind-undone event
+ * cancels the latest rewind still in force. The raw log keeps everything. */
+export function visibleEvents(events: ChatSessionEvent[]): ChatSessionEvent[] {
+  const cancelled = new Set<number>();
+  const open: number[] = [];
+  events.forEach((event, index) => {
+    if (event.type === 'session/rewind') open.push(index);
+    else if (event.type === 'session/rewind-undone') {
+      const rewind = open.pop();
+      if (rewind !== undefined) cancelled.add(rewind);
+    }
+  });
+  let visible: ChatSessionEvent[] = [];
+  events.forEach((event, index) => {
+    if (event.type === 'session/rewind') {
+      if (!cancelled.has(index)) visible = visible.filter((kept) => kept.turn === 0 || kept.turn < event.fromTurn);
+    } else if (event.type !== 'session/rewind-undone') {
+      visible.push(event);
+    }
+  });
+  return visible;
+}
+
+/** The rewind an undo would reverse: the latest one still in force, as
+ * long as no turn has started since. */
+export function undoableRewind(events: ChatSessionEvent[]): Extract<ChatSessionEvent, { type: 'session/rewind' }> | null {
+  const inForce: Extract<ChatSessionEvent, { type: 'session/rewind' }>[] = [];
+  let sealed = 0;
+  for (const event of events) {
+    if (event.type === 'turn/start') sealed = inForce.length;
+    else if (event.type === 'session/rewind') inForce.push(event);
+    else if (event.type === 'session/rewind-undone') {
+      inForce.pop();
+      sealed = Math.min(sealed, inForce.length);
+    }
+  }
+  return inForce.length > sealed ? inForce[inForce.length - 1] : null;
+}
+
 /** Opens a new session's log with `text` as its first, already-answered user
  * turn: rendered in the transcript and replayed into every backend's context.
  * PR, issue, and planning chats start this way. */
@@ -107,7 +147,7 @@ export function seedOpeningMessage(profile: string, text: string, opts: SessionL
   const now = Date.now();
   appendEvents(profile, [
     { type: 'turn/start', seq: 1, turn: 1, timestamp: now },
-    { type: 'user/message', seq: 2, turn: 1, text, source: 'prompt', timestamp: now },
+    { type: 'user/message', seq: 2, turn: 1, text, source: 'prompt', seed: true, timestamp: now },
     { type: 'turn/end', seq: 3, turn: 1, reason: { kind: 'complete' }, timestamp: now }
   ], opts);
 }
@@ -205,6 +245,7 @@ export function deriveModelHistory(
   usableAttachment?: (id: string) => boolean,
   unavailable?: string
 ): ChatTranscriptTurn[] {
+  events = visibleEvents(events);
   events = events.slice(completedCompactionBoundary(events));
   const prompts = new Map<number, ChatUserMessage>();
   const attachmentsByTurn = new Map<number, NonNullable<ChatUserMessage['attachments']>>();
@@ -349,10 +390,11 @@ export function foldSession(
   opts: SessionLogOptions = {},
   repairInterrupted = true
 ): ChatSessionView {
-  const events = loadLog(profile, opts, repairInterrupted);
+  const raw = loadLog(profile, opts, repairInterrupted);
+  const events = visibleEvents(raw);
   const turns: ChatTranscriptTurn[] = [];
   let streaming: ChatSessionView['streaming'] = null;
-  let cursor = events.reduce((highest, event) => Math.max(highest, event.seq), 0);
+  let cursor = raw.reduce((highest, event) => Math.max(highest, event.seq), 0);
   let partialText = '';
   let openTurn: number | null = null;
   let permission: ChatSessionView['permission'] = null;
@@ -385,6 +427,7 @@ export function foldSession(
             role: 'user',
             text: e.text,
             timestamp: e.timestamp,
+            ...(e.source === 'prompt' && !e.seed ? { turn: e.turn } : {}),
             ...(e.attachments && e.attachments.length > 0 ? { attachments: e.attachments } : {})
           });
         }
@@ -481,7 +524,7 @@ export function foldSession(
     streaming = { turn: openTurn, partialText };
   }
 
-  return { profile, cursor, turns, streaming, permission };
+  return { profile, cursor, turns, streaming, permission, rewind: { undo: undoableRewind(raw) !== null } };
 }
 
 function permissionDecisionText(event: Extract<ChatSessionEvent, { type: 'permission/decision' }>): string {

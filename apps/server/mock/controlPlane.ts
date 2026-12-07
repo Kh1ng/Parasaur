@@ -2349,6 +2349,9 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
     if (!restored) return jsonError(res, 502, 'Failed to restore chat session', 'Mock restore failed');
     res.json(restored);
   });
+  // Sample data keeps no session logs to rewind.
+  app.post(['/api/manager-chat/sessions/rewind', '/api/manager-chat/sessions/rewind/undo'], (_req, res) =>
+    jsonError(res, 409, 'chat_rewind_unavailable', 'Rewind is not available with sample data.'));
   // Chat attachments: the composer uploads one octet-stream file at a time
   // and discards unsent ones; the mock keeps descriptors in memory only.
   app.post('/api/manager-chat/attachments', express.raw({ type: 'application/octet-stream', limit: '12mb' }), (req, res) => {

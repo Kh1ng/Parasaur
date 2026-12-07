@@ -31,6 +31,8 @@ export type ChatSessionEvent =
   | ChatHandoff
   | ChatSkillsApplied
   | ChatSessionSettled
+  | ChatSessionRewind
+  | ChatSessionRewindUndone
   | ChatCompactionStart
   | ChatCompactionSummary
   | ChatCompactionEnd;
@@ -110,6 +112,9 @@ export interface ChatUserMessage {
    * Only present on source: 'inject' events. */
   policy?: { budgetChars?: number; tiers?: string[] };
   truncated?: boolean;
+  /** The opening message of a PR, issue or planning chat. A rewind cannot
+   * return to it, because the chat would lose its context. */
+  seed?: true;
 }
 
 /** Raw assistant stream chunk -- token-level replay/typing fidelity. */
@@ -288,6 +293,26 @@ export interface ChatSessionSettled {
   timestamp: number;
 }
 
+/** Rewind: hides every earlier event of turn `fromTurn` and later from the
+ * transcript and the model history. The events stay in the log, so usage
+ * totals keep them and the rewind can be undone. Turn and seq numbers keep
+ * increasing after it. */
+export interface ChatSessionRewind {
+  type: 'session/rewind';
+  seq: number;
+  turn: 0;
+  fromTurn: number;
+  timestamp: number;
+}
+
+/** Cancels the latest rewind still in force (undo). */
+export interface ChatSessionRewindUndone {
+  type: 'session/rewind-undone';
+  seq: number;
+  turn: 0;
+  timestamp: number;
+}
+
 /** Delimits one backend context-compaction operation. */
 export interface ChatCompactionStart {
   type: 'compaction/start';
@@ -317,6 +342,9 @@ export interface ChatTranscriptTurn {
   role: 'user' | 'assistant' | 'system' | 'tool';
   text: string;
   timestamp: number;
+  /** Present on a turn's opening user prompt: the log turn it starts, which
+   * names the point a rewind returns to. */
+  turn?: number;
   nodeId?: string;
   nodeName?: string;
   /** Present on assistant turns: which backend + model produced this reply. */
@@ -361,6 +389,9 @@ export interface ChatSessionView {
     options: { optionId: string; name: string; kind: string }[];
     locations: string[];
   } | null;
+  /** Whether the last rewind can be undone right now (not after the next
+   * message). */
+  rewind?: { undo: boolean };
 }
 
 /**
@@ -535,4 +566,11 @@ export interface ChatPrStartResult {
   /** True when a live session for this PR already existed and was
    * returned as-is (idempotent open). */
   existing: boolean;
+}
+
+export interface ChatRewindResult {
+  /** The rewound user message, returned to the composer for editing. */
+  text: string;
+  /** What happened to the backend's context, in words for the user. */
+  notice: string;
 }
