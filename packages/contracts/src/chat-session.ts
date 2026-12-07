@@ -31,6 +31,8 @@ export type ChatSessionEvent =
   | ChatHandoff
   | ChatSkillsApplied
   | ChatSessionSettled
+  | ChatSessionRewind
+  | ChatSessionRewindUndone
   | ChatCompactionStart
   | ChatCompactionSummary
   | ChatCompactionEnd;
@@ -73,6 +75,9 @@ export interface ChatUserMessage {
    * Only present on source: 'inject' events. */
   policy?: { budgetChars?: number; tiers?: string[] };
   truncated?: boolean;
+  /** The opening message of a PR, issue or planning chat. A rewind cannot
+   * return to it, because the chat would lose its context. */
+  seed?: true;
 }
 
 /** Raw assistant stream chunk -- token-level replay/typing fidelity. */
@@ -248,6 +253,30 @@ export interface ChatSessionSettled {
   pullRequest?: { id: string | null; url: string | null; sourceSha?: string | null } | null;
   /** The provider issue whose closure triggered the settle. */
   issue?: { number: number } | null;
+  timestamp: number;
+}
+
+/** Rewind: hides every earlier event of turn `fromTurn` and later from the
+ * transcript and the model history. The events stay in the log, so usage
+ * totals keep them and the rewind can be undone. Turn and seq numbers keep
+ * increasing after it. */
+export interface ChatSessionRewind {
+  type: 'session/rewind';
+  seq: number;
+  turn: 0;
+  fromTurn: number;
+  /** Checkpoint ref that holds the files as they were before a files
+   * rewind; null for a conversation-only rewind. */
+  filesRef: string | null;
+  timestamp: number;
+}
+
+/** Cancels the latest active rewind: an undo, or a files rewind whose
+ * changes were rolled back after a failure. */
+export interface ChatSessionRewindUndone {
+  type: 'session/rewind-undone';
+  seq: number;
+  turn: 0;
   timestamp: number;
 }
 
@@ -500,15 +529,30 @@ export interface ChatPrStartResult {
   existing: boolean;
 }
 
-/** What rewinding a chat session to the start of user turn `turn` discards. */
+/** One path a files rewind changes, described as the action it takes. */
+export interface ChatRewindFileChange {
+  action: 'create' | 'delete' | 'replace';
+  path: string;
+}
+
+/** What rewinding a chat session to the start of user turn `turn` does. */
 export interface ChatRewindPreview {
   turn: number;
-  /** Transcript entries from this message on that the rewind removes. */
+  /** Transcript entries, from this message on, that the rewind hides. */
   laterMessages: number;
-  /** `<status>\t<path>` lines a files rewind would change. Null when the
-   * files cannot be rewound; `filesUnavailable` says why. */
-  fileChanges: string[] | null;
+  /** What a files rewind does to each path. Null when the files cannot be
+   * rewound; `filesUnavailable` says why. */
+  fileChanges: ChatRewindFileChange[] | null;
   filesUnavailable: string | null;
+  /** Paths no checkpoint covers (nested repositories and submodules, and
+   * files over the size limit). A files rewind leaves them as they are. */
+  notCovered: string[];
+  /** Paths in the way of a files rewind that cannot be saved first, so the
+   * files rewind is refused until they are moved. */
+  blocked: string[];
+  /** Pass back to the rewind: a files rewind is refused when the worktree
+   * changed after this preview. */
+  stateToken: string | null;
 }
 
 export interface ChatRewindResult {

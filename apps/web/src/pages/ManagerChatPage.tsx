@@ -2069,6 +2069,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
 
         {rewindTurn !== null && activeSession && (
           <ChatRewindDialog profile={profile} sessionId={activeSession.id} turn={rewindTurn} onClose={() => setRewindTurn(null)}
+            onIncomplete={(message) => { setRewindTurn(null); setRewindNotice(message); }}
             onRewound={(result) => {
               setRewindTurn(null);
               setDraft(result.text);

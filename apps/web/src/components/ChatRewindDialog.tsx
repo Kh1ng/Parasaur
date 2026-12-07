@@ -1,18 +1,34 @@
 import { useEffect, useRef, useState } from 'react';
-import type { ChatRewindPreview, ChatRewindResult } from '@git-agent-harness/contracts';
-import { gahApi } from '../api/client.js';
+import type { ChatRewindFileChange, ChatRewindPreview, ChatRewindResult } from '@git-agent-harness/contracts';
+import { gahApi, GahApiError } from '../api/client.js';
 
 type Props = {
   profile: string;
   sessionId: string;
   turn: number;
   onRewound: (result: ChatRewindResult) => void;
+  /** The rewind stopped part way; Undo rewind puts the files back. */
+  onIncomplete: (message: string) => void;
   onClose: () => void;
 };
 
+const ACTION: Record<ChatRewindFileChange['action'], string> = {
+  create: 'Restores',
+  delete: 'Deletes',
+  replace: 'Replaces'
+};
+
+function PathList({ items }: { items: string[] }) {
+  return (
+    <ul className="mt-1 max-h-40 overflow-auto rounded border border-subtle bg-raised px-2 py-1 font-mono text-xs">
+      {items.map((item) => <li key={item} className="truncate">{item}</li>)}
+    </ul>
+  );
+}
+
 /** Confirms a rewind to the start of one user message, after saying what it
- * discards: the later messages and, for a files rewind, the changed paths. */
-export function ChatRewindDialog({ profile, sessionId, turn, onRewound, onClose }: Props) {
+ * does: the messages it hides and, for a files rewind, each path it changes. */
+export function ChatRewindDialog({ profile, sessionId, turn, onRewound, onIncomplete, onClose }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [preview, setPreview] = useState<ChatRewindPreview | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -31,12 +47,15 @@ export function ChatRewindDialog({ profile, sessionId, turn, onRewound, onClose 
     setBusy(true);
     setError(null);
     try {
-      onRewound(await gahApi.rewindChatSession(profile, sessionId, turn, files));
+      onRewound(await gahApi.rewindChatSession(profile, sessionId, turn, files, files ? preview?.stateToken ?? null : null));
     } catch (cause) {
+      if (cause instanceof GahApiError && cause.code === 'chat_rewind_incomplete') return onIncomplete(cause.message);
       setError(cause instanceof Error ? cause.message : String(cause));
       setBusy(false);
     }
   };
+  const changes = preview?.fileChanges ?? [];
+  const filesPossible = !!preview?.fileChanges && changes.length > 0 && preview.blocked.length === 0;
 
   return (
     <dialog ref={dialog} aria-labelledby="chat-rewind-title" onCancel={onClose}
@@ -52,14 +71,27 @@ export function ChatRewindDialog({ profile, sessionId, turn, onRewound, onClose 
             </p>
             {preview.fileChanges === null ? (
               <p className="text-xs text-muted">Files cannot be rewound: {preview.filesUnavailable}</p>
-            ) : preview.fileChanges.length === 0 ? (
-              <p className="text-xs text-muted">The files have not changed since this message.</p>
+            ) : changes.length === 0 ? (
+              <p className="text-xs text-muted">The checkpointed files have not changed since this message.</p>
             ) : (
               <div>
-                <p className="text-xs text-muted">Rewinding files too puts back {preview.fileChanges.length} {preview.fileChanges.length === 1 ? 'path' : 'paths'}, including your own edits. Ignored files and branch commits stay as they are.</p>
-                <ul className="mt-1 max-h-40 overflow-auto rounded border border-subtle bg-raised px-2 py-1 font-mono text-xs">
-                  {preview.fileChanges.map((line) => <li key={line} className="truncate">{line.replace('\t', '  ')}</li>)}
-                </ul>
+                <p className="text-xs text-muted">
+                  Rewinding files too changes {changes.length} {changes.length === 1 ? 'path' : 'paths'} back to how they were before this message, including your own edits.
+                  The current files are saved first, so Undo rewind can put them back. Branch commits, the staging area and other ignored files stay as they are.
+                </p>
+                <PathList items={changes.map((change) => `${ACTION[change.action]} ${change.path}`)} />
+              </div>
+            )}
+            {preview.notCovered.length > 0 && (
+              <div>
+                <p className="text-xs text-muted">Not covered by checkpoints, so a rewind leaves them as they are (nested repositories, submodules and large files):</p>
+                <PathList items={preview.notCovered} />
+              </div>
+            )}
+            {preview.blocked.length > 0 && (
+              <div>
+                <p className="text-xs text-warning">Files cannot be rewound while these paths are in the way, because they cannot be saved first. Move them and open this dialog again:</p>
+                <PathList items={preview.blocked} />
               </div>
             )}
           </>
@@ -68,8 +100,7 @@ export function ChatRewindDialog({ profile, sessionId, turn, onRewound, onClose 
         <div className="flex flex-wrap justify-end gap-2">
           <button type="button" className="btn-secondary" onClick={onClose} disabled={busy}>Cancel</button>
           <button type="button" className="btn-secondary" onClick={() => void rewind(false)} disabled={!preview || busy}>Rewind conversation</button>
-          <button type="button" className="btn-primary" onClick={() => void rewind(true)}
-            disabled={!preview || busy || !preview.fileChanges?.length}>Rewind conversation and files</button>
+          <button type="button" className="btn-primary" onClick={() => void rewind(true)} disabled={!preview || busy || !filesPossible}>Rewind conversation and files</button>
         </div>
       </div>
     </dialog>

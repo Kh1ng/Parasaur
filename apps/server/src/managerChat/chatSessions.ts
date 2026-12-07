@@ -23,7 +23,6 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import type { ChatProfileStorage, ChatSessionSummary, ProfileSummary } from '@git-agent-harness/contracts';
 import { appendEvents, readLog } from './sessionLog.js';
-import { dropCheckpoints } from './chatCheckpoints.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -56,6 +55,12 @@ export function stateBase(opts?: ChatSessionStoreOptions): string {
 
 function profileDir(profile: string, opts?: ChatSessionStoreOptions): string {
   return join(stateBase(opts), `project-${encodeURIComponent(profile)}`);
+}
+
+/** The session's private checkpoint repository (see chatCheckpoints.ts). */
+export function checkpointDir(profile: string, sessionId: string, opts?: ChatSessionStoreOptions): string {
+  if (!SESSION_ID.test(sessionId)) throw new Error('Invalid chat session identity');
+  return join(profileDir(profile, opts), `session-${encodeURIComponent(sessionId)}`, 'checkpoints.git');
 }
 
 function indexPath(profile: string, opts?: ChatSessionStoreOptions): string {
@@ -408,10 +413,7 @@ export async function archiveSession(
     await git(profileInfo.local_path, 'worktree', 'remove', '--force', session.worktreePath);
   }
   // Reclaiming the session's storage takes its rewind checkpoints with it.
-  if (existsSync(profileInfo.local_path)) {
-    await dropCheckpoints(profileInfo.local_path, sessionId)
-      .catch((error) => console.error(`[chat] dropping checkpoints of ${sessionId} failed: ${error instanceof Error ? error.message : String(error)}`));
-  }
+  rmSync(checkpointDir(profile, sessionId, opts), { recursive: true, force: true });
 
   const completedAt = settlement?.at ?? Date.now();
   session.archivedAt = completedAt;

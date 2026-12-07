@@ -1,31 +1,28 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { changesSince, dropCheckpoints, recordTurnCheckpoint, restoreCheckpoint, turnCheckpoint } from './chatCheckpoints.js';
-import { resolveAdapter } from './registry.js';
+import { join } from 'node:path';
 import {
-  ChatRewindBusyError,
-  archiveChatSession,
-  createChatSession,
-  previewChatRewind,
-  rewindChatSession,
-  sendManagerChatMessage,
-  setChatSessionStoreOptions,
-  setSessionLogOptions,
-  undoChatRewind
-} from './ManagerChatManager.js';
-import { foldSession } from './sessionLog.js';
+  CHECKPOINT_MAX_FILE_BYTES,
+  CheckpointBlockedError,
+  CheckpointRestoreError,
+  CheckpointStaleError,
+  prepareRestore,
+  previewRestore,
+  recordTurnCheckpoint,
+  turnCheckpoint,
+  type CheckpointStore
+} from './chatCheckpoints.js';
 
-const fixtures = resolve(dirname(fileURLToPath(import.meta.url)), '../../tests/fixtures');
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
 
-function repoWithWorktree(root: string): { checkout: string; worktree: string } {
+/** A repository with a session worktree and an empty checkpoint store. */
+function fixture(): { root: string; checkout: string; worktree: string; store: CheckpointStore } {
+  const root = mkdtempSync(join(tmpdir(), 'gah-chat-checkpoint-'));
   const checkout = join(root, 'checkout');
-  mkdirSync(checkout, { recursive: true });
+  mkdirSync(checkout);
   git(checkout, 'init', '--quiet', '--initial-branch=main');
   git(checkout, 'config', 'user.email', 'test@gah');
   git(checkout, 'config', 'user.name', 'gah test');
@@ -36,24 +33,20 @@ function repoWithWorktree(root: string): { checkout: string; worktree: string } 
   git(checkout, 'commit', '--quiet', '-m', 'init');
   const worktree = join(root, 'worktree');
   git(checkout, 'worktree', 'add', '--quiet', '-b', 'gah/chat/repo-s1', worktree);
-  return { checkout, worktree };
+  return { root, checkout, worktree, store: { dir: join(root, 'state', 'checkpoints.git'), worktree } };
 }
 
-/** Everything a checkpoint must not move: branch tip, index, stash. */
-function repoState(worktree: string) {
-  return {
-    head: git(worktree, 'rev-parse', 'HEAD'),
-    branch: git(worktree, 'symbolic-ref', 'HEAD'),
-    index: git(worktree, 'ls-files', '--stage'),
-    staged: git(worktree, 'diff', '--cached', '--name-status'),
-    stash: git(worktree, 'stash', 'list', '--format=%H')
-  };
+async function restore(store: CheckpointStore, ref: string): Promise<string> {
+  const prepared = await prepareRestore(store, ref);
+  await prepared.apply();
+  return prepared.safetyRef;
 }
 
-test('a checkpoint captures untracked files and leaves branch, index and stash untouched', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'gah-chat-checkpoint-'));
+const read = (path: string) => readFileSync(path, 'utf8');
+
+test('a checkpoint captures untracked files and leaves the user repository untouched', async () => {
+  const { root, checkout, worktree, store } = fixture();
   try {
-    const { worktree } = repoWithWorktree(root);
     writeFileSync(join(worktree, 'kept.txt'), 'stashed\n');
     git(worktree, 'stash', 'push', '--quiet', '-m', 'mine');
     writeFileSync(join(worktree, 'kept.txt'), 'staged\n');
@@ -61,146 +54,173 @@ test('a checkpoint captures untracked files and leaves branch, index and stash u
     writeFileSync(join(worktree, 'kept.txt'), 'unstaged\n');
     writeFileSync(join(worktree, 'new.txt'), 'untracked\n');
     writeFileSync(join(worktree, 'debug.log'), 'ignored\n');
-    const before = repoState(worktree);
+    const state = () => [
+      git(worktree, 'rev-parse', 'HEAD'), git(worktree, 'symbolic-ref', 'HEAD'), git(worktree, 'ls-files', '--stage'),
+      git(worktree, 'diff', '--cached', '--name-status'), git(worktree, 'stash', 'list', '--format=%H'),
+      git(checkout, 'for-each-ref'), git(checkout, 'count-objects')
+    ];
+    const before = state();
 
-    const commit = await recordTurnCheckpoint(worktree, 's1', 3);
+    await recordTurnCheckpoint(store, 3);
 
-    assert.deepEqual(repoState(worktree), before);
-    assert.equal(await turnCheckpoint(worktree, 's1', 3), commit);
-    assert.equal(git(worktree, 'show', `${commit}:new.txt`), 'untracked');
-    assert.equal(git(worktree, 'show', `${commit}:kept.txt`), 'unstaged');
-    assert.throws(() => git(worktree, 'cat-file', '-e', `${commit}:debug.log`), 'ignored files stay out');
-    assert.deepEqual(await changesSince(worktree, commit), []);
+    assert.deepEqual(state(), before, 'branch, index, stash, refs and objects of the user repository are unchanged');
+    const ref = await turnCheckpoint(store, 3);
+    assert.ok(ref);
+    const show = (path: string) => git(worktree, '--git-dir', store.dir, 'show', `${ref}:${path}`);
+    assert.equal(show('new.txt'), 'untracked');
+    assert.equal(show('kept.txt'), 'unstaged');
+    assert.throws(() => show('debug.log'), 'ignored files stay out');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test('restoring a checkpoint is exact and can itself be undone', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'gah-chat-checkpoint-'));
+test('a files rewind restores exactly, in raw bytes and modes, and can be undone', async () => {
+  const { root, worktree, store } = fixture();
   try {
-    const { checkout, worktree } = repoWithWorktree(root);
+    writeFileSync(join(worktree, '.gitattributes'), '* text eol=lf\n');
+    writeFileSync(join(worktree, 'crlf.txt'), 'a\r\nb\r\n');
+    writeFileSync(join(worktree, 'secret.key'), 'key\n', { mode: 0o600 });
+    chmodSync(join(worktree, 'secret.key'), 0o600);
     writeFileSync(join(worktree, 'draft.txt'), 'before the turn\n');
-    const commit = await recordTurnCheckpoint(worktree, 's1', 1);
+    await recordTurnCheckpoint(store, 1);
+    const ref = (await turnCheckpoint(store, 1))!;
 
     // What an agent's turn might do.
     writeFileSync(join(worktree, 'kept.txt'), 'edited\n');
+    writeFileSync(join(worktree, 'crlf.txt'), 'changed\r\n');
     rmSync(join(worktree, 'gone.txt'));
     rmSync(join(worktree, 'draft.txt'));
+    rmSync(join(worktree, 'secret.key'));
     mkdirSync(join(worktree, 'src'));
     writeFileSync(join(worktree, 'src', 'added.ts'), 'export {}\n');
     writeFileSync(join(worktree, 'build.log'), 'ignored\n');
-    assert.deepEqual((await changesSince(worktree, commit)).sort(), ['A\tsrc/added.ts', 'D\tdraft.txt', 'D\tgone.txt', 'M\tkept.txt']);
-    const head = git(worktree, 'rev-parse', 'HEAD');
+    const preview = await previewRestore(store, ref);
+    assert.deepEqual(preview.changes.map((change) => `${change.action} ${change.path}`).sort(), [
+      'create draft.txt', 'create gone.txt', 'create secret.key', 'delete src/added.ts', 'replace crlf.txt', 'replace kept.txt'
+    ]);
 
-    const undoRef = await restoreCheckpoint(worktree, 's1', commit);
+    const safetyRef = await restore(store, ref);
 
-    assert.deepEqual(await changesSince(worktree, commit), []);
-    assert.equal(readFileSync(join(worktree, 'kept.txt'), 'utf8'), 'one\n');
-    assert.equal(readFileSync(join(worktree, 'draft.txt'), 'utf8'), 'before the turn\n');
+    assert.equal(read(join(worktree, 'kept.txt')), 'one\n');
+    assert.equal(read(join(worktree, 'draft.txt')), 'before the turn\n');
+    assert.equal(read(join(worktree, 'crlf.txt')), 'a\r\nb\r\n', 'raw bytes, not normalized');
+    assert.equal(statSync(join(worktree, 'secret.key')).mode & 0o777, 0o600);
     assert.equal(existsSync(join(worktree, 'src', 'added.ts')), false);
-    assert.equal(existsSync(join(worktree, 'build.log')), true, 'ignored files are left alone');
-    assert.equal(git(worktree, 'rev-parse', 'HEAD'), head);
+    assert.equal(read(join(worktree, 'build.log')), 'ignored\n', 'ignored files not in the way are left alone');
+    assert.deepEqual((await previewRestore(store, ref)).changes, []);
 
-    await restoreCheckpoint(worktree, 's1', undoRef);
-    assert.equal(readFileSync(join(worktree, 'kept.txt'), 'utf8'), 'edited\n');
-    assert.equal(readFileSync(join(worktree, 'src', 'added.ts'), 'utf8'), 'export {}\n');
+    await restore(store, safetyRef);
+    assert.equal(read(join(worktree, 'kept.txt')), 'edited\n');
+    assert.equal(read(join(worktree, 'crlf.txt')), 'changed\r\n');
+    assert.equal(read(join(worktree, 'src', 'added.ts')), 'export {}\n');
     assert.equal(existsSync(join(worktree, 'gone.txt')), false);
-
-    await dropCheckpoints(checkout, 's1');
-    assert.equal(git(checkout, 'for-each-ref', 'refs/gah/chat-checkpoints/'), '');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test('turn checkpoints are capped per session', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'gah-chat-checkpoint-'));
+test('a file ignored after the checkpoint is saved before a rewind overwrites it', async () => {
+  const { root, worktree, store } = fixture();
   try {
-    const { worktree } = repoWithWorktree(root);
-    for (let turn = 1; turn <= 52; turn++) await recordTurnCheckpoint(worktree, 's1', turn);
-    const refs = git(worktree, 'for-each-ref', '--format=%(refname)', 'refs/gah/chat-checkpoints/s1/').split('\n');
-    assert.equal(refs.length, 50);
-    assert.equal(await turnCheckpoint(worktree, 's1', 2), null);
-    assert.ok(await turnCheckpoint(worktree, 's1', 3));
+    writeFileSync(join(worktree, '.env.local'), 'OLD=1\n');
+    await recordTurnCheckpoint(store, 1);
+    const ref = (await turnCheckpoint(store, 1))!;
+    writeFileSync(join(worktree, '.gitignore'), '*.log\n.env.local\n');
+    writeFileSync(join(worktree, '.env.local'), 'NEW=real-secret\n');
+
+    const safetyRef = await restore(store, ref);
+    assert.equal(read(join(worktree, '.env.local')), 'OLD=1\n');
+
+    await restore(store, safetyRef);
+    assert.equal(read(join(worktree, '.env.local')), 'NEW=real-secret\n', 'the undo puts the newer content back');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test('chat rewind restores files and conversation, is undoable, and is refused mid-turn', { timeout: 30_000 }, async () => {
-  const root = mkdtempSync(join(tmpdir(), 'gah-chat-rewind-'));
-  const savedEnv = { ...process.env };
-  const { checkout } = repoWithWorktree(root);
-  const profile = 'rewind-e2e';
-  const profileList = join(root, 'profiles.json');
-  writeFileSync(profileList, JSON.stringify([{
-    name: profile, display_name: 'Rewind', provider: 'github', repo: 'owner/repo', repo_id: 'repo',
-    local_path: checkout, worktree_base: join(root, 'worktrees'), web_url: 'https://github.com/owner/repo',
-    max_parallel_workers: null, max_open_managed_mrs: 1, manager_wake_autonomy: null, validation_timeout_seconds: 300
-  }]));
-  process.env.PARASAUR_BINARY = join(fixtures, 'gah', 'gah');
-  process.env.PARASAUR_FIXTURE_PROFILE_LIST = profileList;
-  process.env.PARASAUR_GATEWAY_SETTINGS_PATH = join(root, 'gateway.json');
-  process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH = join(root, 'manager-chat.json');
-  process.env.TDAI_GATEWAY_URL = 'http://127.0.0.1:1';
-  setSessionLogOptions({ stateDir: join(root, 'chat') });
-  setChatSessionStoreOptions({ stateDir: join(root, 'chat') });
-
-  const hermes = resolveAdapter('hermes');
-  const originalRunTurn = hermes.runTurn;
-  let release: (() => void) | null = null;
-  hermes.runTurn = async (_conversation, input) => {
-    writeFileSync(join(input.cwd!, 'kept.txt'), `${input.prompt.split('\n').at(-1)}\n`);
-    await new Promise<void>((done) => { release = done; });
-    return { reply: 'done', model: null, usage: null };
-  };
-  /** Resolves once the backend is mid-turn, with the turn's own promise. */
-  const startTurn = async (sessionId: string, text: string) => {
-    const turn = sendManagerChatMessage(profile, text, `req-${text}`, sessionId);
-    while (!release) await new Promise((resolveWait) => setTimeout(resolveWait, 5));
-    return { turn };
-  };
-
+test('a restore that fails part way is rolled back', { skip: process.getuid?.() === 0 && 'root ignores directory permissions' }, async () => {
+  const { root, worktree, store } = fixture();
   try {
-    const session = await createChatSession(profile, 'hermes', null, 'Rewind test');
-    const worktree = session.worktreePath!;
-
-    const { turn: first } = await startTurn(session.id, 'first');
-    await assert.rejects(rewindChatSession(profile, session.id, 1, true), ChatRewindBusyError);
-    await assert.rejects(previewChatRewind(profile, session.id, 1), ChatRewindBusyError);
-    release!(); release = null;
-    await first;
-    const { turn: second } = await startTurn(session.id, 'second');
-    release!(); release = null;
-    await second;
-    assert.equal(readFileSync(join(worktree, 'kept.txt'), 'utf8'), 'second\n');
-
-    const preview = await previewChatRewind(profile, session.id, 2);
-    assert.deepEqual(preview.fileChanges, ['M\tkept.txt']);
-    assert.equal(preview.laterMessages > 0, true);
-
-    const result = await rewindChatSession(profile, session.id, 2, true);
-    assert.equal(result.text, 'second');
-    assert.equal(result.filesRestored, true);
-    assert.match(result.notice, /new Hermes session seeded with the conversation up to here/);
-    assert.equal(readFileSync(join(worktree, 'kept.txt'), 'utf8'), 'first\n');
-    const rewound = foldSession(profile, { stateDir: join(root, 'chat'), sessionId: session.id }).turns;
-    assert.deepEqual(rewound.filter((turn) => turn.role === 'user').map((turn) => turn.text), ['first']);
-
-    assert.deepEqual(await undoChatRewind(profile, session.id), { filesRestored: true });
-    assert.equal(readFileSync(join(worktree, 'kept.txt'), 'utf8'), 'second\n');
-    const restored = foldSession(profile, { stateDir: join(root, 'chat'), sessionId: session.id }).turns;
-    assert.deepEqual(restored.filter((turn) => turn.role === 'user').map((turn) => turn.text), ['first', 'second']);
-    await assert.rejects(undoChatRewind(profile, session.id), /no rewind to undo/);
-
-    await archiveChatSession(profile, session.id);
-    assert.equal(git(checkout, 'for-each-ref', `refs/gah/chat-checkpoints/${session.id}/`), '', 'reclaim drops checkpoints');
+    mkdirSync(join(worktree, 'zz'));
+    writeFileSync(join(worktree, 'a.txt'), 'a1\n');
+    writeFileSync(join(worktree, 'zz', 'locked.txt'), 'z1\n');
+    await recordTurnCheckpoint(store, 1);
+    const ref = (await turnCheckpoint(store, 1))!;
+    writeFileSync(join(worktree, 'a.txt'), 'a2\n');
+    writeFileSync(join(worktree, 'zz', 'locked.txt'), 'z2\n');
+    writeFileSync(join(worktree, 'b.txt'), 'b2\n');
+    const prepared = await prepareRestore(store, ref);
+    chmodSync(join(worktree, 'zz'), 0o555);
+    try {
+      await assert.rejects(prepared.apply(), (error: unknown) => error instanceof CheckpointRestoreError && error.rolledBack);
+    } finally {
+      chmodSync(join(worktree, 'zz'), 0o755);
+    }
+    assert.equal(read(join(worktree, 'a.txt')), 'a2\n', 'the path restored before the failure is put back');
+    assert.equal(read(join(worktree, 'zz', 'locked.txt')), 'z2\n');
+    assert.equal(read(join(worktree, 'b.txt')), 'b2\n');
+    // The safety checkpoint stays usable.
+    await restore(store, prepared.safetyRef);
+    assert.equal(read(join(worktree, 'a.txt')), 'a2\n');
   } finally {
-    hermes.runTurn = originalRunTurn;
-    setSessionLogOptions({ stateDir: undefined });
-    setChatSessionStoreOptions({ stateDir: undefined });
-    process.env = savedEnv;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('nested repositories and large files are reported as not covered, and a rewind will not overwrite them', async () => {
+  const { root, worktree, store } = fixture();
+  try {
+    mkdirSync(join(worktree, 'empty-repo'));
+    git(join(worktree, 'empty-repo'), 'init', '--quiet');
+    writeFileSync(join(worktree, 'big.bin'), Buffer.alloc(CHECKPOINT_MAX_FILE_BYTES + 1));
+    await recordTurnCheckpoint(store, 1);
+    const ref = (await turnCheckpoint(store, 1))!;
+    assert.deepEqual((await previewRestore(store, ref)).notCovered.sort(), ['big.bin', 'empty-repo/']);
+
+    // A path the checkpoint holds, now in the way as a file over the limit.
+    writeFileSync(join(worktree, 'gone.txt'), Buffer.alloc(0));
+    await recordTurnCheckpoint(store, 2);
+    const small = (await turnCheckpoint(store, 2))!;
+    writeFileSync(join(worktree, '.gitignore'), '*.log\ngone.txt\n');
+    writeFileSync(join(worktree, 'gone.txt'), Buffer.alloc(CHECKPOINT_MAX_FILE_BYTES + 1));
+    assert.deepEqual((await previewRestore(store, small)).blocked, ['gone.txt']);
+    await assert.rejects(prepareRestore(store, small), CheckpointBlockedError);
+    assert.equal(statSync(join(worktree, 'gone.txt')).size, CHECKPOINT_MAX_FILE_BYTES + 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a restore is refused when the files changed after the preview', async () => {
+  const { root, worktree, store } = fixture();
+  try {
+    await recordTurnCheckpoint(store, 1);
+    const ref = (await turnCheckpoint(store, 1))!;
+    writeFileSync(join(worktree, 'kept.txt'), 'agent\n');
+    const { stateToken } = await previewRestore(store, ref);
+    writeFileSync(join(worktree, 'kept.txt'), 'edited in the editor\n');
+    await assert.rejects(prepareRestore(store, ref, stateToken), CheckpointStaleError);
+    assert.equal(read(join(worktree, 'kept.txt')), 'edited in the editor\n');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('turn checkpoints are capped, and recording a turn drops checkpoints of that turn and later', async () => {
+  const { root, store } = fixture();
+  try {
+    for (let turn = 1; turn <= 52; turn++) await recordTurnCheckpoint(store, turn);
+    assert.equal(await turnCheckpoint(store, 2), null);
+    assert.ok(await turnCheckpoint(store, 3));
+    assert.ok(await turnCheckpoint(store, 52));
+    const abort = new AbortController();
+    abort.abort();
+    await assert.rejects(recordTurnCheckpoint(store, 40, abort.signal));
+    assert.equal(await turnCheckpoint(store, 40), null, 'a turn whose snapshot failed has no checkpoint');
+    assert.equal(await turnCheckpoint(store, 52), null);
+    assert.ok(await turnCheckpoint(store, 39));
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });

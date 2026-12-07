@@ -99,7 +99,9 @@ export class GahApiError extends Error {
   constructor(
     message: string,
     public readonly status: number,
-    public readonly endpoint: string
+    public readonly endpoint: string,
+    /** The stable error code from the response body, when it has one. */
+    public readonly code?: string
   ) {
     super(message);
     this.name = 'GahApiError';
@@ -423,7 +425,7 @@ export interface GahDataSource {
   restoreChatSession(profile: string, sessionId: string): Promise<ChatSessionSummary>;
   /** What rewinding to the start of user turn `turn` would discard. */
   previewChatRewind(profile: string, sessionId: string, turn: number): Promise<import('@git-agent-harness/contracts').ChatRewindPreview>;
-  rewindChatSession(profile: string, sessionId: string, turn: number, files: boolean): Promise<import('@git-agent-harness/contracts').ChatRewindResult>;
+  rewindChatSession(profile: string, sessionId: string, turn: number, files: boolean, stateToken: string | null): Promise<import('@git-agent-harness/contracts').ChatRewindResult>;
   undoChatRewind(profile: string, sessionId: string): Promise<{ filesRestored: boolean }>;
   bulkArchiveChatSessions(profile: string, sessionIds: string[]): Promise<{ sessions: ChatSessionSummary[] }>;
   getChatStorage(profile: string): Promise<ChatReclaimResult>;
@@ -480,13 +482,15 @@ async function postJson<T, U>(path: string, body: U): Promise<T> {
   });
   if (!res.ok) {
     let message = `${res.status} ${res.statusText}`;
+    let code: string | undefined;
     try {
       const body = await res.json();
       if (typeof body?.message === 'string') message = body.message;
+      if (typeof body?.error === 'string') code = body.error;
     } catch {
       // response body wasn't JSON -- fall back to the status text above
     }
-    throw new GahApiError(message, res.status, path);
+    throw new GahApiError(message, res.status, path, code);
   }
   return (await res.json()) as T;
 }
@@ -887,8 +891,8 @@ export const gahApi: GahDataSource = {
   previewChatRewind(profile, sessionId, turn) {
     return getJson('/api/manager-chat/sessions/rewind', { profile, sessionId, turn: String(turn) });
   },
-  rewindChatSession(profile, sessionId, turn, files) {
-    return postJson('/api/manager-chat/sessions/rewind', { profile, sessionId, turn, files });
+  rewindChatSession(profile, sessionId, turn, files, stateToken) {
+    return postJson('/api/manager-chat/sessions/rewind', { profile, sessionId, turn, files, stateToken });
   },
   undoChatRewind(profile, sessionId) {
     return postJson('/api/manager-chat/sessions/rewind/undo', { profile, sessionId });
