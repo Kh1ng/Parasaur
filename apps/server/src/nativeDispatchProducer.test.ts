@@ -76,8 +76,8 @@ test('partial preparation remains inspectable and cannot allocate another histor
   assert.equal(f.preparations,1);assert.equal(f.plans,1);assert.equal(f.stages,0);assert.equal(f.starts,0);
 });
 test('worker selection avoids unrelated native load and never adopts an ordinary claim',async()=>{
-  const f=fixture();f.claims.reserveNative('central','test','#other',{run_id:randomUUID(),node_id:'worker-a',context_sha256:'f'.repeat(64)});
+  const f=fixture();await f.claims.reserveNative('central','test','#other',{run_id:randomUUID(),node_id:'worker-a',context_sha256:'f'.repeat(64)});
   assert.equal((await f.producer.reserve(f.request)).binding.node_id,'worker-b');
-  const held=fixture();held.claims.acquire('legacy-worker','test','#1');
+  const held=fixture();await held.claims.acquire('legacy-worker','test','#1');
   await assert.rejects(held.producer.reserve(held.request),/existing dispatch/);assert.equal(held.plans,0);assert.equal(held.preparations,0);
 });

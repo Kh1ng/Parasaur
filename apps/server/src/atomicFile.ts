@@ -4,8 +4,9 @@
  */
 
 import { closeSync, fchmodSync, fsyncSync, mkdirSync, openSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdir, open, rename, rm } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
-import { dirname } from 'node:path';
+import { dirname, resolve } from 'node:path';
 
 /**
  * Write `data` to a new temporary file beside `path`, flush it, then rename it
@@ -32,6 +33,69 @@ export function writeFileAtomic(path: string, data: string, mode = 0o600, requir
     throw error;
   }
   syncDirectory(directory, requireDirectorySync);
+}
+
+const commits = new Map<string, Promise<void>>();
+
+/**
+ * The same replacement as `writeFileAtomic`, with the disk waits off the event
+ * loop: a slow disk delays only the caller that needs this commit. Commits to
+ * one path run in call order, so a later state is never overwritten by an
+ * earlier one. The promise settles once this write is durable (or failed);
+ * callers must await it before acting on the state it records.
+ */
+export function commitFileAtomic(path: string, data: string, mode = 0o600, requireDirectorySync = false): Promise<void> {
+  const key = resolve(path);
+  const current = (commits.get(key) ?? Promise.resolve()).catch(() => undefined)
+    .then(() => replaceFile(key, data, mode, requireDirectorySync));
+  commits.set(key, current);
+  void current.finally(() => { if (commits.get(key) === current) commits.delete(key); }).catch(() => undefined);
+  return current;
+}
+
+/** Wait for every queued commit. Shutdown calls this so no accepted write is lost. */
+export async function settleFileCommits(): Promise<void> {
+  while (commits.size) await Promise.allSettled([...commits.values()]);
+}
+
+async function replaceFile(path: string, data: string, mode: number, requireDirectorySync: boolean): Promise<void> {
+  const directory = dirname(path);
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const temporary = `${path}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  try {
+    const file = await open(temporary, 'wx', mode);
+    try {
+      await file.chmod(mode);
+      await file.writeFile(data);
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+    await rename(temporary, path);
+  } catch (error) {
+    await rm(temporary, { force: true });
+    throw error;
+  }
+  await flushDirectory(directory, requireDirectorySync);
+}
+
+/** Persist renames and unlinks in `directory` without blocking the event loop. */
+export async function flushDirectory(directory: string, required: boolean): Promise<void> {
+  let folder;
+  try {
+    folder = await open(directory, 'r');
+  } catch (error) {
+    if (required) throw error;
+    return;
+  }
+  try {
+    await folder.sync();
+  } catch (error) {
+    if (required) throw error;
+    // Not supported for directories on this platform.
+  } finally {
+    await folder.close();
+  }
 }
 
 /**

@@ -1,7 +1,8 @@
 import type { RequestHandler } from 'express';
 import { createHash } from 'node:crypto';
-import { closeSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from 'node:fs';
+import { mkdir, open, readFile, type FileHandle } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { flushDirectory } from './atomicFile.js';
 
 type Operation =
   | 'compute_output.discard'
@@ -57,29 +58,34 @@ function canonical(value: unknown): string {
  * exclusive receipt prevents repeats across restarts and concurrent servers.
  * Duplicate requests return 409: callers must inspect current state, never
  * silently retry with a new key. No response bodies or credentials are stored.
+ * Every flush runs off the event loop; audit records are appended in call order.
  */
 export function mutationSafety(nodeId: string, directory = process.env.PARASAUR_MUTATION_STORE_PATH ?? resolve('config/mutations')): (operation: Operation) => RequestHandler {
-  function syncDirectory(): void {
-    const folder = openSync(directory, 'r');
-    try { fsyncSync(folder); } finally { closeSync(folder); }
+  const syncDirectory = () => flushDirectory(directory, true);
+
+  let audit: Promise<unknown> = Promise.resolve();
+  function append(record: object): Promise<void> {
+    const line = `${JSON.stringify({ schema_version: 1, timestamp: new Date().toISOString(), node_id: nodeId, ...record })}\n`;
+    const current = audit.catch(() => undefined).then(async () => {
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      const file = await open(join(directory, 'audit.jsonl'), 'a+', 0o600);
+      try {
+        const { size } = await file.stat();
+        const tail = Buffer.alloc(1);
+        if (size > 0 && ((await file.read(tail, 0, 1, size - 1)).bytesRead !== 1 || tail[0] !== 10)) throw new Error('Incomplete audit record');
+        await file.writeFile(line);
+        await file.sync();
+      }
+      finally { await file.close(); }
+      // Persist the directory entry too when this append first creates the log.
+      await syncDirectory();
+    });
+    audit = current;
+    return current;
   }
 
-  function append(record: object): void {
-    mkdirSync(directory, { recursive: true, mode: 0o700 });
-    const file = openSync(join(directory, 'audit.jsonl'), 'a+', 0o600);
-    try {
-      const size = fstatSync(file).size;
-      const tail = Buffer.alloc(1);
-      if (size > 0 && (readSync(file, tail, 0, 1, size - 1) !== 1 || tail[0] !== 10)) throw new Error('Incomplete audit record');
-      writeFileSync(file, `${JSON.stringify({ schema_version: 1, timestamp: new Date().toISOString(), node_id: nodeId, ...record })}\n`);
-      fsyncSync(file);
-    }
-    finally { closeSync(file); }
-    // Persist the directory entry too when this append first creates the log.
-    syncDirectory();
-  }
-
-  return operation => (req, res, next) => {
+  // Express 4 does not catch a rejected handler; pass it to the error handler.
+  return operation => (req, res, next) => void (async () => {
     res.setHeader('Cache-Control', 'no-store');
     const principal = res.locals.authPrincipal;
     const actor = principal?.kind === 'owner' ? 'owner' : principal?.kind === 'device' ? `device:${principal.id}` : 'unauthenticated';
@@ -87,8 +93,8 @@ export function mutationSafety(nodeId: string, directory = process.env.PARASAUR_
     const target = digest(canonical({ params: req.params, body: req.body ?? null, query: req.query }));
     const operationId = digest(canonical([nodeId, actor, operation, key ?? null]));
     const record = { actor, operation, operation_id: operationId, target_digest: target };
-    const reject = (status: number, code: string, message: string) => {
-      try { append({ ...record, result: 'rejected', reason: code, status }); }
+    const reject = async (status: number, code: string, message: string) => {
+      try { await append({ ...record, result: 'rejected', reason: code, status }); }
       catch { return res.status(503).json({ error: 'mutation_storage_unavailable', message: 'Cannot record this operation. No new action was started.' }); }
       return res.status(status).json({ error: code, message, operationId });
     };
@@ -110,23 +116,23 @@ export function mutationSafety(nodeId: string, directory = process.env.PARASAUR_
     if (!key || !/^[A-Za-z0-9_-]{16,128}$/.test(key)) return reject(400, 'idempotency_key_required', 'Supply an Idempotency-Key of 16–128 letters, digits, underscores, or hyphens.');
 
     try {
-      mkdirSync(directory, { recursive: true, mode: 0o700 });
+      await mkdir(directory, { recursive: true, mode: 0o700 });
       // ponytail: receipts are retained indefinitely; add indexed archival if
       // operator traffic makes this directory large, never expire replay guards.
       const path = join(directory, `${operationId}.json`);
-      let file: number;
-      try { file = openSync(path, 'wx', 0o600); }
+      let file: FileHandle;
+      try { file = await open(path, 'wx', 0o600); }
       catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
         // Malformed/partial receipts fail closed. They never authorize a retry.
-        const previous = JSON.parse(readFileSync(path, 'utf8'));
+        const previous = JSON.parse(await readFile(path, 'utf8'));
         if (previous.target_digest !== target) return reject(409, 'idempotency_conflict', 'This key was already used for different input.');
         return reject(409, 'mutation_already_accepted', 'This operation was already accepted and will not run again. Refresh its status before taking another action.');
       }
-      try { writeFileSync(file, JSON.stringify(record)); fsyncSync(file); }
-      finally { closeSync(file); }
-      syncDirectory();
-      append({ ...record, result: 'accepted', reason: 'authorized' });
+      try { await file.writeFile(JSON.stringify(record)); await file.sync(); }
+      finally { await file.close(); }
+      await syncDirectory();
+      await append({ ...record, result: 'accepted', reason: 'authorized' });
     } catch {
       return res.status(503).json({ error: 'mutation_storage_unavailable', message: 'Cannot record this operation. No new action was started.', operationId });
     }
@@ -136,11 +142,13 @@ export function mutationSafety(nodeId: string, directory = process.env.PARASAUR_
     const json = res.json.bind(res);
     res.json = body => {
       res.json = json;
-      try { append({ ...record, result: res.statusCode < 400 ? 'completed' : 'failed', reason: 'http_result', status: res.statusCode }); }
-      catch { return res.status(503).json({ error: 'mutation_outcome_unknown', message: 'The operation may have completed, but its outcome could not be recorded. Refresh status before taking another action.', operationId }); }
-      return json(body);
+      append({ ...record, result: res.statusCode < 400 ? 'completed' : 'failed', reason: 'http_result', status: res.statusCode }).then(
+        () => json(body),
+        () => res.status(503).json({ error: 'mutation_outcome_unknown', message: 'The operation may have completed, but its outcome could not be recorded. Refresh status before taking another action.', operationId }),
+      ).catch(error => console.error('Failed to send a mutation response:', error));
+      return res;
     };
     res.setHeader('X-GAH-Operation-Id', operationId);
     next();
-  };
+  })().catch(next);
 }

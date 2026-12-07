@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
+import type { FileHandle } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import express from 'express';
 import type { AddressInfo } from 'node:net';
 import { nativeGrantRouter } from './nativeGrantRouter.js';
@@ -113,6 +115,32 @@ test('a refused start retires only after expiry, matching wrapper exit and confi
   assert.equal(f.imports, 0);
 });
 
+test('a slow disk delays only the dispatch waiting for its commit, not the event loop (#1721)', async t => {
+  const f = fixture(); const slow = 150;
+  // Either way of flushing a file takes `slow`; only a synchronous flush stops other requests.
+  const fsync = fs.fsyncSync;
+  t.mock.method(fs, 'fsyncSync', (descriptor: number) => {
+    if (fs.fstatSync(descriptor).isFile()) { const until = Date.now() + slow; while (Date.now() < until); }
+    fsync(descriptor);
+  });
+  syncBuiltinESMExports();
+  const probe = await fs.promises.open(f.runPath, 'r');
+  const handle = Object.getPrototypeOf(probe) as FileHandle; await probe.close();
+  const sync = handle.sync; let flushes = 0;
+  t.mock.method(handle, 'sync', async function (this: FileHandle) {
+    if ((await this.stat()).isFile()) { flushes++; await delay(slow); }
+    return sync.call(this);
+  });
+  let last = performance.now(), stalled = 0;
+  const ticker = setInterval(() => { const now = performance.now(); stalled = Math.max(stalled, now - last); last = now; }, 5);
+  const started = performance.now();
+  try { assert.equal((await f.broker.offerPrepared(f.run, f.binding.context_sha256)).phase, 'running'); }
+  finally { clearInterval(ticker); t.mock.restoreAll(); syncBuiltinESMExports(); }
+  assert.ok(flushes >= 4, 'claims and journal commits were flushed');
+  assert.ok(performance.now() - started >= flushes * slow, 'each step still waited for its commit');
+  assert.ok(stalled < slow * 2 / 3, `the event loop stalled for ${Math.round(stalled)} ms`);
+});
+
 test('an observed running job cannot be retired as an unused start after reload', async () => {
   const f = fixture();
   await f.broker.offerPrepared(f.run, f.binding.context_sha256);
@@ -161,7 +189,7 @@ test('a running claim written before the broker journal survives repeated reconc
   const f = fixture();
   f.dropConsumptionReply();
   await f.broker.offerPrepared(f.run, f.binding.context_sha256);
-  f.claims.observeNative('central', 'gah', '#1525', f.binding, 'running');
+  await f.claims.observeNative('central', 'gah', '#1525', f.binding, 'running');
   f.advance();
   f.observe({...f.binding,state:'exited_before_dispatch',reservation_id:f.grant.reservation_id,exited_job_invocation:'a'.repeat(32)});
   assert.equal((await f.reload().reconcile(f.run)).phase, 'reconciling');
@@ -275,9 +303,9 @@ test('worker cleanup retries retain confirmed release and stay separate from cen
 test('unconfirmed release intent persistence prevents the worker side effect', async t => {
   const f=fixture(); await f.broker.offerPrepared(f.run,f.binding.context_sha256);
   f.observe({...f.binding,state:'terminal',receipt_json:'{"fixture":"finished"}'});
-  const rename=fs.renameSync;
-  t.mock.method(fs,'renameSync',(source:fs.PathLike,destination:fs.PathLike)=>{
-    rename(source,destination);
+  const rename=fs.promises.rename;
+  t.mock.method(fs.promises,'rename',async(source:fs.PathLike,destination:fs.PathLike)=>{
+    await rename(source,destination);
     if(String(destination)===join(f.runPath,'broker.json') && JSON.parse(readFileSync(destination,'utf8')).worker_release) {
       throw Error('Fixture release-intent sync failure');
     }
@@ -309,9 +337,9 @@ test('failed import and an observed-but-held worker cannot report released capac
 test('uncertain final release persistence recovers its saved proof without repeating import or release', async t => {
   const f=fixture(); await f.broker.offerPrepared(f.run,f.binding.context_sha256);
   f.observe({...f.binding,state:'terminal',receipt_json:'{"fixture":"finished"}'});
-  const rename=fs.renameSync;
-  t.mock.method(fs,'renameSync',(source:fs.PathLike,destination:fs.PathLike)=>{
-    rename(source,destination);
+  const rename=fs.promises.rename;
+  t.mock.method(fs.promises,'rename',async(source:fs.PathLike,destination:fs.PathLike)=>{
+    await rename(source,destination);
     if(String(destination)===join(f.runPath,'broker.json') && JSON.parse(readFileSync(destination,'utf8')).worker_release?.phase==='released') {
       throw Error('Fixture release-proof sync failure');
     }
@@ -465,7 +493,7 @@ test('ownership changing during a later check cannot deliver permission',async()
   const f=fixture();await f.broker.offerPrepared(f.run,f.binding.context_sha256);
   f.authorize(async()=>{
     await f.claims.completeNative('central','gah','#1525',f.binding,async()=>f.ack);
-    f.claims.acquire('replacement','gah','#1525');return {allowed:true};
+    await f.claims.acquire('replacement','gah','#1525');return {allowed:true};
   });
   assert.deepEqual(await f.broker.authorizeOperation(operation(f)),{allowed:false,reason:'claim_lost'});
   assert.equal(f.claims.getLease('gah','#1525')?.node_id,'replacement');
@@ -473,9 +501,9 @@ test('ownership changing during a later check cannot deliver permission',async()
 
 test('uncertain later-permission commit never returns permission or allows replay',async t=>{
   const f=fixture();await f.broker.offerPrepared(f.run,f.binding.context_sha256);
-  const rename=fs.renameSync;
-  t.mock.method(fs,'renameSync',(source:fs.PathLike,destination:fs.PathLike)=>{
-    rename(source,destination);if(String(destination)===join(f.runPath,'broker.json'))throw Error('Injected operation sync uncertainty');
+  const rename=fs.promises.rename;
+  t.mock.method(fs.promises,'rename',async(source:fs.PathLike,destination:fs.PathLike)=>{
+    await rename(source,destination);if(String(destination)===join(f.runPath,'broker.json'))throw Error('Injected operation sync uncertainty');
   });syncBuiltinESMExports();
   try {assert.deepEqual(await f.broker.authorizeOperation(operation(f)),{allowed:false,reason:'authority_unavailable'});}
   finally {t.mock.restoreAll();syncBuiltinESMExports();}
@@ -515,7 +543,7 @@ test('lost start acknowledgement, expiry, restart and stale ready observations n
   f.advance(); f.reload();
   assert.equal((await f.broker.offerPrepared(f.run, f.binding.context_sha256)).phase, 'reconciling');
   assert.equal(f.stages, 1); assert.equal(f.starts, 1);
-  assert.throws(() => f.claims.acquire('another','gah','#1525'), ClaimConflictError);
+  await assert.rejects(f.claims.acquire('another','gah','#1525'), ClaimConflictError);
   assert.equal(readFileSync(join(f.runPath,'broker.json'),'utf8').includes('PRIVATE_START_TOKEN'), false);
 });
 
@@ -574,9 +602,9 @@ test('unused reservation retirement requires exact proof of physical release and
 test('cancellation intent and proof persistence failures preserve the original claim until reload',async t=>{
   for(const phase of ['intent','proof']) {
     const f=fixture();f.authorize(async()=>({allowed:false,reason:'factory_paused'}));
-    const rename=fs.renameSync;
-    t.mock.method(fs,'renameSync',(source:fs.PathLike,destination:fs.PathLike)=>{
-      rename(source,destination);
+    const rename=fs.promises.rename;
+    t.mock.method(fs.promises,'rename',async(source:fs.PathLike,destination:fs.PathLike)=>{
+      await rename(source,destination);
       if(String(destination)===join(f.runPath,'broker.json')) {
         const journal=JSON.parse(readFileSync(destination,'utf8'));
         if(journal.phase==='cancelling' && (phase==='intent' || !!journal.reservation_release?.proof)) throw Error('Fixture cancellation sync failure');
@@ -595,12 +623,12 @@ test('cancellation intent and proof persistence failures preserve the original c
 test('unused release cannot clear a running claim or a newer work owner',async()=>{
   const f=fixture();await f.broker.offerPrepared(f.run,f.binding.context_sha256);
   const proof={...f.binding,reservation_id:'reservation',capacity_released:true,dispatch_started:false};
-  assert.throws(()=>f.claims.cancelNativeReservation('central','gah','#1525',f.binding,'reservation',proof),/canonical result reconciliation/);
+  await assert.rejects(f.claims.cancelNativeReservation('central','gah','#1525',f.binding,'reservation',proof),/canonical result reconciliation/);
   assert.ok(f.claims.getLease('gah','#1525')?.native_handoff);
   const cancelled=fixture();cancelled.authorize(async()=>({allowed:false,reason:'factory_paused'}));
   cancelled.cancel(async proof=>{
-    cancelled.claims.cancelNativeReservation('central','gah','#1525',cancelled.binding,'reservation',proof);
-    cancelled.claims.acquire('replacement','gah','#1525');return proof;
+    await cancelled.claims.cancelNativeReservation('central','gah','#1525',cancelled.binding,'reservation',proof);
+    await cancelled.claims.acquire('replacement','gah','#1525');return proof;
   });
   assert.equal((await cancelled.broker.offerPrepared(cancelled.run,cancelled.binding.context_sha256)).phase,'cancelled');
   assert.equal(cancelled.claims.getLease('gah','#1525')?.node_id,'replacement');
@@ -699,9 +727,9 @@ test('terminal reconciliation retries deferred history cleanup without importing
 });
 
 test('an uncertain committed stage intent latches the broker and reload never repeats stage', async t => {
-  const f=fixture(); const rename=fs.renameSync; let writes=0;
-  t.mock.method(fs,'renameSync',(source: fs.PathLike,destination: fs.PathLike) => {
-    rename(source,destination);
+  const f=fixture(); const rename=fs.promises.rename; let writes=0;
+  t.mock.method(fs.promises,'rename',async(source: fs.PathLike,destination: fs.PathLike)=>{
+    await rename(source,destination);
     if (String(destination)===join(f.runPath,'broker.json') && ++writes===3) throw Error('Injected post-rename failure');
   });
   syncBuiltinESMExports();
@@ -718,9 +746,9 @@ test('an uncertain committed stage intent latches the broker and reload never re
 test('uncertain receipt persistence retains ownership and reload recovers the same result', async t => {
   const f=fixture(); await f.broker.offerPrepared(f.run,f.binding.context_sha256);
   f.observe({...f.binding,state:'terminal',receipt_json:'{"fixture":"finished"}'});
-  const rename=fs.renameSync;
-  t.mock.method(fs,'renameSync',(source: fs.PathLike,destination: fs.PathLike) => {
-    rename(source,destination);
+  const rename=fs.promises.rename;
+  t.mock.method(fs.promises,'rename',async(source: fs.PathLike,destination: fs.PathLike)=>{
+    await rename(source,destination);
     if (/receipt-[a-f0-9]{64}\.json$/.test(String(destination))) throw Error('Injected receipt sync failure');
   });
   syncBuiltinESMExports();
@@ -807,7 +835,7 @@ test('claim replacement during asynchronous authority checks refuses consumption
   const f=fixture(); f.failStart(); await f.broker.offerPrepared(f.run,f.binding.context_sha256);
   f.authorize(async()=>{
     await f.claims.completeNative('central','gah','#1525',f.binding,async()=>f.ack);
-    f.claims.acquire('new-owner','gah','#1525');
+    await f.claims.acquire('new-owner','gah','#1525');
     return {allowed:true};
   });
   assert.deepEqual(await f.broker.consumeStartGrant(f.grant),{allowed:false,reason:'claim_lost'});
@@ -817,9 +845,9 @@ test('claim replacement during asynchronous authority checks refuses consumption
 
 test('an uncertain consumed-grant commit never returns permission and cold reload refuses replay', async t => {
   const f=fixture(); f.failStart(); await f.broker.offerPrepared(f.run,f.binding.context_sha256);
-  const grant=f.grant,rename=fs.renameSync;
-  t.mock.method(fs,'renameSync',(source: fs.PathLike,destination: fs.PathLike)=>{
-    rename(source,destination);
+  const grant=f.grant,rename=fs.promises.rename;
+  t.mock.method(fs.promises,'rename',async(source: fs.PathLike,destination: fs.PathLike)=>{
+    await rename(source,destination);
     if(String(destination)===join(f.runPath,'broker.json'))throw Error('Injected consumed grant sync failure');
   });syncBuiltinESMExports();
   try {
@@ -876,16 +904,16 @@ test('release acknowledgement requires exact durable canonical import and surviv
   const receipt='{"fixture":"terminal"}';
   const request={run_id:f.run,node_id:f.binding.node_id,context_sha256:f.binding.context_sha256,
     reservation_id:f.grant.reservation_id,receipt_sha256:hash(receipt)};
-  assert.deepEqual(f.broker.acknowledgeResult(request),{allowed:false,reason:'result_pending'});
+  assert.deepEqual(await f.broker.acknowledgeResult(request),{allowed:false,reason:'result_pending'});
   f.failImport();f.observe({...f.binding,state:'terminal',receipt_json:receipt});
   assert.equal((await f.broker.reconcile(f.run)).phase,'result_pending');
-  assert.deepEqual(f.broker.acknowledgeResult(request),{allowed:false,reason:'result_pending'});
+  assert.deepEqual(await f.broker.acknowledgeResult(request),{allowed:false,reason:'result_pending'});
   f.recoverImport();assert.equal((await f.reload().reconcile(f.run)).phase,'terminal');
-  const expected=f.broker.acknowledgeResult(request);assert.equal(expected.allowed,true);
+  const expected=await f.broker.acknowledgeResult(request);assert.equal(expected.allowed,true);
   f.advance();f.authorize(async()=>({allowed:false,reason:'factory_paused'}));
-  assert.deepEqual(f.reload().acknowledgeResult(request),expected);
+  assert.deepEqual(await f.reload().acknowledgeResult(request),expected);
   for(const key of ['node_id','context_sha256','reservation_id','receipt_sha256'] as const){
-    assert.deepEqual(f.broker.acknowledgeResult({...request,[key]:key.endsWith('sha256')?'f'.repeat(64):'wrong'}),
+    assert.deepEqual(await f.broker.acknowledgeResult({...request,[key]:key.endsWith('sha256')?'f'.repeat(64):'wrong'}),
       {allowed:false,reason:'invalid_acknowledgement'});
   }
   assert.equal(f.starts,1);assert.equal(f.releases,0);assert.equal(f.imports,2);

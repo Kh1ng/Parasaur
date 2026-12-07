@@ -42,6 +42,7 @@ import { WorkerUpdateService } from './workerUpdate.js';
 import { createCliRouterModelRefresher, createCliRouterQuotaObserver } from './cliRouter.js';
 import { startQuotaRefreshScheduler } from './quotaRefreshScheduler.js';
 import { startMemorySampler } from './diagnostics.js';
+import { settleFileCommits } from './atomicFile.js';
 
 const PORT = parseInt(process.env.PORT || '3773');
 const HOST = resolveBindHost();
@@ -304,6 +305,8 @@ async function main() {
     stopRouterQuotaRefresh?.();
     stopRouterModelRefresh?.();
     await stopQuotaRefresh?.();
+    // A request still committing state must not lose its write to the exit.
+    await settleFileCommits();
     process.exit(0);
   };
   process.on('SIGINT', shutdown);

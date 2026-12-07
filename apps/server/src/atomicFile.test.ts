@@ -4,7 +4,9 @@ import fs, { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSy
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { preserveCorruptFile, writeFileAtomic, writeScratchFile } from './atomicFile.js';
+import type { FileHandle } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
+import { commitFileAtomic, preserveCorruptFile, settleFileCommits, writeFileAtomic, writeScratchFile } from './atomicFile.js';
 
 const modeOf = (path: string) => (statSync(path).mode & 0o777).toString(8);
 
@@ -104,6 +106,34 @@ test('a corrupt file is moved aside under a timestamped name', () => {
     assert.equal(existsSync(path), false);
     assert.equal(readFileSync(preserved!, 'utf8'), '{torn');
     assert.equal(preserveCorruptFile(path), null, 'a missing file reports that nothing was moved');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('commits to one file land in call order even when an earlier flush is slower', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'gah-atomic-'));
+  try {
+    const path = join(dir, 'state.json');
+    const probe = await fs.promises.open(join(dir, 'probe'), 'w');
+    const handle = Object.getPrototypeOf(probe) as FileHandle; await probe.close();
+    const sync = handle.sync;
+    // The first flush is the slowest: unordered writers would let it rename last.
+    let flushes = 0;
+    t.mock.method(handle, 'sync', async function (this: FileHandle) {
+      if ((await this.stat()).isFile()) await delay(Math.max(0, 60 - 20 * flushes++));
+      return sync.call(this);
+    });
+    const settled: number[] = [];
+    const writes = [1, 2, 3].map(value => commitFileAtomic(path, `{"a":${value}}`).then(() => {
+      settled.push(value);
+      assert.equal(readFileSync(path, 'utf8'), `{"a":${value}}`, 'each commit is the newest state when it settles');
+    }));
+    await settleFileCommits();
+    assert.equal(readFileSync(path, 'utf8'), '{"a":3}', 'shutdown waits for every queued commit');
+    await Promise.all(writes);
+    assert.deepEqual(settled, [1, 2, 3]);
+    assert.deepEqual(readdirSync(dir).sort(), ['probe', 'state.json']);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
