@@ -1117,3 +1117,14 @@ export const agentCliApi = {
   versions: () => getJson<import('@git-agent-harness/contracts').AgentVersionsSnapshot>('/api/agents/versions'),
   update: (node_id: string, backend: string) => postJson<{ accepted: boolean }, { node_id: string; backend: string }>('/api/agents/update', { node_id, backend }),
 };
+
+import type { McpDetectedServer, McpServerInput, McpServersSummary } from '@git-agent-harness/contracts';
+/** Owner-only routes; a secret value of null keeps the stored one. */
+export const mcpServersApi = {
+  list: () => getJson<McpServersSummary>('/api/mcp-servers'),
+  detected: () => getJson<{ servers: McpDetectedServer[]; unavailable: { agent: string; reason: string }[] }>('/api/mcp-servers/detected'),
+  create: (server: McpServerInput) => postJson<McpServersSummary, McpServerInput>('/api/mcp-servers', server),
+  update: (name: string, server: McpServerInput) => putJson<McpServersSummary, McpServerInput>(`/api/mcp-servers/${encodeURIComponent(name)}`, server),
+  remove: (name: string) => deleteJson<McpServersSummary>(`/api/mcp-servers/${encodeURIComponent(name)}`),
+  importDetected: (agent: string, name: string, digest: string) => postJson<McpServersSummary, { agent: string; name: string; digest: string }>('/api/mcp-servers/import', { agent, name, digest })
+};

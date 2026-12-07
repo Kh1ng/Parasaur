@@ -2000,6 +2000,13 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
     res.json({ removed: before - state.skills.length });
   });
 
+  // Sample data has no managed MCP servers and never runs commands, so writes are refused.
+  app.get('/api/mcp-servers', (_req, res) => res.json({ servers: [] }));
+  app.get('/api/mcp-servers/detected', (_req, res) => res.json({ servers: [], unavailable: [] }));
+  app.post(['/api/mcp-servers', '/api/mcp-servers/import'], (_req, res) => jsonError(res, 400, 'Unavailable in sample data', 'MCP servers cannot be added to sample data.'));
+  app.put('/api/mcp-servers/:name', (_req, res) => jsonError(res, 409, 'MCP server not found', 'Sample data has no MCP servers. Refresh the list.'));
+  app.delete('/api/mcp-servers/:name', (_req, res) => jsonError(res, 409, 'MCP server not found', 'Sample data has no MCP servers. Refresh the list.'));
+
   app.get('/api/git/status', (req, res) => {
     const sessionId = bodyString(req.query.sessionId);
     const session = sessionId ? state.sessions.get(sessionId) : null;

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { WebSocket } from 'ws';
 import { DeviceAccess, DEVICE_LIFETIME } from './deviceAccess.js';
-import { createAuthorizedWebSocketServer } from './webSocketAuth.js';
+import { createAuthorizedWebSocketServer, webSocketIsOwner } from './webSocketAuth.js';
 
 // Device expiry uses mocked time; transport closure still needs real socket IO.
 const realSetTimeout = globalThis.setTimeout;
@@ -182,5 +182,37 @@ test('a remote peer cannot claim TLS through forwarded headers', () => {
     wss.close();
     if (savedHttp === undefined) delete process.env.PARASAUR_ALLOW_INSECURE_HTTP; else process.env.PARASAUR_ALLOW_INSECURE_HTTP = savedHttp;
     if (savedToken === undefined) delete process.env.COORDINATOR_TOKEN; else process.env.COORDINATOR_TOKEN = savedToken;
+  }
+});
+
+test('only an owner socket counts as owner-initiated for managed MCP servers', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'gah-ws-owner-'));
+  const savedToken = process.env.COORDINATOR_TOKEN;
+  process.env.COORDINATOR_TOKEN = 'owner-token';
+  const access = new DeviceAccess(join(directory, 'devices.json'));
+  const server = http.createServer();
+  const wss = createAuthorizedWebSocketServer(server, 'central', access);
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as AddressInfo).port;
+  const origin = `http://127.0.0.1:${port}`;
+  const paired = access.redeem(access.create({ id: 'central', name: 'Central', origin }).code, 'central', origin, 'Phone');
+  const owners: boolean[] = [];
+  wss.on('connection', ws => owners.push(webSocketIsOwner(ws)));
+  const connect = (headers: Record<string, string>) => new Promise<WebSocket>((resolve, reject) => {
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws`, ['gah.v1'], { headers });
+    socket.once('open', () => resolve(socket));
+    socket.once('error', reject);
+  });
+  const sockets: WebSocket[] = [];
+  try {
+    sockets.push(await connect({ Origin: origin, Cookie: `gah_device=${paired.token}` }));
+    sockets.push(await connect({ Origin: origin, Authorization: 'Bearer owner-token' }));
+    assert.deepEqual(owners, [false, true]);
+  } finally {
+    for (const socket of sockets) socket.terminate();
+    await new Promise<void>(resolve => wss.close(() => resolve()));
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    if (savedToken === undefined) delete process.env.COORDINATOR_TOKEN; else process.env.COORDINATOR_TOKEN = savedToken;
+    rmSync(directory, { recursive: true, force: true });
   }
 });

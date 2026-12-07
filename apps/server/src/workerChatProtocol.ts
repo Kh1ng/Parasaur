@@ -8,7 +8,9 @@ export type WorkerChatEvent =
   | { type: 'toolCall'; tool: Parameters<NonNullable<TurnInput['onToolCall']>>[0] }
   | { type: 'permission'; id: string; request: Parameters<NonNullable<TurnInput['requestPermission']>>[0] }
   | { type: 'result'; result: Awaited<ReturnType<ManagerAdapter['runTurn']>> }
-  | { type: 'error'; error: string; code?: 'usage_limit' };
+  | { type: 'error'; error: string; code?: 'usage_limit' }
+  /** First event of a turn that carried managed MCP servers: how many the worker applied. */
+  | { type: 'mcp'; count: number };
 
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const strings = (value: unknown): value is string[] => Array.isArray(value) && value.every((entry) => typeof entry === 'string');
@@ -21,6 +23,7 @@ const measurement = (value: unknown, integral = false): value is number | null =
 export function parseWorkerChatEvent(value: unknown): WorkerChatEvent {
   if (object(value)) {
     if (value.type === 'chunk' && typeof value.text === 'string') return { type: 'chunk', text: value.text };
+    if (value.type === 'mcp' && typeof value.count === 'number' && Number.isSafeInteger(value.count) && value.count >= 0) return { type: 'mcp', count: value.count };
     if (value.type === 'error' && typeof value.error === 'string' && (value.code === undefined || value.code === 'usage_limit')) {
       return { type: 'error', error: value.error, ...(value.code === 'usage_limit' ? { code: value.code } : {}) };
     }
@@ -71,7 +74,8 @@ type WorkerChatReply = import('./gahCli.js').SubscriptionRoute[] | import('./gah
   | { branch: string; commit: string }
   | { success: true }
   | { accounts: import('@git-agent-harness/contracts').ChatAccountInfo[] }
-  | { version: string | null };
+  | { version: string | null }
+  | { mcp: number };
 const timestamp = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 const optionalString = (value: unknown): value is string | undefined => value === undefined || typeof value === 'string';
 
@@ -79,6 +83,10 @@ const optionalString = (value: unknown): value is string | undefined => value ==
  * Project only the action's response fields before central stores or renders them. */
 export function parseWorkerChatReply(value: unknown, request: Record<string, unknown>): WorkerChatReply {
   const invalid = () => new Error('Worker returned an invalid chat response.');
+  if (request.action === 'capabilities') {
+    if (!object(value) || !(value.mcp === undefined || (typeof value.mcp === 'number' && Number.isSafeInteger(value.mcp)))) throw invalid();
+    return { mcp: typeof value.mcp === 'number' ? value.mcp : 0 };
+  }
   if (request.action === 'accounts') {
     if (!object(value) || !Array.isArray(value.accounts) || value.accounts.length > 128) throw invalid();
     const seen = new Set<string>();

@@ -29,6 +29,7 @@ import { findInstalledExecutable } from './installedExecutable.js';
 import { readAgentUpdates } from '../agentCliState.js';
 import { createCliRouterModelRefresher } from '../cliRouter.js';
 import { workspaceEnvironment } from './workspaceEnvironment.js';
+import { onMcpStoreChange } from './mcpServers.js';
 
 export type { ManagerCommandInfo, ManagerModelInfo, ManagerReasoningEffortInfo };
 
@@ -82,6 +83,10 @@ export interface ManagerAdapter extends ManagerBackendInfo {
       }) => void;
       /** Permission round-trip (slice 3). */
       requestPermission?: (request: PermissionAsk) => Promise<string>;
+      /** Managed MCP servers for this project and backend (mcpServers.ts). */
+      mcpServers?: import('@agentclientprotocol/sdk').McpServer[];
+      /** Secret values among them, so a worker redacts its own logs too. */
+      mcpSecrets?: string[];
     }
   ): Promise<{ reply: string; model: string | null; usage: ChatUsage | null }>;
   listCommands(gahProfile: string): Promise<ManagerCommandInfo[]>;
@@ -113,6 +118,10 @@ export interface ManagerAdapter extends ManagerBackendInfo {
   cancelTurn(gahProfile: string): Promise<void>;
   /** Release one idle conversation's runtime while retaining its durable history. */
   releaseConversation?(key: string): Promise<void>;
+  /** Retire agents holding managed MCP servers (their credentials): idle ones
+   * now, running ones when their prompt settles. `only` limits it to one
+   * project's agents whose list differs from the one given. */
+  releaseIdleMcpSessions?(only?: { profile: string; mcpServers: import('@agentclientprotocol/sdk').McpServer[]; exceptKey?: string }): void;
   /** Release processes when a selected credential or instance changes. */
   dispose?(): void;
   /** Refresh catalogs while retaining controllers for active prompts. */
@@ -223,6 +232,13 @@ export async function resolveInstanceAdapter(profile: string, backendId: string,
   INSTANCE_ADAPTERS.set(key, { runtime: runtimeKey, runnerKind: runtime.runner_kind, adapter });
   return adapter;
 }
+
+/** Retire agents still holding an old MCP list. Central calls it on every
+ * store change; a worker calls it when a turn brings a different list. */
+export function retireStaleMcpAgents(only?: Parameters<NonNullable<ManagerAdapter['releaseIdleMcpSessions']>>[0]): void {
+  for (const adapter of [...Object.values(REGISTRY), ...Array.from(INSTANCE_ADAPTERS.values(), entry => entry.adapter)]) adapter.releaseIdleMcpSessions?.(only);
+}
+onMcpStoreChange(() => retireStaleMcpAgents());
 
 /** New connections discover models from the updated CLI; active prompts finish. */
 export function invalidateAgentModels(backend: string): void {

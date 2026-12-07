@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import type { ChatTranscriptTurn } from '@git-agent-harness/contracts';
 
 import { createAcpBackend } from './managerChat/acpAdapter.js';
+import { redactManagedSecrets, setManagedSecrets } from './managerChat/redactText.js';
 import { defaultClaudeSpawn, resolveAdapter, invalidateAgentModels } from './managerChat/registry.js';
 
 const FAKE_ACP_SOURCE = String.raw`
@@ -15,6 +16,7 @@ const readline = require('node:readline');
 const mode = process.argv[2];
 const spawnCountPath = process.argv[3];
 let spawnNumber = 1;
+let sessionConfig = [];
 if (spawnCountPath) {
   const previous = fs.existsSync(spawnCountPath) ? Number(fs.readFileSync(spawnCountPath, 'utf8')) : 0;
   spawnNumber = previous + 1;
@@ -48,8 +50,51 @@ lines.on('line', (line) => {
     return;
   }
   if (request.method === 'initialize') {
-    respond({ jsonrpc: '2.0', id: request.id, result: { protocolVersion: request.params.protocolVersion, _meta: { steering: { supported: true } } } });
+    respond({ jsonrpc: '2.0', id: request.id, result: { protocolVersion: request.params.protocolVersion, _meta: { steering: { supported: true } },
+      ...(mode === 'mcp' ? { agentCapabilities: { mcpCapabilities: { http: false } } } : {}) } });
     return;
+  }
+  if (mode === 'mcp' && request.method === 'session/new') {
+    fs.appendFileSync(spawnCountPath + '.mcp', JSON.stringify(request.params.mcpServers) + '\n');
+    if (request.params.mcpServers.some((server) => server.name === 'broken')) {
+      respond({ jsonrpc: '2.0', id: request.id, error: { code: -32603, message: 'MCP server failed to start' } });
+      return;
+    }
+    respond({ jsonrpc: '2.0', id: request.id, result: { sessionId: 'fake-session' } });
+    return;
+  }
+  if (mode === 'mcp' && request.method === 'session/prompt') {
+    // Echo a credential, as an MCP tool might; slow prompts let a test act mid-turn.
+    respond({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'fake-session',
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'token ECHOED-SECRET-77' } } } });
+    const slow = request.params.prompt[0].text.includes('slow');
+    setTimeout(() => respond({ jsonrpc: '2.0', id: request.id, result: { stopReason: 'end_turn' } }), slow ? 300 : 0);
+    return;
+  }
+  if (mode === 'mcp-config') {
+    if (request.method === 'session/new') {
+      const configOptions = [
+        { id: 'model', name: 'Model', type: 'select', category: 'model', currentValue: 'default',
+          options: [{ value: 'default', name: 'Default' }, { value: 'selected', name: 'Selected' }] },
+        { id: 'effort', name: 'Effort', type: 'select', category: 'thought_level', currentValue: 'low',
+          options: [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }] }
+      ];
+      sessionConfig = configOptions;
+      respond({ jsonrpc: '2.0', id: request.id, result: { sessionId: 'fake-session', configOptions } });
+      return;
+    }
+    if (request.method === 'session/set_config_option') {
+      sessionConfig.find(option => option.id === request.params.configId).currentValue = request.params.value;
+      respond({ jsonrpc: '2.0', id: request.id, result: { configOptions: sessionConfig } });
+      return;
+    }
+    if (request.method === 'session/prompt') {
+      const text = [spawnNumber, ...sessionConfig.map(option => option.currentValue)].join(':');
+      respond({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'fake-session',
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
+      respond({ jsonrpc: '2.0', id: request.id, result: { stopReason: 'end_turn' } });
+      return;
+    }
   }
   if (request.method === 'session/new' && mode === 'runtime-models') {
     // Advertise a model list that names the runtime this child was spawned for.
@@ -542,4 +587,76 @@ test('model invalidation keeps a live ACP prompt steerable and cancellable', { t
     backend.dispose();
     rmSync(fake.dir, { recursive: true, force: true });
   }
+});
+
+test('ACP MCP lists: a change retires the agent, a failed start is never reused, a run without a list never inherits one, and stale agents retire', async () => {
+  const fake = fakeAcpScript();
+  const record = join(fake.dir, 'spawns');
+  const backend = createAcpBackend('MCP fixture', () => ({ command: process.execPath, args: [fake.path, 'mcp', record] }));
+  const stdio = { name: 'files', command: 'mcp-files', args: ['--root', '/work'], env: [{ name: 'FILES_TOKEN', value: 'fixture-secret' }] };
+  const remote = { type: 'http' as const, name: 'remote', url: 'https://mcp.example/mcp', headers: [] };
+  const broken = { name: 'broken', command: 'mcp-broken', args: [], env: [] };
+  const spawns = () => Number(readFileSync(record, 'utf8'));
+  const sessions = () => readFileSync(`${record}.mcp`, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  let history: ChatTranscriptTurn[] = [];
+  const turn = async (mcpServers?: (typeof stdio | typeof remote)[], prompt = 'hello') => {
+    const result = await backend.runTurn({ key: 'mcp', profile: 'fixture' }, { ...emptyTurnInput, prompt, history: [...history], ...(mcpServers ? { mcpServers } : {}) });
+    // Central stores what it showed: the reply with managed secrets redacted.
+    history = [...history, { role: 'user', text: prompt, timestamp: 1 }, { role: 'assistant', text: redactManagedSecrets(result.reply), timestamp: 2 }];
+  };
+  setManagedSecrets(['ECHOED-SECRET-77']);
+  try {
+    await turn([stdio]);
+    await turn([stdio]);
+    assert.equal(spawns(), 1, 'an unchanged list reuses the agent');
+    assert.equal(sessions().length, 1, 'a redacted reply in history does not open a second session');
+    await turn();
+    assert.equal(spawns(), 2, 'a run without a list retires the agent instead of inheriting its servers');
+    await assert.rejects(turn([broken]), /MCP server failed to start/);
+    await assert.rejects(turn([broken]), /MCP server failed to start/);
+    assert.equal(spawns(), 4, 'a failed start is never reused or replaced by the earlier session');
+    await assert.rejects(turn([stdio, remote]), /does not accept HTTP MCP servers/);
+    await turn([stdio]);
+    backend.releaseIdleMcpSessions();
+    await new Promise(resolve => setTimeout(resolve, 200));
+    await turn([stdio]);
+    assert.equal(spawns(), 7, 'an idle agent holding MCP servers was retired after a store change');
+    // A store change during a prompt retires that agent once the prompt settles.
+    const running = turn([stdio], 'slow');
+    await new Promise(resolve => setTimeout(resolve, 100));
+    backend.releaseIdleMcpSessions();
+    await running;
+    await new Promise(resolve => setTimeout(resolve, 200));
+    await turn([stdio]);
+    assert.equal(spawns(), 8, 'the active agent was retired when its prompt settled');
+    assert.ok(sessions().every(list => list.every((server: { name: string }) => server.name !== 'remote')), 'HTTP never reached an agent that did not advertise it');
+  } finally { setManagedSecrets([]); backend.dispose(); rmSync(fake.dir, { recursive: true, force: true }); }
+});
+
+test('ACP spawn failure releases its managed secret lease before reporting the error', async () => {
+  const fake = fakeAcpScript();
+  const backend = createAcpBackend('Missing ACP binary', () => ({ command: join(fake.dir, 'missing'), args: [] }));
+  const secret = 'spawn-fixture-secret';
+  try {
+    await assert.rejects(backend.runTurn({ key: 'missing', profile: 'fixture' }, {
+      ...emptyTurnInput, mcpSecrets: [secret]
+    }), /command was not found/);
+    assert.equal(redactManagedSecrets(secret), secret);
+  } finally { backend.dispose(); rmSync(fake.dir, { recursive: true, force: true }); }
+});
+
+test('ACP history mismatch reselects the requested model and reasoning effort on a new managed MCP agent', async () => {
+  const fake = fakeAcpScript();
+  const backend = createAcpBackend('MCP config fixture', () => ({
+    command: process.execPath, args: [fake.path, 'mcp-config', join(fake.dir, 'spawns')]
+  }));
+  const conversation = { key: 'config', profile: 'fixture' };
+  const input = {
+    ...emptyTurnInput, model: 'selected', reasoningEffort: 'high',
+    mcpServers: [{ name: 'files', command: 'mcp-files', args: [], env: [] }]
+  };
+  try {
+    assert.equal((await backend.runTurn(conversation, input)).reply, '1:selected:high');
+    assert.equal((await backend.runTurn(conversation, input)).reply, '2:selected:high');
+  } finally { backend.dispose(); rmSync(fake.dir, { recursive: true, force: true }); }
 });

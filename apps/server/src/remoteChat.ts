@@ -32,6 +32,10 @@ export function workerChatConnection(registry: RegistryService, nodeId: string, 
   };
   return {
     selectionScope: node,
+    /** 'lan' is plain HTTP: secret-bearing MCP servers are never sent over it. */
+    linkKind: link.kind,
+    /** False for a plain loopback link: managed MCP servers need central's credential. */
+    linkIdentifies: link.identifies,
     async request<T>(body: Record<string, unknown>): Promise<T> {
       const response = await post(body, AbortSignal.timeout(30_000));
       const result = await readWorkerChatReply(response, { ...body, profile });
@@ -39,6 +43,10 @@ export function workerChatConnection(registry: RegistryService, nodeId: string, 
       return result as T;
     },
     adapter(backend: string, sessionId?: string, backendInstance?: string | null): ManagerAdapter {
+      const supportsMcp = async () => {
+        try { return (await this.request<{ mcp: number }>({ action: 'capabilities' })).mcp >= 1; }
+        catch { return false; }
+      };
       let active: { requestId: string; abort: AbortController } | undefined;
       const command = <T>(action: string, extra: Record<string, unknown> = {}) => this.request<T>({ action, backend, backendInstance, sessionId, ...extra });
       return {
@@ -54,8 +62,13 @@ export function workerChatConnection(registry: RegistryService, nodeId: string, 
             if (registry.getNode(nodeId) !== node) abort.abort();
           });
           let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+          let awaitingMcpAck = (input.mcpServers?.length ?? 0) > 0;
           try {
-            const response = await post({ action: 'run', requestId, backend, backendInstance, sessionId, prompt: input.prompt, history: input.history, model: input.model, reasoningEffort: input.reasoningEffort }, abort.signal);
+            // Refuse up front: an older worker would run the turn without them.
+            if (awaitingMcpAck && !await supportsMcp()) {
+              throw new Error(`${node.display_name} predates managed MCP servers. Update the worker, or disable the servers for this project.`);
+            }
+            const response = await post({ action: 'run', requestId, backend, backendInstance, sessionId, prompt: input.prompt, history: input.history, model: input.model, reasoningEffort: input.reasoningEffort, mcpServers: input.mcpServers, mcpSecrets: input.mcpSecrets }, abort.signal);
             if (!response.headers.get('content-type')?.startsWith('application/x-ndjson') || !response.body) throw new Error('Worker does not support chat streaming. Update the worker.');
             reader = response.body.getReader();
             const decoder = new TextDecoder();
@@ -72,6 +85,16 @@ export function workerChatConnection(registry: RegistryService, nodeId: string, 
                 const event = parseWorkerChatEvent(value);
                 buffer = buffer.slice(end + 1);
                 assertRegistration();
+                // A worker that predates managed MCP servers ignores the list.
+                // Stop rather than run the turn without the servers the owner set.
+                if (awaitingMcpAck) {
+                  if (event.type !== 'mcp' || event.count !== input.mcpServers!.length) {
+                    throw new Error(`${node.display_name} did not apply this chat's MCP servers. Update the worker, or disable the servers for this project.`);
+                  }
+                  awaitingMcpAck = false;
+                  continue;
+                }
+                if (event.type === 'mcp') continue;
                 if (event.type === 'chunk') input.onChunk(event.text);
                 else if (event.type === 'toolResult') input.onToolResult(event.name, event.text);
                 else if (event.type === 'toolCall') input.onToolCall?.(event.tool);
