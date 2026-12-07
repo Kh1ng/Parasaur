@@ -45,6 +45,9 @@ interface UiStoreState {
   /** Shortcut remaps keyed by command id (see lib/commands.ts); null unassigns. */
   shortcutRemaps: Record<string, string | null>;
   setShortcutBinding: (id: string, combo: string | null) => void;
+  /** Apply several remaps in one update and one persist (an Overwrite assigns
+   * the new owner and clears the conflicting ones together). */
+  setShortcutBindings: (updates: Record<string, string | null>) => void;
   /** Drop one remap so the command falls back to its default binding. */
   clearShortcutBinding: (id: string) => void;
   resetShortcuts: () => void;
@@ -54,8 +57,8 @@ interface UiStoreState {
   /** A command the app shell forwards into the mounted chat page. Exactly one
    * chat page may claim it (`claimChatCommand`), so a second mounted chat
    * (the GitLab embed view) cannot run the same command twice. */
-  chatCommand: { kind: ChatCommandKind; claimed: boolean } | null;
-  issueChatCommand: (kind: ChatCommandKind) => void;
+  chatCommand: { kind: ChatCommandKind; claimed: boolean; /** The project the command was issued for; a chat page on another profile drops it. */ profile: string } | null;
+  issueChatCommand: (kind: ChatCommandKind, profile: string) => void;
   /** Atomically mark the pending command claimed; true for the first caller only. */
   claimChatCommand: () => boolean;
   clearChatCommand: () => void;
@@ -102,6 +105,11 @@ export const useUiStore = create<UiStoreState>((set, get) => ({
     persistShortcutRemaps(shortcutRemaps);
     return { shortcutRemaps };
   }),
+  setShortcutBindings: (updates) => set((state) => {
+    const shortcutRemaps = { ...state.shortcutRemaps, ...updates };
+    persistShortcutRemaps(shortcutRemaps);
+    return { shortcutRemaps };
+  }),
   clearShortcutBinding: (id) => set((state) => {
     if (!Object.prototype.hasOwnProperty.call(state.shortcutRemaps, id)) return state;
     const shortcutRemaps = { ...state.shortcutRemaps };
@@ -116,7 +124,7 @@ export const useUiStore = create<UiStoreState>((set, get) => ({
   shortcutsHelpOpen: false,
   setShortcutsHelpOpen: (shortcutsHelpOpen) => set({ shortcutsHelpOpen }),
   chatCommand: null,
-  issueChatCommand: (kind) => set({ chatCommand: { kind, claimed: false } }),
+  issueChatCommand: (kind, profile) => set({ chatCommand: { kind, claimed: false, profile } }),
   claimChatCommand: () => {
     const current = get().chatCommand;
     if (!current || current.claimed) return false;

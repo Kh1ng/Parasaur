@@ -3,7 +3,7 @@ import type { ChatSessionProjectGroup } from '@git-agent-harness/contracts';
 import { gahApi } from '../api/client.js';
 import { rankItems } from '../lib/fuzzyFilter.js';
 import { formatChatName } from '../lib/format.js';
-import { formatCombo, isMacPlatform, resolveBindings } from '../lib/shortcuts.js';
+import { formatCombo, isMacPlatform, resolveBindings, shouldIgnoreKeyEvent } from '../lib/shortcuts.js';
 import type { Command, CommandWhen } from '../lib/commands.js';
 import { useGahStore } from '../store/gahStore.js';
 import { useUiStore } from '../store/uiStore.js';
@@ -120,12 +120,27 @@ export function CommandPalette({ open, onClose, commands, remaps, when, embedAct
     // close() runs the browser's focus-restore step; the close event unmounts.
     dialog.current?.close();
     item.run();
-    if (item.id.startsWith('page.')) document.getElementById('main-content')?.focus();
+    // If the command removed the element that opened the palette (e.g. the
+    // dock's buttons on "Toggle docked chat panel"), the browser's focus
+    // restore lands on <body> once React commits; move focus to a surviving
+    // shell control instead. Page commands prefer the main content.
+    const preferred = item.id.startsWith('page.') ? 'main-content' : null;
+    requestAnimationFrame(() => {
+      const active = document.activeElement;
+      const usable = active instanceof HTMLElement && active !== document.body && active.offsetParent !== null;
+      if (usable) return;
+      const target = (preferred ? document.getElementById(preferred) : null)
+        ?? document.getElementById('command-palette-button')
+        ?? document.getElementById('main-content');
+      target?.focus();
+    });
   };
 
   const onInputKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
-    // Enter confirming an IME candidate must not run the selected item.
-    if (event.nativeEvent.isComposing) return;
+    // Same guard as global dispatch and the recorder: no repeated Enter running
+    // the selected item twice, no IME composition (incl. keyCode 229), no
+    // AltGraph chords, no already-prevented events.
+    if (shouldIgnoreKeyEvent(event.nativeEvent)) return;
     if (event.key === 'ArrowDown') {
       event.preventDefault();
       setIndex((current) => Math.min(current + 1, filtered.length - 1));

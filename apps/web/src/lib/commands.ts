@@ -16,7 +16,7 @@
  * Chrome, Edge and Firefox, and the shell also has a visible palette button.
  */
 import { mainNavDestinations } from './mainNav.js';
-import { parseCombo } from './shortcuts.js';
+import { combosEqual, parseCombo, resolveBindings, validateBinding } from './shortcuts.js';
 import type { Page } from './navigationState.js';
 
 /** Live context a `when` condition can test against. */
@@ -71,11 +71,11 @@ const pageDefs: CommandDef[] = mainNavDestinations().map((destination, index) =>
 
 export const COMMAND_DEFS: CommandDef[] = [
   { id: 'palette.open', label: 'Open command palette', hint: 'commands search actions', defaultKey: 'mod+k', dialog: 'Command palette', run: (actions) => actions.togglePalette() },
-  { id: 'shortcuts.help', label: 'Show keyboard shortcuts', hint: 'help bindings keys', defaultKey: 'mod+alt+h', dialog: 'Keyboard shortcuts', run: (actions) => actions.toggleShortcutsHelp() },
+  { id: 'shortcuts.help', label: 'Show keyboard shortcuts', hint: 'help bindings keys', defaultKey: 'mod+shift+u', dialog: 'Keyboard shortcuts', run: (actions) => actions.toggleShortcutsHelp() },
   { id: 'chat.new', label: 'New chat', hint: 'conversation', defaultKey: 'mod+alt+n', when: (ctx) => !ctx.embedActive, run: (actions) => { actions.ensureChat(); actions.issueChatCommand('newChat'); } },
   { id: 'chat.focusComposer', label: 'Focus chat composer', hint: 'type message input write', defaultKey: '/', when: (ctx) => !ctx.embedActive, run: (actions) => { actions.ensureChat(); actions.issueChatCommand('focusComposer'); } },
   { id: 'chat.stop', label: 'Stop the running turn', hint: 'cancel interrupt abort', defaultKey: 'mod+shift+x', when: (ctx) => ctx.turnRunning, run: (actions) => actions.issueChatCommand('stopTurn') },
-  { id: 'chat.toggleDock', label: 'Toggle docked chat panel', hint: 'sidebar panel dock', defaultKey: 'mod+alt+b', when: (ctx) => !ctx.embedActive, run: (actions) => actions.toggleChat() },
+  { id: 'chat.toggleDock', label: 'Toggle docked chat panel', hint: 'sidebar panel dock', defaultKey: 'mod+alt+j', when: (ctx) => !ctx.embedActive, run: (actions) => actions.toggleChat() },
   { id: 'chat.next', label: 'Next chat', hint: 'cycle conversation session', defaultKey: 'mod+shift+ArrowDown', when: (ctx) => !ctx.composerFocused && !ctx.embedActive, run: (actions) => { actions.ensureChat(); actions.issueChatCommand('nextChat'); } },
   { id: 'chat.prev', label: 'Previous chat', hint: 'cycle conversation session', defaultKey: 'mod+shift+ArrowUp', when: (ctx) => !ctx.composerFocused && !ctx.embedActive, run: (actions) => { actions.ensureChat(); actions.issueChatCommand('prevChat'); } },
   ...pageDefs
@@ -91,11 +91,12 @@ export function createCommands(actions: CommandActions): Command[] {
 export const SHORTCUTS_STORAGE_KEY = 'gah-shortcuts';
 
 /**
- * Load stored remaps, validating each entry against the registry: unknown
- * command ids, non-string/non-null values, and combos the parser rejects are
- * dropped, so a hand-edited or stale file cannot make a row look customized
- * while the resolver falls back to the default. A null remap means
- * "unassigned" and is kept.
+ * Load stored remaps, validating each entry against the registry with the same
+ * rule the recorder applies (`validateBinding`): unknown command ids,
+ * non-string/non-null values, unparseable combos, bare keys outside the
+ * allow-list, and reserved chords are dropped, so a hand-edited or stale file
+ * cannot make a row look customized while the resolver falls back to the
+ * default. A null remap means "unassigned" and is kept.
  */
 export function loadShortcutRemaps(getItem: ((key: string) => string | null) | null): Record<string, string | null> {
   if (!getItem) return {};
@@ -109,10 +110,32 @@ export function loadShortcutRemaps(getItem: ((key: string) => string | null) | n
     for (const [id, combo] of Object.entries(parsed)) {
       if (!ids.has(id)) continue;
       if (combo === null) remaps[id] = null;
-      else if (typeof combo === 'string' && parseCombo(combo)) remaps[id] = combo;
+      else if (typeof combo === 'string') {
+        const parsedCombo = parseCombo(combo);
+        if (parsedCombo && validateBinding(parsedCombo).ok) remaps[id] = combo;
+      }
     }
     return remaps;
   } catch {
     return {};
   }
+}
+
+/**
+ * The one store update an Overwrite makes: assign the chord to the target
+ * command and clear every other command currently bound to it (defaults and
+ * remaps alike), so the old owner does not keep the chord and win dispatch by
+ * registry order.
+ */
+export function planOverwrite(defs: readonly CommandDef[], remaps: Record<string, string | null>, targetId: string, combo: string): Record<string, string | null> {
+  const parsed = parseCombo(combo);
+  if (!parsed) return { [targetId]: combo };
+  const bindings = resolveBindings(defs, remaps);
+  const updates: Record<string, string | null> = { [targetId]: combo };
+  for (const def of defs) {
+    if (def.id === targetId) continue;
+    const bound = bindings[def.id];
+    if (bound && combosEqual(bound, parsed)) updates[def.id] = null;
+  }
+  return updates;
 }

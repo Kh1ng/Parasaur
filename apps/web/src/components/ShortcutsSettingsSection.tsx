@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Keyboard, RotateCcw } from 'lucide-react';
-import { COMMAND_DEFS } from '../lib/commands.js';
-import { combosEqual, comboKey, eventToCombo, findConflicts, formatCombo, hasModifier, isMacPlatform, parseCombo, PLAIN_KEY_ALLOWLIST, resolveBindings } from '../lib/shortcuts.js';
+import { COMMAND_DEFS, planOverwrite } from '../lib/commands.js';
+import { combosEqual, comboKey, eventToCombo, findConflicts, formatCombo, hasModifier, isMacPlatform, parseCombo, resolveBindings, shouldIgnoreKeyEvent, validateBinding } from '../lib/shortcuts.js';
 import { useUiStore } from '../store/uiStore.js';
 
 /**
@@ -18,6 +18,7 @@ import { useUiStore } from '../store/uiStore.js';
 export function ShortcutsSettingsSection() {
   const remaps = useUiStore((state) => state.shortcutRemaps);
   const setShortcutBinding = useUiStore((state) => state.setShortcutBinding);
+  const setShortcutBindings = useUiStore((state) => state.setShortcutBindings);
   const clearShortcutBinding = useUiStore((state) => state.clearShortcutBinding);
   const resetShortcuts = useUiStore((state) => state.resetShortcuts);
   const setShortcutsHelpOpen = useUiStore((state) => state.setShortcutsHelpOpen);
@@ -34,24 +35,30 @@ export function ShortcutsSettingsSection() {
   useEffect(() => {
     if (!recordingId) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      event.preventDefault();
-      event.stopPropagation();
+      // Same guard as dispatch and the palette, checked before preventing
+      // default so an AltGraph character or IME event still reaches the page.
+      if (shouldIgnoreKeyEvent(event)) return;
       if (event.key === 'Escape') {
+        event.preventDefault();
         setRecordingId(null);
         setRecordError(null);
         return;
       }
+      event.preventDefault();
+      event.stopPropagation();
       const combo = eventToCombo(event, isMac);
       if (!combo) return;
       const key = comboKey(combo);
       const parsed = parseCombo(key);
+      // One validation rule for recorded and stored bindings.
       if (!parsed || !combosEqual(parsed, combo)) {
         setRecordError('That key cannot be saved as a shortcut.');
         setRecordingId(null);
         return;
       }
-      if (!hasModifier(combo) && !PLAIN_KEY_ALLOWLIST.has(combo.key)) {
-        setRecordError(`Use a modifier (${isMac ? '⌘/⌥' : 'Ctrl/Alt'}) — plain keys are limited to: ${[...PLAIN_KEY_ALLOWLIST].join(', ')}.`);
+      const validation = validateBinding(combo);
+      if (!validation.ok) {
+        setRecordError(validation.reason);
         setRecordingId(null);
         return;
       }
@@ -103,7 +110,12 @@ export function ShortcutsSettingsSection() {
       {pendingConflict && (
         <p role="alert" className="badge-warning mb-3 flex flex-wrap items-center gap-2 px-2.5 py-1.5 text-xs">
           <span>{formatCombo(parseCombo(pendingConflict.combo)!, isMac)} already runs “{pendingConflict.otherLabel}”.</span>
-          <button type="button" className="btn-secondary !px-2 !py-0.5 text-[11px]" onClick={() => { setShortcutBinding(pendingConflict.id, pendingConflict.combo); setPendingConflict(null); }}>Overwrite</button>
+          <button type="button" className="btn-secondary !px-2 !py-0.5 text-[11px]" onClick={() => {
+            // One update: assign the new owner and clear every conflicting
+            // binding, so the old owner does not keep the chord.
+            setShortcutBindings(planOverwrite(COMMAND_DEFS, remaps, pendingConflict.id, pendingConflict.combo));
+            setPendingConflict(null);
+          }}>Overwrite</button>
           <button type="button" className="btn-secondary !px-2 !py-0.5 text-[11px]" onClick={() => setPendingConflict(null)}>Cancel</button>
         </p>
       )}

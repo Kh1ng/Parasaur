@@ -45,6 +45,15 @@ describe('eventToCombo', () => {
     expect(comboKey(eventToCombo(optionN, true)!)).toBe('alt+n');
   });
 
+  it('uses the produced key on macOS Option only when it is usable ASCII; falls back to code otherwise', () => {
+    // Dvorak: Option at the physical KeyT position produces ASCII "k" — the produced key wins.
+    const dvorakOption = { key: 'k', code: 'KeyT', metaKey: false, ctrlKey: false, shiftKey: false, altKey: true };
+    expect(comboKey(eventToCombo(dvorakOption, true)!)).toBe('alt+k');
+    // Option+N produces non-ASCII "˜" — fall back to the physical key.
+    const optionN = { key: '˜', code: 'KeyN', metaKey: false, ctrlKey: false, shiftKey: false, altKey: true };
+    expect(comboKey(eventToCombo(optionN, true)!)).toBe('alt+n');
+  });
+
   it('normalizes named keys and ignores IME Process keys and bare modifiers', () => {
     expect(comboKey(eventToCombo({ key: 'ArrowDown', code: 'ArrowDown', metaKey: true, ctrlKey: false, shiftKey: true, altKey: false }, true)!)).toBe('mod+shift+arrowdown');
     expect(eventToCombo({ key: 'Process', code: 'Slash', metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, isComposing: true }, false)).toBeNull();

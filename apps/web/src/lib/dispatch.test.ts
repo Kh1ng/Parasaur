@@ -21,6 +21,7 @@ function pick(event: KeyEventLike, overrides: Partial<DispatchInput<Dispatchable
     commands: baseCommands,
     remaps: {},
     when: { turnRunning: true },
+    modalOpen: false,
     modalOwner: null,
     isMac: false,
     ...overrides
@@ -63,9 +64,43 @@ describe('pickCommand editable-target guard', () => {
 
 describe('pickCommand modal scoping', () => {
   it('under an open modal, only the owning command may run', () => {
-    expect(pick(modK(), { modalOwner: 'Command palette' })?.id).toBe('palette.open');
-    expect(pick(keyEvent({ key: 'n', code: 'KeyN', ctrlKey: true, altKey: true }), { modalOwner: 'Command palette' })).toBeNull();
-    expect(pick(modK(), { modalOwner: 'Session: abc' })).toBeNull();
+    expect(pick(modK(), { modalOpen: true, modalOwner: 'Command palette' })?.id).toBe('palette.open');
+    expect(pick(keyEvent({ key: 'n', code: 'KeyN', ctrlKey: true, altKey: true }), { modalOpen: true, modalOwner: 'Command palette' })).toBeNull();
+    expect(pick(modK(), { modalOpen: true, modalOwner: 'Session: abc' })).toBeNull();
+  });
+
+  it('blocks everything under a modal that has no aria-label (aria-labelledby only)', () => {
+    expect(pick(modK(), { modalOpen: true, modalOwner: null })).toBeNull();
+    expect(pick(keyEvent({ key: 'n', code: 'KeyN', ctrlKey: true, altKey: true }), { modalOpen: true, modalOwner: null })).toBeNull();
+  });
+});
+
+describe('pickCommand handled-event guards', () => {
+  it('ignores events another handler already prevented', () => {
+    expect(pick({ ...modK(), defaultPrevented: true })).toBeNull();
+  });
+
+  it('ignores keyCode 229 IME boundary events', () => {
+    expect(pick({ ...modK(), keyCode: 229 })).toBeNull();
+  });
+});
+
+describe('pickCommand numbered bindings', () => {
+  const pages: DispatchableCommand<When>[] = [{ id: 'page.overview', defaultKey: 'mod+alt+1' }];
+
+  it('matches the physical Digit1 key when the layout produces "&" (AZERTY Ctrl+Alt+1)', () => {
+    const azerty = keyEvent({ key: '&', code: 'Digit1', ctrlKey: true, altKey: true });
+    expect(pick(azerty, { commands: pages })?.id).toBe('page.overview');
+  });
+
+  it('matches a shifted digit that produces "1" (Shift ignored for digit bindings)', () => {
+    const shifted = keyEvent({ key: '1', code: 'Digit1', ctrlKey: true, altKey: true, shiftKey: true });
+    expect(pick(shifted, { commands: pages })?.id).toBe('page.overview');
+  });
+
+  it('ignores keypad digits (Ctrl+Alt+Numpad1 is window tiling on some Linux desktops)', () => {
+    const keypad = keyEvent({ key: '1', code: 'Numpad1', ctrlKey: true, altKey: true });
+    expect(pick(keypad, { commands: pages })).toBeNull();
   });
 });
 

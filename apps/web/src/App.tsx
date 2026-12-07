@@ -176,8 +176,14 @@ export function App({ standaloneEmbedContext = null }: { /** A standalone link (
     navigate,
     ensureChat,
     toggleChat,
-    issueChatCommand
+    // Chat commands are bound to the project they were issued for; a chat page
+    // showing another project drops them instead of running them there.
+    issueChatCommand: (kind) => issueChatCommand(kind, activeProfile ?? 'gah')
   });
+  // A queued chat command dies with the chat view that was meant to run it.
+  const chatVisible = currentPage === 'chat' || chatDocked;
+  const clearChatCommand = useUiStore((state) => state.clearChatCommand);
+  useEffect(() => { if (!chatVisible) clearChatCommand(); }, [chatVisible, clearChatCommand]);
   const isMac = useMemo(() => isMacPlatform(), []);
   const getWhen = (): CommandWhen => ({
     turnRunning: chatTurnRunning,
@@ -277,7 +283,7 @@ export function App({ standaloneEmbedContext = null }: { /** A standalone link (
       <Navbar currentPage={currentPage} sideView={sideView} onPageChange={navigate} activityUnreadCount={activityUnreadCount}
         chatOpen={isChatPage || chatDocked} onChatToggle={toggleChat}
         onImportProject={openImportProject} onCreateProject={openCreateProject}
-        actions={<><button type="button" onClick={() => setPaletteOpen(true)} className="activity-bar-button" aria-label="Open command palette" title={paletteBinding ? `Command palette (${paletteBinding})` : 'Command palette'}><Command size={16} aria-hidden="true" /></button>{!noProjects && <WorkingNowMenu jobs={working.jobs} agents={working.agents} unavailable={statusUnavailable} onOpenBoard={() => navigate('kanban')} />}<SubscriptionUsageMenu subscriptions={subscriptions} busy={busySubscriptions} unavailable={Boolean(quota.error)} onOpenQuota={() => navigate('quota')} /><NotificationsMenu liveActivity={liveActivity} muted={sideView === 'events'} unreadCount={activityUnreadCount} revision={activityRevision} autoPopup={notificationPopups} /></>} />
+        actions={<><button type="button" id="command-palette-button" onClick={() => setPaletteOpen(true)} className="activity-bar-button" aria-label="Open command palette" title={paletteBinding ? `Command palette (${paletteBinding})` : 'Command palette'}><Command size={16} aria-hidden="true" /></button>{!noProjects && <WorkingNowMenu jobs={working.jobs} agents={working.agents} unavailable={statusUnavailable} onOpenBoard={() => navigate('kanban')} />}<SubscriptionUsageMenu subscriptions={subscriptions} busy={busySubscriptions} unavailable={Boolean(quota.error)} onOpenQuota={() => navigate('quota')} /><NotificationsMenu liveActivity={liveActivity} muted={sideView === 'events'} unreadCount={activityUnreadCount} revision={activityRevision} autoPopup={notificationPopups} /></>} />
 
       {/* Left to right: icon strip, sidebar view, main panel, chat sidebar. */}
       <div className="flex min-h-0 flex-1">

@@ -1569,6 +1569,12 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   }, [turnBusy, isEmbedChat, setChatTurnRunning]);
   useEffect(() => {
     if (!chatCommand || chatCommand.claimed || isEmbedChat) return;
+    // The command was issued for a specific project; on another profile it is
+    // stale — drop it instead of running it against this project's sessions.
+    if (chatCommand.profile !== profile) {
+      clearChatCommand();
+      return;
+    }
     // Cycle needs the session list; wait for it instead of clearing the
     // command against an empty list (this effect re-runs when it loads).
     if ((chatCommand.kind === 'nextChat' || chatCommand.kind === 'prevChat') && !sessionsLoaded) return;
@@ -1588,7 +1594,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chatCommand, sessionsLoaded, isEmbedChat, isConnected, claimChatCommand, clearChatCommand]);
+  }, [chatCommand, profile, sessionsLoaded, isEmbedChat, isConnected, claimChatCommand, clearChatCommand]);
   const closeTools = () => setToolsOpen(false);
   const sessionUsage = useMemo<SessionUsageSummary>(() => summarizeChatUsage(
     turns.filter((turn) => turn.role === 'assistant').map((turn) => turn.usage)

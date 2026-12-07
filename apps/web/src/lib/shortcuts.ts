@@ -25,6 +25,8 @@ export interface KeyEventLike {
   altKey: boolean;
   isComposing?: boolean;
   repeat?: boolean;
+  defaultPrevented?: boolean;
+  keyCode?: number;
   getModifierState?: (key: string) => boolean;
 }
 
@@ -78,9 +80,11 @@ export function eventToCombo(event: KeyEventLike, isMac: boolean): KeyCombo | nu
   const rawKey = normalizeKey(event.key);
   if (rawKey === 'process') return null;
   let key: string;
-  if (isMac && event.altKey && event.code) {
+  const producedUsable = rawKey.length === 1 && rawKey.charCodeAt(0) < 128;
+  if (isMac && event.altKey && !producedUsable && event.code) {
     // macOS Option turns the produced character into a symbol (Option+N → `˜`);
-    // the physical key is what the binding names.
+    // only then does the physical key stand in for the binding's key. A usable
+    // produced character (e.g. an ASCII letter on Dvorak) always wins.
     key = codeKey(event.code) ?? rawKey;
   } else if (rawKey.length === 1) {
     key = rawKey;
@@ -149,6 +153,62 @@ export function isEditableTarget(target: unknown): boolean {
 /** Plain (modifier-less) keys the recorder may save; everything else needs
  * Cmd/Ctrl/Alt so it cannot swallow typing or button activation. */
 export const PLAIN_KEY_ALLOWLIST = new Set(['/']);
+
+/** Chords the browser or OS keeps for itself on at least one supported
+ * platform (tab/window/quit/print/save/bookmark chords, macOS screenshots).
+ * `mod+k` is deliberately absent: it is delivered to focused page content and
+ * cancelable in Chrome, Edge and Firefox. */
+export const RESERVED_COMBOS = new Set([
+  'mod+t', 'mod+n', 'mod+w', 'mod+l', 'mod+q', 'mod+p', 'mod+s', 'mod+o', 'mod+d',
+  'mod+shift+n', 'mod+shift+t', 'mod+shift+w', 'mod+shift+b', 'mod+shift+d', 'mod+shift+s',
+  'mod+shift+3', 'mod+shift+4', 'mod+shift+5'
+]);
+
+export type BindingValidation = { ok: true } | { ok: false; reason: string };
+
+/** The one validation rule for stored and freshly recorded bindings: a
+ * modifier is required unless the key is on the plain allow-list, and
+ * browser/OS-reserved chords are rejected. */
+export function validateBinding(combo: KeyCombo): BindingValidation {
+  if (!hasModifier(combo) && !PLAIN_KEY_ALLOWLIST.has(combo.key)) {
+    return { ok: false, reason: `needs a modifier — plain keys are limited to: ${[...PLAIN_KEY_ALLOWLIST].join(', ')}` };
+  }
+  if (RESERVED_COMBOS.has(comboKey(combo))) {
+    return { ok: false, reason: 'that chord is reserved by the browser or OS' };
+  }
+  return { ok: true };
+}
+
+/**
+ * Shared guard applied wherever a keydown is interpreted (global dispatch,
+ * palette input, recorder): skip events another handler already prevented,
+ * key repeats, IME composition (including the keyCode-229 boundary), and
+ * AltGraph (Windows AltGr reports Ctrl+Alt and must not fire mod+alt chords
+ * while typing a character).
+ */
+export function shouldIgnoreKeyEvent(event: KeyEventLike): boolean {
+  return Boolean(
+    event.defaultPrevented
+    || event.repeat
+    || event.isComposing
+    || event.keyCode === 229
+    || event.getModifierState?.('AltGraph')
+  );
+}
+
+/**
+ * Whether a keydown matches a resolved binding. Numbered bindings are
+ * layout-independent: they match the physical top-row digit key
+ * (`code === DigitN`) regardless of the produced character, ignoring Shift
+ * (AZERTY produces "1" only with Shift). Keypad digits (`NumpadN`) never
+ * match — Ctrl+Alt+keypad digits tile windows on some Linux desktops.
+ */
+export function matchesBinding(bound: KeyCombo, event: KeyEventLike, combo: KeyCombo): boolean {
+  if (/^[0-9]$/.test(bound.key)) {
+    return event.code === `Digit${bound.key}` && bound.mod === combo.mod && bound.alt === combo.alt;
+  }
+  return combosEqual(bound, combo);
+}
 
 export function isMacPlatform(): boolean {
   if (typeof navigator === 'undefined') return false;

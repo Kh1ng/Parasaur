@@ -20,14 +20,19 @@ export function useShortcuts(options: {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const { commands, remaps, getWhen, isMac } = stateRef.current;
-      const modal = document.querySelector('dialog:modal');
+      // Modal presence is tracked separately from ownership: a modal labelled
+      // only via aria-labelledby has no aria-label, but still blocks every
+      // command. The topmost modal is the last one in the :modal list.
+      const modals = Array.from(document.querySelectorAll('dialog:modal'));
+      const top = modals[modals.length - 1] ?? null;
       const command = pickCommand({
         event,
         target: event.target,
         commands,
         remaps,
         when: getWhen(),
-        modalOwner: modal ? modal.getAttribute('aria-label') : null,
+        modalOpen: modals.length > 0,
+        modalOwner: top ? top.getAttribute('aria-label') : null,
         isMac
       });
       if (!command) return;
