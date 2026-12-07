@@ -22,6 +22,11 @@ import { WorkDetailDrawer } from './components/WorkDetailDrawer.js';
 import { generateProviderInstanceId } from '@git-agent-harness/shared';
 import { useUiStore } from './store/uiStore.js';
 import type { EmbedContext } from './lib/embed.js';
+import { createCommands, type CommandWhen } from './lib/commands.js';
+import { isMacPlatform } from './lib/shortcuts.js';
+import { useShortcuts } from './hooks/useShortcuts.js';
+import { CommandPalette } from './components/CommandPalette.js';
+import { ShortcutsHelpDialog } from './components/ShortcutsHelpDialog.js';
 
 const AgentsPage = lazy(() => import('./pages/AgentsPage.js').then((module) => ({ default: module.AgentsPage })));
 const WorkPage = lazy(() => import('./pages/WorkPage.js').then((module) => ({ default: module.WorkPage })));
@@ -80,6 +85,12 @@ export function App({ standaloneEmbedContext = null }: { /** A standalone link (
   const profileOverride = useUiStore((state) => state.profileOverride);
   const requestAction = useUiStore((state) => state.requestAction);
   const notificationPopups = useUiStore((state) => state.notificationPopups);
+  const shortcutRemaps = useUiStore((state) => state.shortcutRemaps);
+  const shortcutsHelpOpen = useUiStore((state) => state.shortcutsHelpOpen);
+  const setShortcutsHelpOpen = useUiStore((state) => state.setShortcutsHelpOpen);
+  const issueChatCommand = useUiStore((state) => state.issueChatCommand);
+  const chatTurnRunning = useUiStore((state) => state.chatTurnRunning);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const { isConnected, isConnecting, sessions, liveActivity, activityUnreadCount, profile, sendMessage, activityRevision, reconnectSeq, controllerActivity } = useWebSocket();
   useEffect(() => {
     if (!linkedSessionId) return;
@@ -156,6 +167,26 @@ export function App({ standaloneEmbedContext = null }: { /** A standalone link (
     setCurrentPage(expanded ? 'chat' : pageBehindChat);
     setChatDocked(!expanded);
   };
+  // The one command registry (lib/commands.ts) wired to this shell; a single
+  // window keydown listener (hooks/useShortcuts.ts) dispatches it.
+  const ensureChat = () => { if (currentPage !== 'chat' && !chatDocked) navigate('chat'); };
+  const commands = createCommands({
+    togglePalette: () => setPaletteOpen((open) => !open),
+    openShortcutsHelp: () => setShortcutsHelpOpen(true),
+    navigate,
+    ensureChat,
+    toggleChat,
+    issueChatCommand
+  });
+  const isMac = useMemo(() => isMacPlatform(), []);
+  const getWhen = (): CommandWhen => ({
+    paletteOpen,
+    helpOpen: shortcutsHelpOpen,
+    chatOpen: currentPage === 'chat' || chatDocked,
+    composerFocused: document.activeElement instanceof HTMLElement && document.activeElement.closest('.chat-composer') !== null,
+    turnRunning: chatTurnRunning
+  });
+  useShortcuts({ commands, remaps: shortcutRemaps, getWhen, isMac });
   const redispatch = ({ profile, repo, workId, backend }: { profile: string; repo: string; workId: string; backend: Parameters<typeof generateProviderInstanceId>[0] }) => sendMessage({
     type: 'session.start',
     requestId: `redispatch_${Date.now()}`,
@@ -296,6 +327,8 @@ export function App({ standaloneEmbedContext = null }: { /** A standalone link (
         <SessionDetailModal session={selectedSession} onClose={() => setSelectedSession(null)} />
       )}
       {selectedWorkId && workDetail(selectedWorkId, () => setSelectedWorkId(null))}
+      {paletteOpen && <CommandPalette onClose={() => setPaletteOpen(false)} commands={commands} remaps={shortcutRemaps} />}
+      {shortcutsHelpOpen && <ShortcutsHelpDialog onClose={() => setShortcutsHelpOpen(false)} commands={commands} remaps={shortcutRemaps} />}
     </div>
   );
 }

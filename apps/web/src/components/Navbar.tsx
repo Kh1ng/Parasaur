@@ -22,9 +22,9 @@ import { ProjectSwitcher } from './ProjectSwitcher.js';
 import { RepoLinksMenu } from './RepoLinksMenu.js';
 import type { MainPage, Page, SideView } from '../lib/navigationState.js';
 
-type NavItem<Id extends Page> = { id: Id; label: string; icon: typeof LayoutDashboard };
+export type NavItem<Id extends Page> = { id: Id; label: string; icon: typeof LayoutDashboard };
 /** A navbar entry: its own page, plus the pages shown as tabs under it. */
-type NavGroup = NavItem<MainPage> & { tabs?: NavItem<MainPage>[]; /** Show the pages in a dropdown under the navbar entry instead of as tabs above the page. */ menu?: boolean };
+export type NavGroup = NavItem<MainPage> & { tabs?: NavItem<MainPage>[]; /** Show the pages in a dropdown under the navbar entry instead of as tabs above the page. */ menu?: boolean };
 
 type NavbarProps = {
   currentPage: MainPage;
@@ -45,8 +45,9 @@ type NavbarProps = {
 export const FRONTEND_BUILD = `v${__GAH_VERSION__} (${__GAH_COMMIT__})`;
 
 /** The top navbar: each entry fills the main panel. A group opens on its
- * first page and lists the rest as tabs above the page. */
-const mainItems: NavGroup[] = [
+ * first page and lists the rest as tabs above the page. Exported so the
+ * command registry derives page shortcuts from this one list. */
+export const mainItems: NavGroup[] = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'agentpool', label: 'Agents', icon: Users },
   { id: 'work', label: 'Factory', icon: ListChecks },

@@ -1548,6 +1548,29 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   const projectName = currentProfileInfo?.repo?.split('/').pop() ?? profile;
   const liveChatSessions = sessions.filter((session) => session.outcome === 'live');
   const archivedChatSessions = sessions.filter((session) => session.outcome !== 'live');
+  // Global shortcuts forward chat commands through the ui store (the app shell
+  // cannot reach this page's composer, turn, and session list directly).
+  const chatCommand = useUiStore((s) => s.chatCommand);
+  const clearChatCommand = useUiStore((s) => s.clearChatCommand);
+  const setChatTurnRunning = useUiStore((s) => s.setChatTurnRunning);
+  useEffect(() => { setChatTurnRunning(turnBusy); }, [turnBusy, setChatTurnRunning]);
+  useEffect(() => {
+    if (!chatCommand) return;
+    clearChatCommand();
+    if (chatCommand.kind === 'focusComposer') inputRef.current?.focus();
+    else if (chatCommand.kind === 'stopTurn') handleCancel();
+    else if (chatCommand.kind === 'newChat') setNewChatOpen(true);
+    else if (chatCommand.kind === 'nextChat' || chatCommand.kind === 'prevChat') {
+      // Cycle the default conversation through the live sessions.
+      const order: (string | null)[] = [null, ...liveChatSessions.map((session) => session.id)];
+      if (order.length > 1) {
+        const current = Math.max(order.indexOf(sessionId), 0);
+        const delta = chatCommand.kind === 'nextChat' ? 1 : -1;
+        setSessionId(order[(current + delta + order.length) % order.length]);
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chatCommand, clearChatCommand]);
   const closeTools = () => setToolsOpen(false);
   const sessionUsage = useMemo<SessionUsageSummary>(() => summarizeChatUsage(
     turns.filter((turn) => turn.role === 'assistant').map((turn) => turn.usage)
