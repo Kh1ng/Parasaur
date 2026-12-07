@@ -86,6 +86,7 @@ fn is_control_record(mode: &str) -> bool {
             | "external_approval_revoke"
             | "external_approval_expire"
             | "external_approval_deny"
+            | "route_gate_release"
             | "review_hold"
             | "review_hold_release"
     )
@@ -780,10 +781,13 @@ fn ledger_lookup_with_setup_reason(
         // attempts. Granting one releases the work-item human gate that asked
         // for approval; neither grant nor revoke consumes retry budget.
         if is_control_record(&e.mode) {
-            if e.mode != "paid_route_approval_revoke"
-                && e.mode != "review_hold"
-                && e.mode != "review_hold_release"
-            {
+            if !matches!(
+                e.mode.as_str(),
+                "paid_route_approval_revoke"
+                    | "review_hold"
+                    | "review_hold_release"
+                    | "route_gate_release"
+            ) {
                 last_failure_class = Some(
                     crate::ledger::FailureClass::AgentNoProgress
                         .as_str()
@@ -792,12 +796,9 @@ fn ledger_lookup_with_setup_reason(
             }
             continue;
         }
-        // A sibling worker already owns the only configured backend/model
-        // slot, or another loop holds the issue. The dispatch reached no
-        // backend and consumed no execution attempt, so keep it auditable in
-        // the ledger without poisoning ticket attempt counts or
-        // retry/stuck-loop policy.
-        if crate::ledger::gates::launched_no_backend(e) {
+        // Capacity deferrals and route gates before backend start consume no
+        // execution attempt. Gate state is projected independently below.
+        if crate::ledger::gates::refused_before_start(e) {
             continue;
         }
         setup_attempts.push(e);
