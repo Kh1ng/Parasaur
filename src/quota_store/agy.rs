@@ -179,6 +179,29 @@ mod tests {
     }
 
     #[test]
+    fn scheduled_refresh_inherits_the_injected_clock() {
+        let now = OffsetDateTime::parse("2030-01-01T00:00:00Z", &Rfc3339).unwrap();
+        let _clock = crate::clock::set_for_test(now);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("quota.jsonl");
+        let (sent, received) = std::sync::mpsc::channel();
+        super::super::maybe_refresh_backend_instance(
+            &path,
+            "agy-thread-clock-test",
+            None,
+            now,
+            move || {
+                sent.send(crate::clock::now_utc()).unwrap();
+                Ok(None)
+            },
+        )
+        .expect("refresh is due")
+        .join()
+        .unwrap();
+        assert_eq!(received.recv().unwrap(), now);
+    }
+
+    #[test]
     fn agy_probe_is_not_overdue_until_the_refresh_interval_passes() {
         let now = OffsetDateTime::parse("2030-01-01T00:00:00Z", &Rfc3339).unwrap();
         let _clock = crate::clock::set_for_test(now);

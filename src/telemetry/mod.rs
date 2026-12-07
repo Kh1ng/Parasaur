@@ -227,7 +227,7 @@ pub fn generate_telemetry_report(
     if filtered_entries.is_empty() {
         return Ok(TelemetryReport {
             report_type: "aggregated".to_string(),
-            generated_at: time::OffsetDateTime::now_utc()
+            generated_at: crate::clock::now_utc()
                 .format(&time::format_description::well_known::Rfc3339)
                 .unwrap_or_else(|_| "unknown".to_string()),
             time_range: None,
@@ -264,7 +264,7 @@ pub fn generate_telemetry_report(
 
     Ok(TelemetryReport {
         report_type: "aggregated".to_string(),
-        generated_at: time::OffsetDateTime::now_utc()
+        generated_at: crate::clock::now_utc()
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap_or_else(|_| "unknown".to_string()),
         time_range: build_time_range(&params),

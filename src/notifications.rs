@@ -526,7 +526,7 @@ fn wake_manager_session_with<F>(
     if let Err(err) = std::fs::create_dir_all(log_dir) {
         eprintln!("[gah] manager_wake: failed to create log dir (swallowed): {err:#}");
     }
-    let ts = time::OffsetDateTime::now_utc().unix_timestamp();
+    let ts = crate::clock::now_utc().unix_timestamp();
     let log_path = log_dir.join(format!(
         "{ts}-{}-{}.log",
         std::process::id(),
@@ -634,9 +634,7 @@ fn activity_body(profile: &Profile, event: &NotifyEvent<'_>) -> (String, String)
     let occurred_at = match event {
         NotifyEvent::DispatchFailed { timestamp, .. }
         | NotifyEvent::DispatchFailureResolved { timestamp, .. } => (*timestamp).to_string(),
-        _ => OffsetDateTime::now_utc()
-            .format(&Rfc3339)
-            .unwrap_or_default(),
+        _ => crate::clock::now_utc().format(&Rfc3339).unwrap_or_default(),
     };
     let body = json!({
         "id": format!("rust:{}", &digest[..24]),
@@ -790,9 +788,7 @@ fn terminal_failure_dedupe_window() -> time::Duration {
 }
 
 fn terminal_failure_timestamp_now() -> String {
-    OffsetDateTime::now_utc()
-        .format(&Rfc3339)
-        .unwrap_or_default()
+    crate::clock::now_utc().format(&Rfc3339).unwrap_or_default()
 }
 
 fn parse_terminal_failure_timestamp(raw: &str) -> Option<OffsetDateTime> {

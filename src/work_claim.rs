@@ -660,7 +660,7 @@ pub fn handle_claims_list(profile: Option<&str>, json: bool) -> Result<()> {
                         claim.work_id,
                         claim.pid,
                         claim.hostname,
-                        Utc::now()
+                        crate::clock::now_chrono()
                             .signed_duration_since(claim.claimed_at)
                             .num_seconds(),
                         status
@@ -709,7 +709,7 @@ pub fn handle_claims_list(profile: Option<&str>, json: bool) -> Result<()> {
                         claim.work_id,
                         claim.pid,
                         claim.hostname,
-                        Utc::now()
+                        crate::clock::now_chrono()
                             .signed_duration_since(claim.claimed_at)
                             .num_seconds(),
                         status
