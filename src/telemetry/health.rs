@@ -186,9 +186,9 @@ fn parse_rfc3339(value: &str) -> Option<OffsetDateTime> {
 }
 
 fn now_rfc3339() -> String {
-    OffsetDateTime::now_utc()
+    crate::clock::now_utc()
         .format(&Rfc3339)
-        .unwrap_or_else(|_| OffsetDateTime::now_utc().unix_timestamp().to_string())
+        .unwrap_or_else(|_| crate::clock::now_utc().unix_timestamp().to_string())
 }
 
 fn state_path(repo_path: &Path) -> PathBuf {
@@ -349,7 +349,7 @@ impl Default for ExportHealthView {
 impl From<&ExportHealthState> for ExportHealthView {
     fn from(state: &ExportHealthState) -> Self {
         Self {
-            status: state.status(OffsetDateTime::now_utc()).as_str(),
+            status: state.status(crate::clock::now_utc()).as_str(),
             schema_version: state.schema_version,
             last_attempt_at: state.last_attempt_at.clone(),
             last_success_at: state.last_success_at.clone(),

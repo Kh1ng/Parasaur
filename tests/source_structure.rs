@@ -259,6 +259,126 @@ fn is_excluded(path: &Path) -> bool {
     false
 }
 
+fn direct_host_clock_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"\b(?:std::time::)?SystemTime\s*::\s*now\s*\(|\b(?:chrono::)?(?:Utc|Local)\s*::\s*now\s*\(|\b(?:time::)?OffsetDateTime\s*::\s*now_utc\s*\(",
+        )
+        .unwrap()
+    })
+}
+
+fn test_only_lines(source: &str) -> BTreeSet<usize> {
+    let lines = uncommented_rust_lines(source);
+    let cfg_test = Regex::new(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]").unwrap();
+    let mut test_lines = BTreeSet::new();
+
+    for (index, line) in lines.iter().enumerate() {
+        if !cfg_test.is_match(line) {
+            continue;
+        }
+
+        let mut depth = 0isize;
+        let mut started = false;
+        for (body_index, body_line) in lines.iter().enumerate().skip(index + 1) {
+            for character in body_line.chars() {
+                match character {
+                    '{' => {
+                        depth += 1;
+                        started = true;
+                    }
+                    '}' if started => depth -= 1,
+                    _ => {}
+                }
+            }
+            if started && depth == 0 {
+                test_lines.extend(index..=body_index);
+                break;
+            }
+            if !started && body_line.contains(';') {
+                break;
+            }
+        }
+    }
+
+    test_lines
+}
+
+fn unannotated_host_clock_reads(source: &str) -> Vec<usize> {
+    let lines = uncommented_rust_lines(source);
+    let raw_lines = source.lines().collect::<Vec<_>>();
+    let test_lines = test_only_lines(source);
+    let mut violations = Vec::new();
+
+    for (index, line) in lines.iter().enumerate() {
+        if test_lines.contains(&index) || !direct_host_clock_re().is_match(line) {
+            continue;
+        }
+        let annotated = [index.checked_sub(1), Some(index)]
+            .into_iter()
+            .flatten()
+            .any(|line_index| raw_lines[line_index].contains("// host-clock:"));
+        if !annotated {
+            violations.push(index + 1);
+        }
+    }
+
+    violations
+}
+
+#[test]
+fn production_wall_clock_reads_require_host_clock_reasons() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut violations = Vec::new();
+
+    for path in tracked_rust_files(&repo_root)
+        .into_iter()
+        .filter(|path| path.starts_with("src/"))
+        .filter(|path| {
+            let file = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            !path.components().any(|part| part.as_os_str() == "tests")
+                && file != "tests.rs"
+                && !file.ends_with("_tests.rs")
+                && file != "tests_disabled.rs"
+        })
+    {
+        let source_path = repo_root.join(&path);
+        let source = fs::read_to_string(&source_path)
+            .unwrap_or_else(|err| panic!("failed to read {}: {err}", source_path.display()));
+        violations.extend(
+            unannotated_host_clock_reads(&source)
+                .into_iter()
+                .map(|line| format!("{}:{line}", path.display())),
+        );
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Production wall-clock reads require a preceding `// host-clock:` reason:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn host_clock_guard_detects_unannotated_reads_but_ignores_test_fixtures() {
+    assert_eq!(
+        unannotated_host_clock_reads("fn production() { SystemTime::now(); }"),
+        [1]
+    );
+    assert!(unannotated_host_clock_reads(
+        "// host-clock: external expiry\nOffsetDateTime::now_utc();"
+    )
+    .is_empty());
+    assert!(unannotated_host_clock_reads(
+        "#[cfg(test)]\nmod tests {\n    fn fixture() { Utc::now(); }\n}"
+    )
+    .is_empty());
+}
+
 fn count_lines(path: &Path) -> usize {
     let source = fs::read_to_string(path)
         .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));

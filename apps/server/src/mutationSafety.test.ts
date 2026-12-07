@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { open, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import express from 'express';
@@ -151,6 +152,96 @@ test('production mutation routes require keys before invoking CLI actions', asyn
     });
   } finally {
     if (saved === undefined) delete process.env.PARASAUR_MUTATION_STORE_PATH; else process.env.PARASAUR_MUTATION_STORE_PATH = saved;
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('a duplicate that arrives while the first receipt is being written is refused with 409, never a storage error', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'gah-mutations-race-'));
+  const app = express();
+  app.use(express.json(), rateLimit({ windowMs: 60_000, limit: 200, validate: false }), authMiddleware);
+  let calls = 0;
+  app.post('/hold', mutationSafety('node', directory)('hold.set'), (_req, res) => { calls++; res.json({ ok: true }); });
+  const server = http.createServer(app);
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/hold`;
+  const post = () => fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'racing-request-0001' }, body: '{}' });
+  // Hold the first receipt write, where a stop would leave an empty receipt that blocks its key.
+  const probe = await open(join(directory, 'probe'), 'w');
+  const handle = Object.getPrototypeOf(probe) as FileHandle; await probe.close(); rmSync(join(directory, 'probe'));
+  const write = handle.writeFile; let writes = 0; let release!: () => void; let reached!: () => void;
+  const released = new Promise<void>(resolve => { release = resolve; }); const held = new Promise<void>(resolve => { reached = resolve; });
+  t.mock.method(handle, 'writeFile', async function (this: FileHandle, ...args: Parameters<FileHandle['writeFile']>) {
+    if (writes++ === 0) { reached(); await released; }
+    return write.apply(this, args);
+  });
+  try {
+    const first = post();
+    await held;
+    assert.deepEqual(readdirSync(directory).filter(name => /^[a-f0-9]{64}\.json$/.test(name)).map(name => readFileSync(join(directory, name), 'utf8')).filter(text => !text), [],
+      'no receipt is visible before it is complete');
+    const duplicate = await post();
+    release();
+    assert.deepEqual([duplicate.status, (await first).status].sort(), [200, 409]);
+    assert.equal(calls, 1);
+  } finally {
+    release(); t.mock.restoreAll();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('a receipt records how far its action got, and a stopped reservation is never taken over', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'gah-mutations-state-'));
+  const app = express();
+  app.use(express.json(), rateLimit({ windowMs: 60_000, limit: 200, validate: false }), authMiddleware);
+  let calls = 0; const during: string[] = [];
+  app.post('/hold', mutationSafety('node', directory)('hold.set'), (_req, res) => {
+    calls++;
+    // Before the action runs, the receipt already says it may have run.
+    during.push(JSON.parse(readFileSync(join(directory, `${res.getHeader('X-GAH-Operation-Id')}.json`), 'utf8')).state);
+    res.json({ ok: true });
+  });
+  const server = http.createServer(app);
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/hold`;
+  const post = (key: string) => fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key }, body: '{}' });
+  const receipts = () => readdirSync(directory).filter(name => /^[a-f0-9]{64}\.json$/.test(name));
+  try {
+    assert.equal((await post('completed-request-0001')).status, 200);
+    const [name] = receipts();
+    assert.equal(JSON.parse(readFileSync(join(directory, name), 'utf8')).state, 'completed');
+    // A process stopped after reserving the key, before the action ran: the key is never taken over.
+    writeFileSync(join(directory, name), JSON.stringify({ ...JSON.parse(readFileSync(join(directory, name), 'utf8')), state: 'reserved' }));
+    const reserved = await post('completed-request-0001');
+    assert.equal(reserved.status, 409);
+    assert.equal((await reserved.json() as { state?: string }).state, 'reserved');
+    assert.equal(calls, 1, 'a reserved key never runs its action');
+    assert.equal(JSON.parse(readFileSync(join(directory, name), 'utf8')).state, 'reserved');
+    assert.equal((await post('completed-request-0002')).status, 200, 'a new key runs');
+    assert.equal(calls, 2);
+    assert.deepEqual(during, ['started', 'started']);
+    // A process stopped after starting the action: its outcome is unknown, so it never reruns.
+    writeFileSync(join(directory, name), JSON.stringify({ ...JSON.parse(readFileSync(join(directory, name), 'utf8')), state: 'started' }));
+    const started = await post('completed-request-0001');
+    assert.equal(started.status, 409);
+    assert.equal((await started.json() as { state?: string }).state, 'started');
+    assert.equal(calls, 2);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('temporary receipt files left by a stop are removed at startup once they are old', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'gah-mutations-sweep-'));
+  try {
+    const old = join(directory, `${'a'.repeat(64)}.json.123.abcdef.tmp`); const fresh = join(directory, `${'b'.repeat(64)}.json.124.abcdef.tmp`);
+    writeFileSync(old, '{"partial":'); writeFileSync(fresh, '{"live":');
+    const hourAgo = new Date(Date.now() - 2 * 60 * 60 * 1000); utimesSync(old, hourAgo, hourAgo);
+    mutationSafety('node', directory);
+    assert.deepEqual(readdirSync(directory), [`${'b'.repeat(64)}.json.124.abcdef.tmp`], 'a live writer keeps its file');
+  } finally {
     rmSync(directory, { recursive: true, force: true });
   }
 });
