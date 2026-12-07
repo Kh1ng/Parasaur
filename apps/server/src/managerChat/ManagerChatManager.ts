@@ -64,7 +64,8 @@ import { restoreProfileSelections } from './profileSelections.js';
 import { reportChatTurn } from '../authHealth.js';
 import { resolveChatProject } from '../projectCatalog.js';
 import { createWorkspace, getSession, sessionBranchName, storeSession } from './chatSessions.js';
-import type { ManagerAdapter } from './registry.js';
+import type { ManagerAdapter, ManagerAttachment } from './registry.js';
+import { resolveChatAttachments, validateAttachmentBatch } from './chatAttachments.js';
 import { chatTitleInput, helperFallback, recordHelperUsage, runHelperTask, type HelperTaskResult } from './helperTasks.js';
 
 // Serializes turns per profile -- without this, two concurrent messages for
@@ -688,6 +689,9 @@ export interface RunTurnContext {
   reasoningEffort?: string | null;
   route?: ChatRoute;
   sessionId?: string;
+  /** Files attached to this turn, resolved from the session's attachment
+   * store (see chatAttachments.ts). Absent = a text-only turn. */
+  attachments?: ManagerAttachment[];
 }
 
 export async function runTurn(
@@ -795,6 +799,7 @@ export async function runTurn(
           model,
           reasoningEffort,
           onToolCall,
+          ...(context.attachments && context.attachments.length > 0 ? { attachments: context.attachments } : {}),
           requestPermission: (request) => new Promise<string>((resolve, reject) => {
             // One live permission at a time per turn: the backend blocks
             // until the human answers, the turn is cancelled, or the
@@ -1021,7 +1026,10 @@ export function sendManagerChatMessage(
   sessionId?: string,
   backendOverride?: string,
   nodeId?: string,
-  hooks: ManagerChatTurnHooks = {}
+  hooks: ManagerChatTurnHooks = {},
+  /** Ids of attachments (chatAttachments.ts) uploaded for this message.
+   * Resolved against the session's store; a missing id fails the send. */
+  attachments?: string[]
 ): Promise<ManagerChatTurnResult> {
   const recordWorkspaceMove = (from: string, to: string, reason: string) => {
     const opts = { ...logOptions, sessionId };
@@ -1079,6 +1087,12 @@ export function sendManagerChatMessage(
       const pinned = backendOverride ? undefined : quotaRouteForProfile(profile);
       const backend = backendOverride ?? pinned?.backend ?? backendForProfile(profile);
       const route = await chatRoute(profile, nodeId, backend);
+      // Attachments are stored on this node; a chat that runs its turns
+      // on a worker cannot receive them. Fail the send clearly rather
+      // than dropping the files.
+      if (route.remote && attachments && attachments.length > 0) {
+        throw new Error('Attachments are not available for chats that run on another node.');
+      }
       if (!pinned && (modelOverrideForProfile(profile, backend) || reasoningEffortOverrideForProfile(profile, backend))) {
         await restoreProfileSelections(profile, backend, route.remote?.adapter(backend) ?? resolveAdapter(backend), route.remote?.selectionScope, false);
       }
@@ -1091,6 +1105,9 @@ export function sendManagerChatMessage(
       session = updateSession(profile, sessionId, { backend: original.backend, backendInstance: original.backendInstance, model: original.model, reasoningEffort: original.reasoningEffort, quotaHandoff: null }, chatSessionStoreOptions);
     }
     const route = await chatRoute(profile, nodeId ?? session.nodeId, session.backend);
+    if (route.remote && attachments && attachments.length > 0) {
+      throw new Error('Attachments are not available for chats that run on another node.');
+    }
     if (!session.title && !message.trim().startsWith('/')) {
       const fallbackTitle = chatTitleFromText(message);
       if (fallbackTitle) {
@@ -1137,7 +1154,19 @@ export function sendManagerChatMessage(
     if (activeProfiles.has(key)) throw new Error('This conversation workspace is busy. Wait for its operation to finish.');
     activeProfiles.add(key);
     try {
+    // Attachment guards run before any session work so both produce a
+    // clear, user-visible error instead of a silent drop.
+    if (message.trim().startsWith('/') && attachments && attachments.length > 0) {
+      throw new Error('Slash commands cannot carry attachments. Send the files in a plain message.');
+    }
+    if (!message.trim() && (!attachments || attachments.length === 0)) {
+      throw new Error('Message is empty.');
+    }
     const sessionContext = await prepareSession();
+    const turnAttachments = attachments && attachments.length > 0
+      ? resolveChatAttachments(profile, sessionId ?? 'default', attachments, chatSessionStoreOptions)
+      : [];
+    if (turnAttachments.length > 0) validateAttachmentBatch(turnAttachments);
     const existing = loadLog(profile, sessionOpts);
     const history = deriveModelHistory(existing);
     const turnNo = existing.reduce((highest, event) => Math.max(highest, event.turn), 0) + 1;
@@ -1173,7 +1202,16 @@ export function sendManagerChatMessage(
     appendEvents(profile, [
       ...(compaction ? [{ type: 'compaction/start' as const, seq: ++active.seq, turn: turnNo, timestamp: now }] : []),
       { type: 'turn/start', seq: ++active.seq, turn: turnNo, timestamp: now },
-      { type: 'user/message', seq: ++active.seq, turn: turnNo, text: message, source: 'prompt', timestamp: now }
+      {
+        type: 'user/message', seq: ++active.seq, turn: turnNo, text: message, source: 'prompt', timestamp: now,
+        // The log carries the descriptors (never the node-local storage
+        // path) so transcript replay shows the attachments again anywhere.
+        ...(turnAttachments.length > 0 ? {
+          attachments: turnAttachments.map((attachment) => ({
+            id: attachment.id, name: attachment.name, mimeType: attachment.mimeType, size: attachment.size, kind: attachment.kind
+          }))
+        } : {})
+      }
     ], sessionOpts);
     updatedPublisher?.({
       type: 'manager.chat.updated',
@@ -1355,7 +1393,7 @@ export function sendManagerChatMessage(
           detectPreview(text);
         },
         active,
-        { key, sessionId, backend: sessionContext.backend, backendInstance: sessionContext.backendInstance, cwd: sessionContext.cwd, worktree: sessionContext.worktree, model: sessionContext.model, reasoningEffort: sessionContext.reasoningEffort, route: sessionContext.route },
+        { key, sessionId, backend: sessionContext.backend, backendInstance: sessionContext.backendInstance, cwd: sessionContext.cwd, worktree: sessionContext.worktree, model: sessionContext.model, reasoningEffort: sessionContext.reasoningEffort, route: sessionContext.route, ...(turnAttachments.length > 0 ? { attachments: turnAttachments } : {}) },
         onToolCall
       );
       // A cancel is a barrier for the queue: once we've sent session/cancel

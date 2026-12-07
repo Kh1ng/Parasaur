@@ -23,6 +23,7 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import type { ChatProfileStorage, ChatSessionSummary, ProfileSummary } from '@git-agent-harness/contracts';
 import { appendEvents, readLog } from './sessionLog.js';
+import { removeChatAttachments } from './chatAttachments.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -406,6 +407,10 @@ export async function archiveSession(
     }
     await git(profileInfo.local_path, 'worktree', 'remove', '--force', session.worktreePath);
   }
+  // Reclaim removes the session's stored attachments with its workspace:
+  // the descriptors survive in the event log (the transcript still shows
+  // the chips), but the uploaded bytes are prompt input, not archive.
+  removeChatAttachments(profile, sessionId, opts);
 
   const completedAt = settlement?.at ?? Date.now();
   session.archivedAt = completedAt;

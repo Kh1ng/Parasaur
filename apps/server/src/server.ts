@@ -164,6 +164,7 @@ import {
   skillBindingSummary
 } from './skillBank.js';
 import { readLog as readManagerChatLog } from './managerChat/sessionLog.js';
+import { createChatAttachmentRouter } from './managerChat/chatAttachmentRoutes.js';
 import {
   getPendingCommits,
   readAdminUpdateState,
@@ -2378,6 +2379,19 @@ export function createServer(
     try { res.json({ accounts: await chatAccounts(profile, backend, nodeId) }); }
     catch { res.status(502).json({ error: 'chat_accounts_unavailable', message: 'Cannot read accounts on this execution node. Check its connection and Parasaur version, then retry.' }); }
   });
+
+  // Chat attachment uploads (manager chat): one file per request, raw
+  // octet-stream body (see chatAttachmentRoutes.ts). File writes by
+  // design, but bursty -- a drag-and-drop uploads each file -- so the
+  // bucket is roomier than the process-starting routes above.
+  app.use('/api/manager-chat/attachments', rateLimit({
+    windowMs: 60_000,
+    limit: 120,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'rate_limited', message: 'Too many attachment uploads. Retry in a minute.' }
+  }));
+  app.use('/api/manager-chat/attachments', createChatAttachmentRouter({ defaultProfile }));
 
   // WP2 chat sessions: a session is one conversation bound to one worktree.
   // List/create/archive are plain REST (the UI's session rail); turns

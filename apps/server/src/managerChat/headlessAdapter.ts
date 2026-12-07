@@ -32,7 +32,7 @@ import { promisify } from 'node:util';
 import type { ChatTranscriptTurn, ChatUsage } from '@git-agent-harness/contracts';
 import { runConfigShowProfile, runVibeModelSummary, runVibeSetModel } from '../gahCli.js';
 import { boundedUpstreamFetch } from '../cliRouter.js';
-import type { ManagerConversation, ManagerAdapter, ManagerCommandInfo, ManagerModelInfo, ManagerReasoningEffortInfo } from './registry.js';
+import type { ManagerConversation, ManagerAdapter, ManagerAttachment, ManagerCommandInfo, ManagerModelInfo, ManagerReasoningEffortInfo } from './registry.js';
 import { isInsideWorkingDirectory } from './permissionPolicy.js';
 import { createAgyModelOptions } from './agyModels.js';
 import { agentChildEnv } from './childEnv.js';
@@ -137,6 +137,25 @@ function replayPrompt(message: string, history: ChatTranscriptTurn[]): string {
   if (history.length === 0) return message;
   const lines = history.map((turn) => `${turn.role}: ${turn.text}`);
   return `${lines.join('\n')}\n\nuser: ${message}`;
+}
+
+/**
+ * A one-shot stdin prompt has no content-block channel, so a headless
+ * backend receives each attachment as the stored file's absolute path in
+ * the prompt text -- the backend's own file tools read it from there. An
+ * attachment of unknown kind fails the turn with an actionable error
+ * instead of being silently dropped.
+ */
+export function headlessAttachmentNote(label: string, prompt: string, attachments: ManagerAttachment[]): string {
+  for (const attachment of attachments) {
+    if (attachment.kind !== 'image' && attachment.kind !== 'file') {
+      throw new Error(`${label} cannot deliver "${attachment.name}": unknown attachment kind.`);
+    }
+  }
+  const lines = attachments.map((attachment) =>
+    `- ${attachment.name}${attachment.kind === 'image' ? ' (image file)' : ''}: ${attachment.path}`);
+  const note = `Attached files (stored on this machine; read them at these paths):\n${lines.join('\n')}`;
+  return prompt.length > 0 ? `${prompt}\n\n${note}` : note;
 }
 
 /** The continuation prompt after servicing a decoded tool request (#1041):
@@ -317,7 +336,12 @@ export function createHeadlessBackend(spec: HeadlessBackendSpec, options: {
         // A headless process has no memory: every turn replays the full
         // conversation. (historyDelta-style catch-up is meaningless here, but
         // keeping knownHistory lets future stream-json modes upgrade in place.)
-        let prompt = replayPrompt(input.prompt, input.history);
+        // Attachments join the current prompt only: the replayed history's
+        // user text stays raw, matching what deriveModelHistory reproduces.
+        const basePrompt = input.attachments && input.attachments.length > 0
+          ? headlessAttachmentNote(spec.displayName, input.prompt, input.attachments)
+          : input.prompt;
+        let prompt = replayPrompt(basePrompt, input.history);
         let reply = await invoke(prompt);
 
         // #1041: a print-mode backend whose model emits a tool call the CLI
@@ -386,7 +410,7 @@ export function createHeadlessBackend(spec: HeadlessBackendSpec, options: {
               { role: 'assistant', text: request.raw, timestamp: Date.now() },
               { role: 'tool', text: output, timestamp: Date.now() }
             );
-            prompt = continuationPrompt(input.prompt, input.history, toolExchange);
+            prompt = continuationPrompt(basePrompt, input.history, toolExchange);
             reply = await invoke(prompt);
           }
         }

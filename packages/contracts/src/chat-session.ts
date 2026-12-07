@@ -60,6 +60,26 @@ export interface ChatTurnEnd {
 
 export type ChatUserMessageSource = 'prompt' | 'inject' | 'steer';
 
+/**
+ * One file attached to a chat message. The bytes live in the chat session's
+ * own storage on the node that runs the chat (see the server's
+ * chatAttachments.ts); the descriptor travels with the message so every
+ * surface (transcript, history reload, replay) can show the attachment
+ * again. `kind` decides how the serving backend receives it: ACP backends
+ * get images as image content blocks and other files as resource links;
+ * headless backends get the stored path referenced in the prompt.
+ */
+export interface ChatAttachment {
+  /** Server-assigned id, unique within the session's attachment store. */
+  id: string;
+  /** Original file name (validated: no path components, no control chars). */
+  name: string;
+  mimeType: string | null;
+  /** Stored size in bytes. */
+  size: number;
+  kind: 'image' | 'file';
+}
+
 /** A user-role message: a turn prompt, injected context, or mid-turn steer. */
 export interface ChatUserMessage {
   type: 'user/message';
@@ -68,6 +88,9 @@ export interface ChatUserMessage {
   text: string;
   source: ChatUserMessageSource;
   timestamp: number;
+  /** Files attached to this prompt (absent = none). Only meaningful on
+   * source: 'prompt' events; carried into the folded transcript. */
+  attachments?: ChatAttachment[];
   /** #961: provenance for injected context -- the policy and budget in force
    * when this context was injected, plus whether the budget truncated it.
    * Only present on source: 'inject' events. */
@@ -297,6 +320,9 @@ export interface ChatTranscriptTurn {
     locations: string[];
     summary: string | null;
   };
+  /** Present on user turns: the files attached to this prompt, so the
+   * transcript reload and replay show them again. */
+  attachments?: ChatAttachment[];
 }
 
 /** The folded view the chat UI renders from the log. */

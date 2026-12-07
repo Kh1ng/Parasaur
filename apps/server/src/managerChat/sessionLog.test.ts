@@ -420,3 +420,34 @@ test('malformed lines are skipped, not fatal', () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('prompt attachments survive the log and fold back into the user turn', () => {
+  const dir = tempStateDir();
+  try {
+    const attachments = [
+      { id: 'att-1', name: 'shot.png', mimeType: 'image/png', size: 3, kind: 'image' as const },
+      { id: 'att-2', name: 'data.csv', mimeType: 'text/csv', size: 8, kind: 'file' as const }
+    ];
+    appendEvents('gah', [
+      turnStart(1, 1),
+      { type: 'user/message', seq: 2, turn: 1, text: 'see these', source: 'prompt', timestamp: 2001, attachments },
+      assistantMsg(1, 3, 'reviewed both'),
+      turnEnd(1, 4)
+    ], { stateDir: dir });
+
+    // The JSONL round trip keeps the descriptors lossless.
+    const reread = readLog('gah', { stateDir: dir }).find((event) => event.type === 'user/message');
+    assert.deepEqual(reread?.type === 'user/message' ? reread.attachments : null, attachments);
+
+    // The fold shows them again on the rendered user turn...
+    const view = foldSession('gah', { stateDir: dir });
+    assert.deepEqual(view.turns[0].attachments, attachments);
+    // ...while model history keeps the prompt text only (the serving
+    // backend delivers attachments natively on the turn that carried them).
+    const history = deriveModelHistory(readLog('gah', { stateDir: dir }));
+    assert.equal(history[0].text, 'see these');
+    assert.equal(history[0].attachments, undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

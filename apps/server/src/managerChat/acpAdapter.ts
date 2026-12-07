@@ -13,10 +13,12 @@
  * connection lifecycle, parameterized only by which process to spawn.
  */
 
-import type { ManagerConversation } from './registry.js';
+import type { ManagerConversation, ManagerAttachment } from './registry.js';
 import { spawn, type ChildProcessByStdio } from 'child_process';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { readFileSync } from 'node:fs';
 import { Writable, Readable } from 'node:stream';
 import * as acp from '@agentclientprotocol/sdk';
 import type { Writable as NodeWritable, Readable as NodeReadable } from 'node:stream';
@@ -279,6 +281,43 @@ export function resumePrompt(prompt: string, history: ChatTranscriptTurn[]): str
   if (history.length === 0) return prompt;
   const transcript = history.map((turn) => `${turn.role}: ${turn.text}`).join('\n');
   return `Resume this conversation and answer only the final user message.\n\n${transcript}\n\nuser: ${prompt}`;
+}
+
+/**
+ * ACP's native form for attachments: images become image content blocks
+ * (base64 payload), every other file becomes a resource_link naming its
+ * stored path -- the baseline blocks every ACP agent must support in a
+ * prompt. Never silently drops: an attachment whose kind is neither image
+ * nor file fails the turn with an actionable error instead.
+ */
+export function acpAttachmentBlocks(
+  label: string,
+  prompt: string,
+  attachments: ManagerAttachment[],
+  readFile: (path: string) => Buffer = (attachmentPath) => readFileSync(attachmentPath)
+): acp.ContentBlock[] {
+  const blocks: acp.ContentBlock[] = [{ type: 'text', text: prompt }];
+  for (const attachment of attachments) {
+    if (attachment.kind !== 'image' && attachment.kind !== 'file') {
+      throw new Error(`${label} cannot deliver "${attachment.name}": unknown attachment kind.`);
+    }
+    if (attachment.kind === 'image') {
+      blocks.push({
+        type: 'image',
+        data: readFile(attachment.path).toString('base64'),
+        mimeType: attachment.mimeType ?? 'application/octet-stream'
+      });
+    } else {
+      blocks.push({
+        type: 'resource_link',
+        uri: pathToFileURL(attachment.path).href,
+        name: attachment.name,
+        mimeType: attachment.mimeType ?? null,
+        size: attachment.size
+      });
+    }
+  }
+  return blocks;
 }
 
 export function historyDelta(
@@ -660,6 +699,9 @@ export function createAcpBackend(
        * Applied like model: only when the backend advertises the
        * thought_level control and the value differs from current. */
       reasoningEffort?: string | null;
+      /** Files attached to this turn (never alongside a slash command):
+       * delivered as ACP image/resource_link content blocks. */
+      attachments?: ManagerAttachment[];
     }
   ): Promise<{ reply: string; model: string | null; usage: ChatUsage | null }> {
     const { key: gahProfile } = conversation;
@@ -695,6 +737,11 @@ export function createAcpBackend(
     state.client.onToolCall = input.onToolCall;
     state.client.permissionRequest = input.requestPermission;
     const prompt = slashCommand ? input.prompt : resumePrompt(input.prompt, missingHistory);
+    // Attachments ride the current prompt as ACP content blocks; slash
+    // commands never carry any (the manager rejects that combination).
+    const promptBlocks = !slashCommand && input.attachments && input.attachments.length > 0
+      ? acpAttachmentBlocks(label, prompt, input.attachments)
+      : ([{ type: 'text', text: prompt }] as acp.ContentBlock[]);
     state.client.onReplyChunk = input.onChunk;
     state.client.onToolResult = input.onToolResult;
     state.client.usageUpdate = null;
@@ -703,7 +750,7 @@ export function createAcpBackend(
     let result;
     const activePrompt = state.connection.prompt({
       sessionId: state.sessionId,
-      prompt: [{ type: 'text', text: prompt }]
+      prompt: promptBlocks
     });
     state.activePrompt = activePrompt;
     try {

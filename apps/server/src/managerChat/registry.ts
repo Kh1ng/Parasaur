@@ -21,7 +21,7 @@ import {
   type SpawnSpec
 } from './acpAdapter.js';
 import { createHeadlessBackend, vibeBackendSpec, agyBackendSpec, openhandsBackendSpec } from './headlessAdapter.js';
-import type { ChatTranscriptTurn, ChatUsage } from '@git-agent-harness/contracts';
+import type { ChatAttachment, ChatTranscriptTurn, ChatUsage } from '@git-agent-harness/contracts';
 import type { PermissionAsk } from './permissionPolicy.js';
 import { runBackendInstanceRuntime } from '../gahCli.js';
 import { bindOpenCodeModels, instanceAcpSpawn, instanceHeadlessSpec } from './instanceLaunch.js';
@@ -31,6 +31,12 @@ import { createCliRouterModelRefresher } from '../cliRouter.js';
 import { workspaceEnvironment } from './workspaceEnvironment.js';
 
 export type { ManagerCommandInfo, ManagerModelInfo, ManagerReasoningEffortInfo };
+
+/** One attachment a turn carries, with its stored bytes addressable on the
+ * node running the adapter. ACP backends receive images as image content
+ * blocks and other files as resource links; headless backends receive the
+ * path referenced in the prompt (see each adapter). */
+export type ManagerAttachment = ChatAttachment & { path: string };
 
 export interface ManagerBackendInfo {
   id: string;
@@ -60,6 +66,10 @@ export interface ManagerAdapter extends ManagerBackendInfo {
       /** Per-session reasoning effort (WP2 sessions); backends without the
        * control ignore it rather than failing the turn. */
       reasoningEffort?: string | null;
+      /** Files attached to this turn, with their stored paths on this
+       * node. Absent = a text-only turn (the only form older call sites
+       * produce). Never carries a slash command. */
+      attachments?: ManagerAttachment[];
       /** Structured tool-call stream (slice 3). */
       onToolCall?: (tool: {
         toolCallId: string;

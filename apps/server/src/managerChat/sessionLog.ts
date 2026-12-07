@@ -344,7 +344,12 @@ export function foldSession(
         break;
       case 'user/message':
         if (e.source === 'prompt' || e.source === 'steer') {
-          turns.push({ role: 'user', text: e.text, timestamp: e.timestamp });
+          turns.push({
+            role: 'user',
+            text: e.text,
+            timestamp: e.timestamp,
+            ...(e.attachments && e.attachments.length > 0 ? { attachments: e.attachments } : {})
+          });
         }
         break;
       case 'assistant/chunk':
