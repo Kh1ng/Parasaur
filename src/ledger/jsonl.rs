@@ -322,7 +322,15 @@ pub fn append_external_approval(
     let path = cfg.defaults.ledger_path();
     {
         let _lock = locking::exclusive(&path)?;
-        let entries = read_entries_unlocked(&path)?;
+        // Validation reads only approval records; every row is still parsed
+        // under this lock, but the rest of history is not retained (#1681).
+        let mut entries = Vec::new();
+        visit_entries_unlocked(&path, |row| {
+            if row.external_approval.is_some() {
+                entries.push(row);
+            }
+            Ok(())
+        })?;
         super::approvals::prepare_external_approval(&entries, &mut entry)?;
         append_locked(&path, &entry)?;
     }
@@ -528,6 +536,7 @@ pub(super) fn read_snapshot(cfg: &GahConfig) -> Result<LedgerSnapshot> {
 }
 
 fn read_snapshot_unlocked(path: &Path) -> Result<LedgerSnapshot> {
+    note_full_read(path);
     let file = match fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -557,12 +566,16 @@ pub(crate) fn visit_entries(
             .or_default() += 1;
     }
     let _lock = locking::shared(&path)?;
-    let file = match fs::File::open(&path) {
+    visit_entries_unlocked(&path, visit)
+}
+
+fn visit_entries_unlocked(path: &Path, visit: impl FnMut(LedgerEntry) -> Result<()>) -> Result<()> {
+    let file = match fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
     };
-    visit_jsonl_reader(BufReader::new(file), &path, 0, visit)?;
+    visit_jsonl_reader(BufReader::new(file), path, 0, visit)?;
     Ok(())
 }
 
@@ -587,6 +600,46 @@ pub fn read_entries(cfg: &GahConfig) -> Result<Vec<LedgerEntry>> {
 
 pub(super) fn read_entries_unlocked(path: &Path) -> Result<Vec<LedgerEntry>> {
     Ok(read_snapshot_unlocked(path)?.entries)
+}
+
+#[cfg(test)]
+static FULL_READS: LazyLock<Mutex<std::collections::HashMap<PathBuf, usize>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// Record a whole-ledger materialization, so tests can prove dispatch
+/// workers avoid them (#1681). Debug binaries also append the reading
+/// thread to `PARASAUR_TEST_FULL_LEDGER_READ_LOG` for process-level tests.
+fn note_full_read(path: &Path) {
+    #[cfg(test)]
+    {
+        *FULL_READS
+            .lock()
+            .expect("full read counter lock poisoned")
+            .entry(path.to_path_buf())
+            .or_default() += 1;
+    }
+    #[cfg(debug_assertions)]
+    if let Some(log) = std::env::var_os("PARASAUR_TEST_FULL_LEDGER_READ_LOG") {
+        let thread = std::thread::current();
+        let line = format!("{}\n", thread.name().unwrap_or("worker"));
+        let _ = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+            .and_then(|mut file| file.write_all(line.as_bytes()));
+    }
+    let _ = path;
+}
+
+/// Whole-ledger materializations of this config's ledger so far.
+#[cfg(test)]
+pub(crate) fn full_read_count(cfg: &GahConfig) -> usize {
+    FULL_READS
+        .lock()
+        .expect("full read counter lock poisoned")
+        .get(&cfg.defaults.ledger_path())
+        .copied()
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
