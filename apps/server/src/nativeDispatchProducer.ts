@@ -9,7 +9,7 @@ import { canonicalWorkId,type ClaimsService } from './claimsService.js';
 import { NativeDispatchBroker,isNativeRunId,nativeRunPath,type NativeDispatchView,type NativeDispatchBinding } from './nativeDispatchBroker.js';
 import { NativeWorkerHttpTransport } from './nativeWorkerTransport.js';
 import { nativeBinding,openNativeFile } from './nativeWorkerContext.js';
-import { writeFileAtomic } from './atomicFile.js';
+import { commitFileAtomic, durableWork } from './atomicFile.js';
 import { runPlanNativeJob,runPrepareNativeJob,type NativeJobRequest } from './gahCli.js';
 
 interface Preparation {version:1;profile:string;work_id:string;run_id:string;node_id:string;phase:'preparing'|'prepared'}
@@ -39,16 +39,17 @@ export class NativeDispatchProducer {
   private path(profile:string,work:string):string {
     return join(this.index,`${createHash('sha256').update(JSON.stringify([profile,canonicalWorkId(work)])).digest('hex')}.json`);
   }
-  private save(path:string,value:unknown):void {
+  private async save(path:string,value:unknown):Promise<void> {
     if(this.uncertain) throw Error('Native preparation persistence unconfirmed; reload its index');
-    try {writeFileAtomic(path,JSON.stringify(value),0o600,process.platform!=='win32');}
+    try {await commitFileAtomic(path,JSON.stringify(value),0o600,process.platform!=='win32');}
     catch(error) {this.uncertain=true;throw error;}
   }
   reserve(request:NativeJobRequest):Promise<NativeDispatchView> {
     const scope=identity(request);const key=this.path(scope.profile,scope.work);
     if(this.uncertain) return Promise.reject(Error('Native preparation persistence unconfirmed'));
     if(this.active) return this.active.key===key?this.active.promise:Promise.reject(Error('Another native preparation is in progress'));
-    const promise=this.prepare(request);this.active={key,promise};
+    // Shutdown admits no new preparation and waits for one in progress.
+    const promise=durableWork(()=>this.prepare(request));this.active={key,promise};
     void promise.finally(()=>{if(this.active?.promise===promise)this.active=undefined;}).catch(()=>undefined);
     return promise;
   }
@@ -85,7 +86,7 @@ export class NativeDispatchProducer {
         if(!nativeBinding(binding) || binding.run_id!==previous.run_id || binding.node_id!==previous.node_id
           || binding.profile!==scope.profile || canonicalWorkId(binding.work_id)!==canonicalWorkId(scope.work)) throw Error('Prepared native binding changed');
         const reserved=await this.deps.broker.reservePrepared(binding.run_id,binding.context_sha256);
-        this.save(path,{...previous,phase:'prepared'});return reserved;
+        await this.save(path,{...previous,phase:'prepared'});return reserved;
       }
     }
     const profile=(await this.deps.profiles()).find(profile=>profile.name===scope.profile);
@@ -113,12 +114,12 @@ export class NativeDispatchProducer {
     const run=nativeRunPath(this.deps.root,scope.run);directory(run);
     // Index intent precedes the potentially large context copy. A partial
     // preparation is inspected/recovered, never silently replaced or rerun.
-    this.save(path,preparation);
-    const requestFile=join(run,'producer-request.json');this.save(requestFile,selected.request);
+    await this.save(path,preparation);
+    const requestFile=join(run,'producer-request.json');await this.save(requestFile,selected.request);
     const binding=await (this.deps.prepare??runPrepareNativeJob)({requestFile,output:join(run,'context'),nodeId:selected.node.node_id,centralUrl:this.deps.centralUrl});
     if(!nativeBinding(binding) || binding.run_id!==scope.run || binding.node_id!==selected.node.node_id || binding.profile!==scope.profile
       || binding.work_id!==scope.work) throw Error('Native preparation returned another binding');
     const result=await this.deps.broker.reservePrepared(binding.run_id,binding.context_sha256);
-    this.save(path,{...preparation,phase:'prepared'});return result;
+    await this.save(path,{...preparation,phase:'prepared'});return result;
   }
 }

@@ -84,7 +84,7 @@ pub fn run(command: SkillsCommands) -> Result<()> {
                 &resolved.executable,
                 resolved.state_root.as_deref(),
                 &path,
-                time::OffsetDateTime::now_utc(),
+                crate::clock::now_utc(),
             )?;
             match &record.observed_skill_ids {
                 Some(ids) => println!(
@@ -116,7 +116,7 @@ pub fn run(command: SkillsCommands) -> Result<()> {
             // not silently masquerade as "no observations exist yet".
             let records = skill_inventory::load(&path)
                 .with_context(|| format!("loading skill inventory store {}", path.display()))?;
-            let now = time::OffsetDateTime::now_utc();
+            let now = crate::clock::now_utc();
 
             let mut names: Vec<&String> = routing.backend_instances.keys().collect();
             names.sort();
