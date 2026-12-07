@@ -21,7 +21,8 @@ import { getCoordinatorIdentity } from './coordinatorIdentity.js';
 import { assertIssueNotManaged } from './managedIssues.js';
 import * as gahCli from './gahCli.js';
 import { defaultProfile } from './defaultProfile.js';
-import { sendManagerChatMessage, steerManagerChatTurn, cancelManagerChatTurn, getSessionView as getManagerChatSessionView, setChunkPublisher, setChatEventPublishers, setPreviewPublisher, listChatSessions, createChatSession, archiveChatSession, updateChatSession, respondManagerChatPermission } from './managerChat/ManagerChatManager.js';
+import { sendManagerChatMessage, steerManagerChatTurn, cancelManagerChatTurn, getSessionView as getManagerChatSessionView, setChunkPublisher, setChatEventPublishers, setPreviewPublisher, listChatSessions, createChatSession, archiveChatSession, updateChatSession, respondManagerChatPermission, resolveTerminalCwd } from './managerChat/ManagerChatManager.js';
+import { terminalKey, terminals, type TerminalClient } from './terminals.js';
 import { generateRequestId, GAHError, createErrorResponse } from '@git-agent-harness/shared';
 import type {
   ServerMessage,
@@ -280,6 +281,10 @@ export function createWebSocketHandler(
         if (deps.node?.role === 'worker' && message.type.startsWith('manager.chat.')) {
           throw new GAHError('Manager chat is only available on the central node.', 'WORKER_ROLE_RESTRICTION');
         }
+        // A worker accepts only the coordinator token; it never hands out shells.
+        if (deps.node?.role === 'worker' && message.type.startsWith('terminal.')) {
+          throw new GAHError('Terminals are only available on the central node.', 'WORKER_ROLE_RESTRICTION');
+        }
         if (requiresFleetAuthentication(ws, message.type)) {
           ws.send(JSON.stringify(createErrorResponse('requestId' in message ? message.requestId ?? generateRequestId() : generateRequestId(), new Error('A coordinator token is required for session operations. Trusted-LAN mode does not authorize fleet work.'))));
           return;
@@ -299,6 +304,8 @@ export function createWebSocketHandler(
     
     ws.on('close', () => {
       console.log('WebSocket client disconnected');
+      const terminalClient = terminalClients.get(ws);
+      if (terminalClient) terminals.detach(terminalClient);
       sessionStore.remove(ws);
       pendingProfiles.delete(ws);
     });
@@ -417,6 +424,13 @@ async function handleClientMessage(ws: WebSocket, message: ClientMessage) {
 
     case 'manager.chat.sessionArchive':
       await handleManagerChatSessionArchive(ws, message, requestId);
+      break;
+
+    case 'terminal.open':
+    case 'terminal.input':
+    case 'terminal.resize':
+    case 'terminal.close':
+      await handleTerminal(ws, message, requestId);
       break;
 
     case 'ping':
@@ -656,6 +670,36 @@ async function handleManagerChatSessionArchive(ws: WebSocket, message: Extract<C
       session
     };
     ws.send(JSON.stringify(payload));
+  } catch (error) {
+    ws.send(JSON.stringify(createErrorResponse(requestId, error instanceof Error ? error : new Error(String(error)))));
+  }
+}
+
+/** One terminal client per socket, so detach on close finds every attachment. */
+const terminalClients = new WeakMap<WebSocket, TerminalClient>();
+function terminalClient(ws: WebSocket): TerminalClient {
+  let client = terminalClients.get(ws);
+  if (!client) {
+    client = { send: (message) => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message)); } };
+    terminalClients.set(ws, client);
+  }
+  return client;
+}
+
+async function handleTerminal(ws: WebSocket, message: Extract<ClientMessage, { type: `terminal.${string}` }>, requestId: string) {
+  const client = terminalClient(ws);
+  try {
+    switch (message.type) {
+      case 'terminal.open': {
+        const cwd = await resolveTerminalCwd(message.profile, message.sessionId);
+        const opened = terminals.open(terminalKey(message.profile, message.sessionId), cwd, message.cols, message.rows, client);
+        ws.send(JSON.stringify({ type: 'terminal.opened', requestId, ...opened } satisfies ServerMessage));
+        break;
+      }
+      case 'terminal.input': terminals.input(message.terminalId, message.data, client); break;
+      case 'terminal.resize': terminals.resize(message.terminalId, message.cols, message.rows, client); break;
+      case 'terminal.close': terminals.close(message.terminalId, client); break;
+    }
   } catch (error) {
     ws.send(JSON.stringify(createErrorResponse(requestId, error instanceof Error ? error : new Error(String(error)))));
   }

@@ -125,6 +125,7 @@ test('a chat session runs its turn inside its worktree and archives safely', { t
   process.env.PATH = `${join(fixtures, 'hermes')}:${process.env.PATH}`;
   process.env.PARASAUR_BINARY = join(fixtures, 'gah', 'gah');
   process.env.PARASAUR_FIXTURE_PROFILE_LIST = profileListPath;
+  process.env.SHELL = '/bin/sh';
   process.env.PARASAUR_CHAT_STATE_DIR = join(stateDir, 'chat');
   process.env.PARASAUR_GATEWAY_SETTINGS_PATH = join(stateDir, 'gateway.json');
   process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH = join(stateDir, 'manager-chat.json');
@@ -170,11 +171,27 @@ test('a chat session runs its turn inside its worktree and archives safely', { t
     } satisfies ClientMessage);
     assert.ok(history.turns.some((turn) => turn.text === session.worktreePath), 'history from the session log');
 
-    // Uncommitted work is preserved as a patch on archive; branch survives.
+    // The session's terminal opens in its worktree on this node.
     writeFileSync(join(session.worktreePath!, 'uncommitted.txt'), 'in flight\n');
+    let terminalOutput = '';
+    const terminalExited = new Promise<void>((done) => ws.on('message', (raw) => {
+      const message = JSON.parse(raw.toString()) as ServerMessage;
+      if (message.type === 'terminal.output') terminalOutput += message.data;
+      if (message.type === 'terminal.exited') done();
+    }));
+    const terminal = await request(ws, 'terminal.opened', 'shell', {
+      type: 'terminal.open', requestId: 'shell', profile, sessionId: session.id, cols: 80, rows: 24
+    } satisfies ClientMessage);
+    ws.send(JSON.stringify({ type: 'terminal.input', terminalId: terminal.terminalId, data: 'cat uncommitted.txt\n' } satisfies ClientMessage));
+    for (const deadline = Date.now() + 10_000; !terminalOutput.includes('in flight') && Date.now() < deadline;) await new Promise((r) => setTimeout(r, 20));
+    assert.match(terminalOutput, /in flight/, 'the shell runs in the session worktree');
+
+    // Uncommitted work is preserved as a patch on archive; branch survives.
+    // Archive also kills the session's shell.
     const archived = await request(ws, 'manager.chat.sessionArchived', 'archive', {
       type: 'manager.chat.sessionArchive', requestId: 'archive', profile, sessionId: session.id
     } satisfies ClientMessage);
+    await terminalExited;
     assert.ok(archived.session.archivedAt !== null);
     assert.ok(!existsSync(session.worktreePath!), 'worktree removed on archive');
     const branches = execFileSync('git', ['branch', '--list', session.branch], { cwd: checkout, encoding: 'utf8' });

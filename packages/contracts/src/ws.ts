@@ -417,7 +417,20 @@ export type ServerMessage =
       requestId: string;
       profile: string;
       session: ChatSessionSummary;
-    };
+    }
+  | {
+      /** Reply to terminal.open. `scrollback` is the retained output of a
+       * terminal that was already running, so a reconnecting client can
+       * redraw it; empty for a new shell. */
+      type: "terminal.opened";
+      requestId: string;
+      terminalId: string;
+      scrollback: string;
+    }
+  /** Shell output, sent only to the sockets attached to the terminal. */
+  | { type: "terminal.output"; terminalId: string; data: string }
+  /** The shell ended or was killed (close, archive, shutdown). */
+  | { type: "terminal.exited"; terminalId: string; exitCode: number | null };
 
 export type ManagerChatTurn = ChatTranscriptTurn;
 
@@ -580,7 +593,22 @@ export type ClientMessage =
       requestId: string;
       profile: string;
       sessionId: string;
-    };
+    }
+  | {
+      /** Open (or reattach to) the shell for a chat session's workspace, or
+       * for the project checkout when sessionId is omitted. One shell per
+       * workspace; it outlives the socket until closed or archived. */
+      type: "terminal.open";
+      requestId: string;
+      profile: string;
+      sessionId?: string;
+      cols: number;
+      rows: number;
+    }
+  | { type: "terminal.input"; terminalId: string; data: string }
+  | { type: "terminal.resize"; terminalId: string; cols: number; rows: number }
+  /** Kill the shell for every attached client. */
+  | { type: "terminal.close"; terminalId: string };
 
 export type ClientCapabilities = {
   /** Older clients cannot render the history-only dispatch_deferred kind. */

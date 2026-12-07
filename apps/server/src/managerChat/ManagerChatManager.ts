@@ -56,6 +56,7 @@ import {
 import { previewProxy, detectDevPort, loopbackHttpReady } from './previewProxy.js';
 import { runProfileList, runSubscriptionRoutes, runQuotaFailure, type SubscriptionRoute, type QuotaFailure } from '../gahCli.js';
 import { randomUUID } from 'node:crypto';
+import { GAHError } from '@git-agent-harness/shared';
 import type { ChatSessionEvent, ChatTranscriptTurn, ChatUsage, Skill } from '@git-agent-harness/contracts';
 import type { ProfileSummary } from '@git-agent-harness/contracts';
 import { resolveSkillBindings } from '../skillBank.js';
@@ -64,6 +65,7 @@ import { restoreProfileSelections } from './profileSelections.js';
 import { reportChatTurn } from '../authHealth.js';
 import { resolveChatProject } from '../projectCatalog.js';
 import { createWorkspace, getSession, sessionBranchName, storeSession } from './chatSessions.js';
+import { terminalKey, terminals } from '../terminals.js';
 import type { ManagerAdapter } from './registry.js';
 import { chatTitleInput, helperFallback, recordHelperUsage, runHelperTask, type HelperTaskResult } from './helperTasks.js';
 
@@ -356,6 +358,8 @@ export async function archiveChatSession(
   const key = chatKey(profile, sessionId);
   activeProfiles.add(key);
   try {
+  // The shell's cwd is about to be removed with the worktree.
+  terminals.closeKey(terminalKey(profile, sessionId));
   const stored = getSession(profile, sessionId, chatSessionStoreOptions);
   await flushSession(profile);
   await releaseManagerConversation(key);
@@ -383,6 +387,22 @@ export async function archiveChatSession(
     await previewProxy.clear(profile, sessionId);
   }
   } finally { activeProfiles.delete(key); }
+}
+
+/** Directory a terminal opens in: the live session's workspace, or the
+ * project checkout without a session. Terminals run only where this server
+ * holds the workspace; a session served by another node fails closed. */
+export async function resolveTerminalCwd(profile: string, sessionId?: string): Promise<string> {
+  const stored = sessionId ? getSession(profile, sessionId, chatSessionStoreOptions) : null;
+  if (sessionId && (!stored || stored.archivedAt !== null)) throw new GAHError('Chat session is unavailable or archived.', 'TERMINAL_SESSION_UNAVAILABLE');
+  const route = await chatRoute(profile, stored?.nodeId, stored?.backend, false);
+  if (route.remote) throw new GAHError('This workspace is on another node. Terminals run only on the node that serves this dashboard.', 'TERMINAL_REMOTE_WORKSPACE');
+  const profileInfo = await findProfileInfo(route.profileName);
+  if (!profileInfo) throw new GAHError(`Profile '${profile}' not found`, 'TERMINAL_PROFILE_NOT_FOUND');
+  if (!sessionId) return profileInfo.local_path;
+  const resolved = await resolveSessionCwd(profile, sessionId, profileInfo, chatSessionStoreOptions);
+  if (!resolved) throw new GAHError('Chat session is unavailable or archived.', 'TERMINAL_SESSION_UNAVAILABLE');
+  return resolved.cwd;
 }
 
 /** Restores an archived chat session; active and settled sessions retain

@@ -371,6 +371,10 @@ test('worker websocket authenticates execution handshake and rejects manager cha
       const response = await rejected;
       assert.equal(response.type, 'error');
       assert.match(response.error, /only available on the central node/);
+      // A worker never hands out a shell, even to the coordinator token.
+      const terminal = new Promise<{ type: string; error: string }>((resolve) => ws.once('message', (data) => resolve(JSON.parse(data.toString()))));
+      ws.send(JSON.stringify({ type: 'terminal.open', requestId: 'shell', profile: 'gah', cols: 80, rows: 24 }));
+      assert.match((await terminal).error, /Terminals are only available on the central node/);
     } finally { ws.close(); }
   }, { role: 'worker', central_url: 'https://central.test' });
   } finally {
@@ -397,9 +401,10 @@ test('trusted-LAN sockets receive a warning but cannot invoke session mutations'
   try {
     const welcome = await nextWelcome(ws);
     assert.equal(welcome.trustedLanMode, true);
-    for (const type of ['session.start', 'session.stop', 'session.sendCommand']) {
+    // terminal.open: an unauthenticated LAN browser must never get a shell.
+    for (const type of ['session.start', 'session.stop', 'session.sendCommand', 'terminal.open']) {
       const reply = new Promise<ServerMessage>(resolve => ws.once('message', data => resolve(JSON.parse(data.toString()))));
-      ws.send(JSON.stringify({ type, requestId: type, profile: 'gah', nodeId: 'remote', coordinatorNodeId: 'spoof', sessionId: 'remote-session', command: 'touch forbidden' }));
+      ws.send(JSON.stringify({ type, requestId: type, profile: 'gah', nodeId: 'remote', coordinatorNodeId: 'spoof', sessionId: 'remote-session', command: 'touch forbidden', cols: 80, rows: 24 }));
       const response = await reply;
       assert.equal(response.type, 'error');
       assert.match(JSON.stringify(response), /coordinator token is required/);

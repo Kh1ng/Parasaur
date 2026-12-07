@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { summarizeChatUsage, type SessionUsageSummary } from '../lib/chatUsage.js';
 import ReactMarkdown from 'react-markdown';
-import { MoreHorizontal, Send, Square, MessageSquare, GitBranch, Plus, Archive, Wrench, ShieldAlert, MonitorPlay, X, ExternalLink, HardDrive, RefreshCw, Sparkles, GitPullRequest, AlertTriangle } from 'lucide-react';
+import { MoreHorizontal, Send, Square, MessageSquare, GitBranch, Plus, Archive, Wrench, ShieldAlert, MonitorPlay, X, ExternalLink, HardDrive, RefreshCw, Sparkles, GitPullRequest, AlertTriangle, TerminalSquare } from 'lucide-react';
 import { useWebSocket } from '../ws/WebSocketContext.js';
+import { TerminalPanel } from '../components/TerminalPanel.js';
 import { ExternalAnchor } from '../components/ExternalAnchor';
 import { useUiStore } from '../store/uiStore.js';
 import { ChatNodePicker } from '../components/ChatNodePicker.js';
@@ -473,7 +474,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   * conversation's outgoing turns, the same resolved context the embed view's
   * seeded issue/MR chats carry. Absent outside the embed surfaces. */
   gitlabContext?: EmbedContext | null }) {
-  const { sendMessage, messages, isConnected, reconnectSeq } = useWebSocket();
+  const { sendMessage, messages, isConnected, reconnectSeq, trustedLanMode } = useWebSocket();
   const wsProfile = useWebSocket().profile;
   const profileOverride = useUiStore((s) => s.profileOverride);
   const setProfileOverride = useUiStore((s) => s.setProfileOverride);
@@ -505,6 +506,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   /** WP3: the session's live preview + panel visibility. */
   const [preview, setPreview] = useState<ChatPreviewInfo | null>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [terminalOpen, setTerminalOpen] = useState(false);
   const [previewPortDraft, setPreviewPortDraft] = useState('');
   /** WP3: mixed-content detection — an HTTPS dashboard embedding an HTTP
    * preview gets blocked by the browser. A blocked frame keeps an
@@ -789,6 +791,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
     setPermission(null);
     setPreview(null);
     setPreviewOpen(false);
+    setTerminalOpen(false);
     setPreviewPortDraft('');
     steeringRequestIds.current.clear();
     if (sessionId && sessionId !== DEFAULT_CONVERSATION_ID) {
@@ -1681,6 +1684,22 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
                   Preview{preview ? ` :${preview.devPort}` : ''}
                 </button>
               )}
+              {activeSession && activeSession.archivedAt === null && (
+                <button
+                  type="button"
+                  onClick={() => { setTerminalOpen((v) => !v); closeTools(); }}
+                  disabled={remoteSession || trustedLanMode}
+                  className="chat-menu-item"
+                  aria-expanded={terminalOpen}
+                  title={remoteSession
+                    ? 'The terminal is unavailable for a chat running on another node.'
+                    : trustedLanMode
+                      ? 'The terminal requires a signed-in or paired device.'
+                      : 'Open a shell in this session’s workspace'}
+                >
+                  <TerminalSquare size={14} aria-hidden="true" /> Terminal
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => { setStorageOpen((open) => !open); closeTools(); }}
@@ -1847,6 +1866,25 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
             }}
           />
         </div>
+
+      {terminalOpen && activeSession && !remoteSession && (
+        <div className="card-padded flex min-w-0 flex-col order-3 narrow:h-[65vh] wide:order-none">
+          <div className="flex items-center justify-between gap-2 pb-2">
+            <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted">
+              <TerminalSquare size={13} aria-hidden="true" /> Terminal
+            </h3>
+            <button
+              onClick={() => setTerminalOpen(false)}
+              className="rounded p-1 text-muted hover:bg-overlay/5 hover:text-primary"
+              aria-label="Close terminal panel"
+              title="Hide the panel; the shell keeps running"
+            >
+              <X size={14} aria-hidden="true" />
+            </button>
+          </div>
+          <TerminalPanel profile={profile} sessionId={activeSession.id} />
+        </div>
+      )}
 
       {/* WP3 preview panel: the session's dev server through the node's
           dedicated preview port. Auto-detect lights it up mid-turn; the

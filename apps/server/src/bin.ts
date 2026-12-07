@@ -42,6 +42,7 @@ import { WorkerUpdateService } from './workerUpdate.js';
 import { createCliRouterModelRefresher, createCliRouterQuotaObserver } from './cliRouter.js';
 import { startQuotaRefreshScheduler } from './quotaRefreshScheduler.js';
 import { startMemorySampler } from './diagnostics.js';
+import { terminals } from './terminals.js';
 
 const PORT = parseInt(process.env.PORT || '3773');
 const HOST = resolveBindHost();
@@ -300,6 +301,7 @@ async function main() {
     stopWorkerAutoUpdate?.();
     stopNativeReconciliation?.();
     authHealthProber.stop();
+    terminals.closeAll();
     server.close();
     stopRouterQuotaRefresh?.();
     stopRouterModelRefresh?.();

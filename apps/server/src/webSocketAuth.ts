@@ -32,9 +32,10 @@ export function webSocketAccessValid(ws: WebSocket): boolean {
   return false;
 }
 
-/** Compatibility browsers may manage local chat, but cannot invoke the fleet coordinator. */
+/** Compatibility browsers may manage local chat, but cannot invoke the fleet
+ * coordinator or open a terminal: an interactive shell needs a credential. */
 export function requiresFleetAuthentication(ws: WebSocket, messageType: string): boolean {
-  return compatibilityClients.has(ws) && messageType.startsWith('session.');
+  return compatibilityClients.has(ws) && (messageType.startsWith('session.') || messageType.startsWith('terminal.'));
 }
 
 /** An explicit deployment mode, never inferred from permission to use plain HTTP. */

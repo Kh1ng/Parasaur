@@ -233,6 +233,9 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
             return;
           }
 
+          // Terminal traffic is read by TerminalPanel from the socket itself.
+          if (message.type === 'terminal.output' || message.type === 'terminal.exited' || message.type === 'terminal.opened') return;
+
           const entry = { id: ++nextMessageIdRef.current, message };
           setMessages(prev => [...prev.slice(-(MAX_INBOX_MESSAGES - 1)), entry]);
 
