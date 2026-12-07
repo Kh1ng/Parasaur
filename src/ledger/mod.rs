@@ -41,7 +41,9 @@ pub use self::jsonl::{
 };
 #[cfg(test)]
 #[allow(unused_imports)]
-pub(crate) use self::jsonl::{read_entries_call_count, reset_read_entries_call_count};
+pub(crate) use self::jsonl::{
+    full_read_count, read_entries_call_count, reset_read_entries_call_count,
+};
 
 /// SQLite mirror of the JSONL ledger. `ledger.jsonl` remains the sole
 /// source of truth (every read path in this file still reads it); this is
