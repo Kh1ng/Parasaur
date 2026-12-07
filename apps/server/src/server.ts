@@ -137,6 +137,7 @@ import {
 import { PreviewTargetRefusedError } from './managerChat/previewProxy.js';
 import { reclaimChatSessions } from './managerChat/chatMaintenance.js';
 import { getSession, listAllChatSessions, resolveSessionCwd, chatSessionStoreOptions } from './managerChat/chatSessions.js';
+import { MAX_CHAT_SEARCH_QUERY_LENGTH, searchChatMessages } from './managerChat/chatSearch.js';
 import { usageRollup } from './managerChat/usageRollup.js';
 import { MessagingBridge } from './managerChat/messagingBridge.js';
 import { projectRoutes } from './projectRoutes.js';
@@ -2386,6 +2387,33 @@ export function createServer(
   app.get('/api/manager-chat/sessions', (req, res) => {
     const profile = typeof req.query.profile === 'string' ? req.query.profile : defaultProfile();
     res.json({ sessions: listChatSessions(profile) });
+  });
+
+  // Message-text search over the stored session logs (one store, no copy).
+  // Same surface as the other chat routes: authenticated above, and the
+  // worker route guard answers 409 on execution workers like chat listing.
+  // Archived chats only match when explicitly asked for. Read-only, so no
+  // mutation limiter; the query/result caps bound the scan instead.
+  app.get('/api/manager-chat/search', async (req, res) => {
+    const query = typeof req.query.q === 'string' ? req.query.q : '';
+    if (!query.trim()) {
+      res.status(400).json({ error: 'Missing required query parameter: q' });
+      return;
+    }
+    if (query.length > MAX_CHAT_SEARCH_QUERY_LENGTH) {
+      res.status(400).json({ error: `Query too long: maximum ${MAX_CHAT_SEARCH_QUERY_LENGTH} characters` });
+      return;
+    }
+    const profile = typeof req.query.profile === 'string' && req.query.profile ? req.query.profile : undefined;
+    const includeArchived = req.query.includeArchived === 'true' || req.query.includeArchived === '1';
+    try {
+      res.json(await searchChatMessages(query, { profile, includeArchived }));
+    } catch (error) {
+      res.status(502).json({
+        error: 'Failed to search chat history',
+        message: error instanceof Error ? error.message : String(error)
+      });
+    }
   });
 
   // Cross-project listing for the chat picker: every project's sessions,

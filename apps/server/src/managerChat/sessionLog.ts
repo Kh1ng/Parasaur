@@ -19,6 +19,7 @@ import {
   existsSync,
   createWriteStream
 } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import type {
   ChatSessionEvent,
@@ -69,13 +70,31 @@ function parseEventLine(line: string): ChatSessionEvent | null {
 export function readLog(profile: string, opts: SessionLogOptions = {}): ChatSessionEvent[] {
   const path = chatLogPath(profile, opts);
   if (!existsSync(path)) return [];
-  const text = readFileSync(path, 'utf8');
+  return parseLogText(readFileSync(path, 'utf8'));
+}
+
+/** Parse JSONL log text, skipping malformed lines. Shared by the sync and
+ * async readers so both accept exactly the same lines. */
+export function parseLogText(text: string): ChatSessionEvent[] {
   const events: ChatSessionEvent[] = [];
   for (const line of text.split('\n')) {
     const event = parseEventLine(line);
     if (event) events.push(event);
   }
   return events;
+}
+
+/** Async read of the full log for read-only scans (e.g. chat search) that
+ * must not block the event loop on a large history: the file read is off the
+ * loop and the caller yields between sessions. Missing log = no events. */
+export async function readLogAsync(profile: string, opts: SessionLogOptions = {}): Promise<ChatSessionEvent[]> {
+  const path = chatLogPath(profile, opts);
+  try {
+    return parseLogText(await readFile(path, 'utf8'));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
 }
 
 /** Append a batch of events to the log. */
@@ -313,6 +332,14 @@ export function foldSession(
   repairInterrupted = true
 ): ChatSessionView {
   const events = loadLog(profile, opts, repairInterrupted);
+  const folded = foldEvents(events);
+  return { profile, ...folded };
+}
+
+/** Fold an already-loaded event list into the derived transcript. Read-only:
+ * unlike foldSession this never repairs (appends to) the log, so read-only
+ * consumers like chat search can fold safely. */
+export function foldEvents(events: ChatSessionEvent[]): Omit<ChatSessionView, 'profile'> {
   const turns: ChatTranscriptTurn[] = [];
   let streaming: ChatSessionView['streaming'] = null;
   let cursor = events.reduce((highest, event) => Math.max(highest, event.seq), 0);
@@ -439,7 +466,7 @@ export function foldSession(
     streaming = { turn: openTurn, partialText };
   }
 
-  return { profile, cursor, turns, streaming, permission };
+  return { cursor, turns, streaming, permission };
 }
 
 function permissionDecisionText(event: Extract<ChatSessionEvent, { type: 'permission/decision' }>): string {

@@ -384,6 +384,37 @@ export interface ChatSessionProjectGroup {
   sessions: ChatSessionSummary[];
 }
 
+/** One message-text hit in a chat search (GET /api/manager-chat/search). */
+export interface ChatSearchMatch {
+  /** Position of the message in the chat's rendered transcript (0-based),
+   * so the client can scroll straight to it. */
+  index: number;
+  role: ChatTranscriptTurn['role'];
+  /** Short context window around this hit, trimmed with ellipses. */
+  snippet: string;
+  /** The matched text in its original casing. */
+  match: string;
+}
+
+/** One chat with message-text hits, plus the session identity needed to open it. */
+export interface ChatSearchResult {
+  profile: string;
+  sessionId: string;
+  title: string | null;
+  branch: string;
+  outcome: ChatSessionSummary['outcome'];
+  prNumber?: number;
+  matches: ChatSearchMatch[];
+}
+
+/** Response of GET /api/manager-chat/search?q=…&profile=…&includeArchived=1. */
+export interface ChatSearchResponse {
+  query: string;
+  results: ChatSearchResult[];
+  /** True when the result caps stopped the scan before every chat was read. */
+  truncated: boolean;
+}
+
 export interface ChatSessionStorage {
   sessionId: string;
   /** Unknown when workspaces live on another node. */

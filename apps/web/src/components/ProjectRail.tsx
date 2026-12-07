@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
-import { ChevronRight, FolderGit2 } from 'lucide-react';
-import type { ChatNodeInfo, ChatSessionSummary, ProfileSummary, ProjectSummary } from '@git-agent-harness/contracts';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronRight, FolderGit2, Search } from 'lucide-react';
+import type { ChatNodeInfo, ChatSearchResponse, ChatSessionSummary, ProfileSummary, ProjectSummary } from '@git-agent-harness/contracts';
+import { highlightParts } from '@git-agent-harness/shared';
 import { formatChatName } from '../lib/format.js';
 import { BoundedCollection } from './BoundedCollection.js';
 import { projectKey } from '@git-agent-harness/contracts';
@@ -32,7 +33,8 @@ export function ProjectRail({
   sessions: ChatSessionSummary[];
   selectedSessionId: string | null;
   onSelect: (profile: string | null, nodeId?: string) => void;
-  onSessionSelect: (sessionId: string | null) => void;
+  /** Open a chat; `focusMessageIndex` scrolls the conversation to that transcript message. */
+  onSessionSelect: (sessionId: string | null, focusMessageIndex?: number) => void;
   sessionsError: boolean;
   onRetrySessions: () => void;
   onProjectAdded: (profile: ProjectSummary) => void;
@@ -68,6 +70,30 @@ export function ProjectRail({
   const archivedSessions = sessions.filter((session) => session.outcome !== 'live');
   const sessionClasses = (active: boolean) =>
     `block w-full rounded-md px-2 py-1.5 text-left ${active ? 'bg-accent/15' : 'hover:bg-overlay/5'}`;
+
+  // Message-text search over the stored chat history, debounced per keystroke.
+  // Archived chats match too (the same query filters the archive list below).
+  const [messageResults, setMessageResults] = useState<ChatSearchResponse | null>(null);
+  const messageSearchRef = useRef(0);
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!trimmed) {
+      messageSearchRef.current += 1;
+      setMessageResults(null);
+      return;
+    }
+    const requestId = ++messageSearchRef.current;
+    const timer = setTimeout(() => {
+      gahApi.searchChats(trimmed, { profile: currentProfile, includeArchived: true })
+        .then((response) => { if (messageSearchRef.current === requestId) setMessageResults(response); })
+        .catch(() => { if (messageSearchRef.current === requestId) setMessageResults(null); });
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [query, currentProfile]);
+  const openMessageResult = (result: ChatSearchResponse['results'][number], matchIndex?: number) => {
+    // The default conversation has no session id in the rail.
+    onSessionSelect(result.sessionId === 'default' ? null : result.sessionId, matchIndex);
+  };
 
   const pendingAction = useUiStore((state) => state.pendingAction);
   const requestAction = useUiStore((state) => state.requestAction);
@@ -153,7 +179,7 @@ export function ProjectRail({
           )}
         </div>
         <input type="search" value={query} onChange={(event) => setQuery(event.target.value)}
-          aria-label="Filter chats and archive" placeholder="Search chats"
+          aria-label="Filter chats and search message text" placeholder="Search chats and messages"
           className="mb-2 w-full rounded-md border border-subtle bg-raised px-2 py-1.5 text-base text-primary placeholder:text-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent sm:text-sm" />
         <nav aria-label="Chats" className="space-y-1">
           <BoundedCollection<ChatSessionSummary | null> key={currentProfile} items={[null, ...liveSessions]} query={query}
@@ -171,6 +197,41 @@ export function ProjectRail({
             )}
           </BoundedCollection>
         </nav>
+
+        {query.trim() !== '' && messageResults && messageResults.results.length > 0 && (
+          <div className="mt-2 border-t border-subtle pt-2" aria-label="Message matches">
+            <h4 className="flex items-center gap-1 px-2 pb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">
+              <Search size={12} aria-hidden="true" />
+              In messages · {messageResults.results.length} {messageResults.results.length === 1 ? 'chat' : 'chats'}
+              {messageResults.truncated ? ' · capped' : ''}
+            </h4>
+            <nav aria-label="Message matches" className="space-y-1">
+              {messageResults.results.map((result) => (
+                <div key={result.sessionId}>
+                  <button type="button" onClick={() => openMessageResult(result)}
+                    className="block w-full rounded-md px-2 py-1 text-left hover:bg-overlay/5"
+                    title={result.branch}>
+                    <span className="block truncate text-xs font-medium text-secondary">
+                      {result.sessionId === 'default' ? 'Default conversation' : (result.title ?? formatChatName({ id: result.sessionId, title: result.title }))}
+                    </span>
+                  </button>
+                  {result.matches.slice(0, 5).map((match, matchIndex) => (
+                    <button key={matchIndex} type="button"
+                      onClick={() => openMessageResult(result, match.index)}
+                      className="block w-full rounded-md px-4 py-1 text-left hover:bg-overlay/5"
+                      title="Open this chat at the message">
+                      <span className="block truncate text-[11px] text-muted">
+                        {highlightParts(match.snippet, messageResults.query).map((part, partIndex) => part.match
+                          ? <mark key={partIndex} className="rounded-sm bg-accent/40 px-0.5 text-primary">{part.text}</mark>
+                          : <span key={partIndex}>{part.text}</span>)}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              ))}
+            </nav>
+          </div>
+        )}
 
         {archivedSessions.length > 0 && (
           <details className="mt-2" open={archivedSessions.some((session) => session.id === selectedSessionId) || undefined}>

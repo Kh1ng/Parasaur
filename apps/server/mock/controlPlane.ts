@@ -39,6 +39,7 @@ import type {
   ChatPrSummary,
   ChatPreviewInfo,
   ChatReclaimResult,
+  ChatSearchResponse,
   ChatSessionProjectGroup,
   ChatSessionSummary,
   ChatSessionView,
@@ -2240,6 +2241,11 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
     if (state.scenario === 'rest-error') return jsonError(res, 503, 'Mock REST failure', 'Mock session list unavailable');
     const profile = bodyString(req.query.profile) ?? 'fixture';
     res.json({ sessions: [...state.sessions.values()].filter((session) => session.profile === profile) } satisfies { sessions: ChatSessionSummary[] });
+  });
+  app.get('/api/manager-chat/search', (req, res) => {
+    if (state.scenario === 'rest-error') return jsonError(res, 503, 'Mock REST failure', 'Mock chat search unavailable');
+    const query = bodyString(req.query.q) ?? '';
+    res.json({ query, results: [], truncated: false } satisfies ChatSearchResponse);
   });
   app.get('/api/manager-chat/sessions/all', (_req, res) => {
     if (state.scenario === 'rest-error') return jsonError(res, 503, 'Mock REST failure', 'Mock session list unavailable');
