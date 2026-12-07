@@ -265,21 +265,14 @@ export interface ChatSessionRewind {
   seq: number;
   turn: 0;
   fromTurn: number;
-  /** Checkpoint ref that holds the files as they were before a files
-   * rewind; null for a conversation-only rewind. */
-  filesRef: string | null;
   timestamp: number;
 }
 
-/** Cancels the latest active rewind: an undo, or a files rewind whose
- * changes were rolled back after a failure. */
+/** Cancels the latest rewind still in force (undo). */
 export interface ChatSessionRewindUndone {
   type: 'session/rewind-undone';
   seq: number;
   turn: 0;
-  /** Checkpoint ref holding the files an undo replaced, so the undo can be
-   * reversed (redo). Absent when no files changed. */
-  filesRef?: string | null;
   timestamp: number;
 }
 
@@ -356,9 +349,9 @@ export interface ChatSessionView {
     options: { optionId: string; name: string; kind: string }[];
     locations: string[];
   } | null;
-  /** Whether the last rewind can be undone, or the last undo reversed,
-   * right now (neither survives the next message). */
-  rewind?: { undo: boolean; redo: boolean };
+  /** Whether the last rewind can be undone right now (not after the next
+   * message). */
+  rewind?: { undo: boolean };
 }
 
 /**
@@ -535,47 +528,9 @@ export interface ChatPrStartResult {
   existing: boolean;
 }
 
-/** One path a files rewind changes, described as the action it takes. */
-export interface ChatRewindFileChange {
-  action: 'create' | 'delete' | 'replace';
-  path: string;
-}
-
-/** What rewinding a chat session to the start of user turn `turn` does. */
-export interface ChatRewindPreview {
-  turn: number;
-  /** Transcript entries, from this message on, that the rewind hides. */
-  laterMessages: number;
-  /** What a files rewind does to each path. Null when the files cannot be
-   * rewound; `filesUnavailable` says why. */
-  fileChanges: ChatRewindFileChange[] | null;
-  filesUnavailable: string | null;
-  /** Paths no checkpoint covers (nested repositories and submodules, and
-   * files over the size limit). A files rewind leaves them as they are. */
-  notCovered: string[];
-  /** Paths in the way of a files rewind that cannot be saved first, so the
-   * files rewind is refused until they are moved. */
-  blocked: string[];
-  /** Pass back to the rewind: a files rewind is refused when the worktree
-   * changed after this preview. */
-  stateToken: string | null;
-}
-
-/** What undoing the last rewind, or reversing the last undo, does. */
-export interface ChatRewindUndoPreview {
-  action: 'undo' | 'redo';
-  /** What happens to each path; null when no files change. */
-  fileChanges: ChatRewindFileChange[] | null;
-  notCovered: string[];
-  blocked: string[];
-  /** Pass back to confirm; required when files change. */
-  stateToken: string | null;
-}
-
 export interface ChatRewindResult {
   /** The rewound user message, returned to the composer for editing. */
   text: string;
   /** What happened to the backend's context, in words for the user. */
   notice: string;
-  filesRestored: boolean;
 }

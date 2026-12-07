@@ -134,8 +134,7 @@ import {
   startSeededChat,
   enqueueManagerWake as enqueueManagerChatWake
 } from './managerChat/ManagerChatManager.js';
-import { ChatRewindError, previewChatRewind, previewChatUndo, rewindChatSession, undoChatRewind } from './managerChat/chatRewind.js';
-import { withWorktreeLock } from './managerChat/chatCheckpoints.js';
+import { ChatRewindError, rewindChatSession, undoChatRewind } from './managerChat/chatRewind.js';
 import { PreviewTargetRefusedError } from './managerChat/previewProxy.js';
 import { reclaimChatSessions } from './managerChat/chatMaintenance.js';
 import { getSession, listAllChatSessions, resolveSessionCwd, chatSessionStoreOptions } from './managerChat/chatSessions.js';
@@ -790,7 +789,7 @@ export function createServer(
   app.post([
     '/api/dispatch', '/api/git/suggest', '/api/git/pr', '/api/loop/start',
     '/api/manager-chat/sessions', '/api/manager-chat/sessions/archive', '/api/manager-chat/sessions/restore',
-    '/api/manager-chat/sessions/rewind', '/api/manager-chat/sessions/rewind/undo', '/api/manager-chat/sessions/rewind/redo',
+    '/api/manager-chat/sessions/rewind', '/api/manager-chat/sessions/rewind/undo',
     '/api/manager-chat/issues/start', '/api/manager-chat/prs/start'
   ], processLimiter);
   // Preview, skill-binding and session metadata edits (rename, backend or
@@ -2518,9 +2517,9 @@ export function createServer(
     }
   });
 
-  // Rewind (checkpoints): preview what a rewind does, rewind, undo it. A
-  // files rewind overwrites working files, so all three require the owner,
-  // like reclaim; paired devices and controllers get 403.
+  // Conversation rewind and its undo. They rewrite what the backend sees
+  // of a session, so they require the owner, like reclaim; paired devices
+  // and controllers get 403. Worktree files are never touched.
   const rewindTarget = (source: Record<string, unknown> | undefined) => {
     const profile = typeof source?.profile === 'string' ? source.profile : defaultProfile();
     const sessionId = typeof source?.sessionId === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(source.sessionId) ? source.sessionId : null;
@@ -2532,37 +2531,16 @@ export function createServer(
     console.error('[chatRewind] unexpected failure:', error);
     res.status(502).json({ error: 'chat_rewind_error', message: 'The rewind failed unexpectedly. Reload the conversation to see its current state.' });
   };
-  app.get('/api/manager-chat/sessions/rewind', processLimiter, requireOwner, async (req, res) => {
-    const { profile, sessionId, turn } = rewindTarget(req.query as Record<string, unknown>);
-    if (!sessionId || turn === null) return void res.status(400).json({ error: 'invalid_request', message: 'sessionId and a positive integer turn are required.' });
-    try { res.json(await previewChatRewind(profile, sessionId, turn)); } catch (error) { rewindFailure(res, error); }
-  });
   app.post('/api/manager-chat/sessions/rewind', requireOwner, async (req, res) => {
     const { profile, sessionId, turn } = rewindTarget(req.body);
-    const stateToken = req.body?.stateToken;
-    const validToken = typeof stateToken === 'string' && /^[0-9a-f]{64}$/.test(stateToken);
-    if (!sessionId || turn === null || typeof req.body?.files !== 'boolean' || (req.body.files && !validToken)) {
-      return void res.status(400).json({ error: 'invalid_request', message: 'sessionId, a positive integer turn and files are required, and a files rewind needs the preview stateToken.' });
-    }
-    try { res.json(await rewindChatSession(profile, sessionId, turn, req.body.files, req.body.files ? stateToken : null)); } catch (error) { rewindFailure(res, error); }
+    if (!sessionId || turn === null) return void res.status(400).json({ error: 'invalid_request', message: 'sessionId and a positive integer turn are required.' });
+    try { res.json(await rewindChatSession(profile, sessionId, turn)); } catch (error) { rewindFailure(res, error); }
   });
-  // Undo the last rewind, or reverse the last undo (redo). The GET says what
-  // changes in the files; the POST needs its token when files change.
-  for (const action of ['undo', 'redo'] as const) {
-    app.get(`/api/manager-chat/sessions/rewind/${action}`, processLimiter, requireOwner, async (req, res) => {
-      const { profile, sessionId } = rewindTarget(req.query as Record<string, unknown>);
-      if (!sessionId) return void res.status(400).json({ error: 'invalid_request', message: 'sessionId is required.' });
-      try { res.json(await previewChatUndo(profile, sessionId, action)); } catch (error) { rewindFailure(res, error); }
-    });
-    app.post(`/api/manager-chat/sessions/rewind/${action}`, requireOwner, async (req, res) => {
-      const { profile, sessionId } = rewindTarget(req.body);
-      const stateToken = req.body?.stateToken;
-      if (!sessionId || (stateToken !== undefined && stateToken !== null && (typeof stateToken !== 'string' || !/^[0-9a-f]{64}$/.test(stateToken)))) {
-        return void res.status(400).json({ error: 'invalid_request', message: 'sessionId is required, and stateToken must come from the preview.' });
-      }
-      try { res.json(await undoChatRewind(profile, sessionId, action, stateToken ?? null)); } catch (error) { rewindFailure(res, error); }
-    });
-  }
+  app.post('/api/manager-chat/sessions/rewind/undo', requireOwner, async (req, res) => {
+    const { profile, sessionId } = rewindTarget(req.body);
+    if (!sessionId) return void res.status(400).json({ error: 'invalid_request', message: 'sessionId is required.' });
+    try { res.json(await undoChatRewind(profile, sessionId)); } catch (error) { rewindFailure(res, error); }
+  });
 
   // Issue → chat (issue-to-workflow): open issues for the project's repo,
   // and grab one into a chat -- branch for it, mark in progress, seed the
@@ -3040,8 +3018,7 @@ export function createServer(
       const target = await resolveGitTarget(route.profileName, sessionId);
       if (target.kind === 'error') return res.status(target.status).json({ error: target.error });
       if (target.kind === 'read-only') return res.status(403).json({ error: 'Session is read-only and has no writable checkout' });
-      // Shares the rewind's lock so a commit never stages a half-restored tree.
-      const result = await withWorktreeLock(target.cwd, () => commitGitChanges(route.profileName, target.cwd, message.trim(), sessionId, files as string[] | undefined));
+      const result = await commitGitChanges(route.profileName, target.cwd, message.trim(), sessionId, files as string[] | undefined);
       res.json(result);
     } catch (error) {
       res.status(502).json({ error: error instanceof Error ? error.message : String(error) });

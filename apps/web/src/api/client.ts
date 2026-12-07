@@ -99,9 +99,7 @@ export class GahApiError extends Error {
   constructor(
     message: string,
     public readonly status: number,
-    public readonly endpoint: string,
-    /** The stable error code from the response body, when it has one. */
-    public readonly code?: string
+    public readonly endpoint: string
   ) {
     super(message);
     this.name = 'GahApiError';
@@ -423,12 +421,9 @@ export interface GahDataSource {
   updateChatSession(profile: string, sessionId: string, patch: { backend?: string; backendInstance?: string | null; model?: string | null; reasoningEffort?: string | null; title?: string }): Promise<ChatSessionSummary>;
   archiveChatSession(profile: string, sessionId: string): Promise<ChatSessionSummary>;
   restoreChatSession(profile: string, sessionId: string): Promise<ChatSessionSummary>;
-  /** What rewinding to the start of user turn `turn` would discard. */
-  previewChatRewind(profile: string, sessionId: string, turn: number): Promise<import('@git-agent-harness/contracts').ChatRewindPreview>;
-  rewindChatSession(profile: string, sessionId: string, turn: number, files: boolean, stateToken: string | null): Promise<import('@git-agent-harness/contracts').ChatRewindResult>;
-  /** What undoing the last rewind (or reversing the last undo) changes. */
-  previewChatUndo(profile: string, sessionId: string, action: 'undo' | 'redo'): Promise<import('@git-agent-harness/contracts').ChatRewindUndoPreview>;
-  undoChatRewind(profile: string, sessionId: string, action: 'undo' | 'redo', stateToken: string | null): Promise<{ filesRestored: boolean }>;
+  /** Rewinds the conversation (never the files) to the start of user turn `turn`. */
+  rewindChatSession(profile: string, sessionId: string, turn: number): Promise<import('@git-agent-harness/contracts').ChatRewindResult>;
+  undoChatRewind(profile: string, sessionId: string): Promise<{ undone: true }>;
   bulkArchiveChatSessions(profile: string, sessionIds: string[]): Promise<{ sessions: ChatSessionSummary[] }>;
   getChatStorage(profile: string): Promise<ChatReclaimResult>;
   reclaimChatSessions(profile: string, dryRun: boolean): Promise<ChatReclaimResult>;
@@ -484,15 +479,13 @@ async function postJson<T, U>(path: string, body: U): Promise<T> {
   });
   if (!res.ok) {
     let message = `${res.status} ${res.statusText}`;
-    let code: string | undefined;
     try {
       const body = await res.json();
       if (typeof body?.message === 'string') message = body.message;
-      if (typeof body?.error === 'string') code = body.error;
     } catch {
       // response body wasn't JSON -- fall back to the status text above
     }
-    throw new GahApiError(message, res.status, path, code);
+    throw new GahApiError(message, res.status, path);
   }
   return (await res.json()) as T;
 }
@@ -890,17 +883,11 @@ export const gahApi: GahDataSource = {
   restoreChatSession(profile, sessionId) {
     return postJson<ChatSessionSummary, { profile: string; sessionId: string }>('/api/manager-chat/sessions/restore', { profile, sessionId });
   },
-  previewChatRewind(profile, sessionId, turn) {
-    return getJson('/api/manager-chat/sessions/rewind', { profile, sessionId, turn: String(turn) });
+  rewindChatSession(profile, sessionId, turn) {
+    return postJson('/api/manager-chat/sessions/rewind', { profile, sessionId, turn });
   },
-  rewindChatSession(profile, sessionId, turn, files, stateToken) {
-    return postJson('/api/manager-chat/sessions/rewind', { profile, sessionId, turn, files, stateToken });
-  },
-  previewChatUndo(profile, sessionId, action) {
-    return getJson(`/api/manager-chat/sessions/rewind/${action}`, { profile, sessionId });
-  },
-  undoChatRewind(profile, sessionId, action, stateToken) {
-    return postJson(`/api/manager-chat/sessions/rewind/${action}`, { profile, sessionId, stateToken });
+  undoChatRewind(profile, sessionId) {
+    return postJson('/api/manager-chat/sessions/rewind/undo', { profile, sessionId });
   },
   bulkArchiveChatSessions(profile, sessionIds) {
     return postJson<{ sessions: ChatSessionSummary[] }, { profile: string; sessionIds: string[] }>('/api/manager-chat/sessions/archive', { profile, sessionIds });

@@ -38,7 +38,6 @@ import type {
   ChatPrStartResult,
   ChatPrSummary,
   ChatPreviewInfo,
-  ChatRewindPreview,
   ChatReclaimResult,
   ChatSessionProjectGroup,
   ChatSessionSummary,
@@ -2346,15 +2345,8 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
     if (!restored) return jsonError(res, 502, 'Failed to restore chat session', 'Mock restore failed');
     res.json(restored);
   });
-  // Sample data keeps no checkpoints or session logs to rewind.
-  app.get('/api/manager-chat/sessions/rewind', (req, res) => {
-    const turn = Number(req.query.turn);
-    if (!bodyString(req.query.sessionId) || !Number.isSafeInteger(turn) || turn < 1) return jsonError(res, 400, 'invalid_request', 'sessionId and a positive integer turn are required.');
-    res.json({ turn, laterMessages: 1, fileChanges: null, filesUnavailable: 'Sample data has no file checkpoints.', notCovered: [], blocked: [], stateToken: null } satisfies ChatRewindPreview);
-  });
-  app.get('/api/manager-chat/sessions/rewind/:action', (_req, res) =>
-    jsonError(res, 409, 'chat_rewind_nothing_to_undo', 'Sample data has no rewind to undo.'));
-  app.post(['/api/manager-chat/sessions/rewind', '/api/manager-chat/sessions/rewind/:action'], (_req, res) =>
+  // Sample data keeps no session logs to rewind.
+  app.post(['/api/manager-chat/sessions/rewind', '/api/manager-chat/sessions/rewind/undo'], (_req, res) =>
     jsonError(res, 409, 'chat_rewind_unavailable', 'Rewind is not available with sample data.'));
   app.get('/api/manager-chat/preview', (req, res) => {
     const profile = bodyString(req.query.profile) ?? 'fixture';
