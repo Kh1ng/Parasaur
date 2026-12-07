@@ -49,7 +49,7 @@ test('append + fold produces the derived transcript with attribution', () => {
     const view = foldSession('gah', { stateDir: dir });
     assert.equal(view.cursor, 4);
     assert.equal(view.turns.length, 2);
-    assert.deepEqual(view.turns[0], { role: 'user', text: 'hello', timestamp: 2001, seq: 2, rowId: 'seq:2' });
+    assert.deepEqual(view.turns[0], { role: 'user', text: 'hello', timestamp: 2001, seq: 2, rowId: 'seq:2', turn: 1 });
     assert.equal(view.turns[1].role, 'assistant');
     assert.equal(view.turns[1].text, 'hi there');
     assert.equal(view.turns[1].backend, 'hermes');
@@ -416,6 +416,81 @@ test('malformed lines are skipped, not fatal', () => {
     // complete-but-interrupted turn (synthetic turn/end bumps cursor to 2).
     assert.equal(view.cursor, 2);
     assert.equal(view.turns.length, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('prompt attachments survive the log and fold back into the user turn', () => {
+  const dir = tempStateDir();
+  try {
+    const attachments = [
+      { id: 'att-1', name: 'shot.png', mimeType: 'image/png', size: 3, kind: 'image' as const },
+      { id: 'att-2', name: 'data.csv', mimeType: 'text/csv', size: 8, kind: 'file' as const }
+    ];
+    appendEvents('gah', [
+      turnStart(1, 1),
+      { type: 'user/message', seq: 2, turn: 1, text: 'see these', source: 'prompt', timestamp: 2001, attachments },
+      assistantMsg(1, 3, 'reviewed both'),
+      turnEnd(1, 4)
+    ], { stateDir: dir });
+
+    // The JSONL round trip keeps the descriptors lossless.
+    const reread = readLog('gah', { stateDir: dir }).find((event) => event.type === 'user/message');
+    assert.deepEqual(reread?.type === 'user/message' ? reread.attachments : null, attachments);
+
+    // The fold shows them again on the rendered user turn...
+    const view = foldSession('gah', { stateDir: dir });
+    assert.deepEqual(view.turns[0].attachments, attachments);
+    // ...while model history keeps the prompt text only (the serving
+    // backend delivers attachments natively on the turn that carried them).
+    const history = deriveModelHistory(readLog('gah', { stateDir: dir }));
+    assert.equal(history[0].text, 'see these');
+    assert.equal(history[0].attachments, undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('replay names each prompt\'s attachments, marking unusable ones and carrying usable ones', () => {
+  const dir = tempStateDir();
+  try {
+    const attachments = [
+      { id: 'aaaa0000aaaa0000', name: 'shot.png', mimeType: 'image/png', size: 3, kind: 'image' as const },
+      { id: 'bbbb1111bbbb1111', name: 'data.csv', mimeType: 'text/csv', size: 8, kind: 'file' as const }
+    ];
+    const events: ChatSessionEvent[] = [
+      turnStart(1, 1),
+      { type: 'user/message', seq: 2, turn: 1, text: 'see these', source: 'prompt', timestamp: 2001, attachments },
+      assistantMsg(1, 3, 'reviewed both'),
+      turnEnd(1, 4)
+    ];
+    appendEvents('gah', events, { stateDir: dir });
+
+    // Usable attachments are named and ride the turn (a cold replay
+    // re-sends their bytes); gone or foreign ones are named as unavailable.
+    const available = deriveModelHistory(readLog('gah', { stateDir: dir }), (id) => id === 'aaaa0000aaaa0000');
+    assert.equal(available[0].text, 'see these\n\nAttached files:\n- shot.png (image)\n- data.csv: no longer available');
+    assert.deepEqual(available[0].attachments?.map((attachment) => attachment.id), ['aaaa0000aaaa0000']);
+    // Without a resolver the text stays raw (the pre-attachment behavior).
+    assert.equal(deriveModelHistory(readLog('gah', { stateDir: dir }))[0].text, 'see these');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('an attachment-only turn replays with the note as its text, never empty', () => {
+  const dir = tempStateDir();
+  try {
+    appendEvents('gah', [
+      turnStart(1, 1),
+      { type: 'user/message', seq: 2, turn: 1, text: '', source: 'prompt', timestamp: 2001, attachments: [{ id: 'cccc2222cccc2222', name: 'only.png', mimeType: 'image/png', size: 3, kind: 'image' as const }] },
+      assistantMsg(1, 3, 'seen'),
+      turnEnd(1, 4)
+    ], { stateDir: dir });
+    const history = deriveModelHistory(readLog('gah', { stateDir: dir }), () => true);
+    assert.match(history[0].text, /^Attached files/);
+    assert.ok(history[0].text.length > 0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -21,12 +21,25 @@ import {
 } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import type {
+  ChatAttachment,
   ChatSessionEvent,
   ChatSessionView,
   ChatTranscriptTurn,
   ChatTurnEnd,
   ChatUserMessage
 } from '@git-agent-harness/contracts';
+
+/**
+ * The model-facing note naming a prompt's attachments: names only, never a
+ * path. `usable` decides whether the sender may still use one; the rest are
+ * named as unavailable, so an attachment-only turn never replays empty and
+ * the model is never told about bytes it will not receive.
+ */
+export function attachmentPromptNote(attachments: ChatAttachment[], usable: (id: string) => boolean, unavailable = 'no longer available'): string {
+  const lines = attachments.map((attachment) =>
+    `- ${attachment.name}${attachment.kind === 'image' ? ' (image)' : ''}${usable(attachment.id) ? '' : `: ${unavailable}`}`);
+  return `Attached files:\n${lines.join('\n')}`;
+}
 
 export interface SessionLogOptions {
   /** Override the state directory (tests). Default: $XDG_STATE_HOME/gah/chat, else ~/.local/state/gah/chat. */
@@ -96,6 +109,46 @@ export function appendEvents(profile: string, events: ChatSessionEvent[], opts: 
   appendFileSync(path, payload, 'utf8');
 }
 
+/** The events a transcript and model history are built from: a rewind
+ * hides earlier events of its turn and later, and a rewind-undone event
+ * cancels the latest rewind still in force. The raw log keeps everything. */
+export function visibleEvents(events: ChatSessionEvent[]): ChatSessionEvent[] {
+  const cancelled = new Set<number>();
+  const open: number[] = [];
+  events.forEach((event, index) => {
+    if (event.type === 'session/rewind') open.push(index);
+    else if (event.type === 'session/rewind-undone') {
+      const rewind = open.pop();
+      if (rewind !== undefined) cancelled.add(rewind);
+    }
+  });
+  let visible: ChatSessionEvent[] = [];
+  events.forEach((event, index) => {
+    if (event.type === 'session/rewind') {
+      if (!cancelled.has(index)) visible = visible.filter((kept) => kept.turn === 0 || kept.turn < event.fromTurn);
+    } else if (event.type !== 'session/rewind-undone') {
+      visible.push(event);
+    }
+  });
+  return visible;
+}
+
+/** The rewind an undo would reverse: the latest one still in force, as
+ * long as no turn has started since. */
+export function undoableRewind(events: ChatSessionEvent[]): Extract<ChatSessionEvent, { type: 'session/rewind' }> | null {
+  const inForce: Extract<ChatSessionEvent, { type: 'session/rewind' }>[] = [];
+  let sealed = 0;
+  for (const event of events) {
+    if (event.type === 'turn/start') sealed = inForce.length;
+    else if (event.type === 'session/rewind') inForce.push(event);
+    else if (event.type === 'session/rewind-undone') {
+      inForce.pop();
+      sealed = Math.min(sealed, inForce.length);
+    }
+  }
+  return inForce.length > sealed ? inForce[inForce.length - 1] : null;
+}
+
 /** Opens a new session's log with `text` as its first, already-answered user
  * turn: rendered in the transcript and replayed into every backend's context.
  * PR, issue, and planning chats start this way. */
@@ -103,7 +156,7 @@ export function seedOpeningMessage(profile: string, text: string, opts: SessionL
   const now = Date.now();
   appendEvents(profile, [
     { type: 'turn/start', seq: 1, turn: 1, timestamp: now },
-    { type: 'user/message', seq: 2, turn: 1, text, source: 'prompt', timestamp: now },
+    { type: 'user/message', seq: 2, turn: 1, text, source: 'prompt', seed: true, timestamp: now },
     { type: 'turn/end', seq: 3, turn: 1, reason: { kind: 'complete' }, timestamp: now }
   ], opts);
 }
@@ -191,15 +244,40 @@ export function loadLog(
   return repaired;
 }
 
-/** Derive the exact user and assistant messages used to resume a model. */
-export function deriveModelHistory(events: ChatSessionEvent[]): ChatTranscriptTurn[] {
+/** Derive the exact user and assistant messages used to resume a model.
+ * `usableAttachment` makes prompt attachments replayable: each prompt gets
+ * the attachment note, and the turn carries the descriptors the sender may
+ * still use (a cold ACP replay re-sends their bytes). Absent, attachment
+ * turns replay text-only. */
+export function deriveModelHistory(
+  events: ChatSessionEvent[],
+  usableAttachment?: (id: string) => boolean,
+  unavailable?: string
+): ChatTranscriptTurn[] {
+  events = visibleEvents(events);
   events = events.slice(completedCompactionBoundary(events));
   const prompts = new Map<number, ChatUserMessage>();
+  const attachmentsByTurn = new Map<number, NonNullable<ChatUserMessage['attachments']>>();
   for (const event of events) {
-    if (event.type === 'user/message' && (event.source === 'inject' || !prompts.has(event.turn))) {
-      prompts.set(event.turn, event);
+    if (event.type === 'user/message') {
+      if (event.source === 'inject' || !prompts.has(event.turn)) prompts.set(event.turn, event);
+      if (event.source === 'prompt' && event.attachments && event.attachments.length > 0) {
+        attachmentsByTurn.set(event.turn, event.attachments);
+      }
     }
   }
+  const promptTurn = (turn: number, text: string, timestamp: number): ChatTranscriptTurn => {
+    const attachments = attachmentsByTurn.get(turn);
+    if (!attachments || !usableAttachment) return { role: 'user', text, timestamp };
+    const note = attachmentPromptNote(attachments, usableAttachment, unavailable);
+    const usable = attachments.filter((attachment) => usableAttachment(attachment.id));
+    return {
+      role: 'user',
+      text: text.length > 0 ? `${text}\n\n${note}` : note,
+      timestamp,
+      ...(usable.length > 0 ? { attachments: usable } : {})
+    };
+  };
 
   const history: ChatTranscriptTurn[] = [];
   let partialText = '';
@@ -221,7 +299,7 @@ export function deriveModelHistory(events: ChatSessionEvent[]): ChatTranscriptTu
       partialText = '';
     } else if (event.type === 'user/message' && event.source === 'prompt') {
       const prompt = prompts.get(event.turn) ?? event;
-      history.push({ role: 'user', text: prompt.text, timestamp: prompt.timestamp });
+      history.push(promptTurn(event.turn, prompt.text, prompt.timestamp));
     } else if (event.type === 'user/message' && event.source === 'steer') {
       history.push({ role: 'user', text: event.text, timestamp: event.timestamp });
     } else if (event.type === 'assistant/chunk') {
@@ -329,14 +407,15 @@ export function foldSession(
 /** Fold an already-loaded event list into the derived transcript. Read-only:
  * unlike foldSession this never repairs (appends to) the log, so read-only
  * consumers like chat search can fold safely. */
-export function foldEvents(events: ChatSessionEvent[]): Omit<ChatSessionView, 'profile'> {
+export function foldEvents(raw: ChatSessionEvent[]): Omit<ChatSessionView, 'profile'> {
+  const events = visibleEvents(raw);
   const turns: ChatTranscriptTurn[] = [];
   // Tool-call position by call id: the pending event is replaced in place by
   // its completed/failed update. A Map keeps the fold linear -- a findIndex
   // scan per tool/call event made folding large logs quadratic.
   const toolTurnByCallId = new Map<string, number>();
   let streaming: ChatSessionView['streaming'] = null;
-  let cursor = events.reduce((highest, event) => Math.max(highest, event.seq), 0);
+  let cursor = raw.reduce((highest, event) => Math.max(highest, event.seq), 0);
   let partialText = '';
   let openTurn: number | null = null;
   let permission: ChatSessionView['permission'] = null;
@@ -365,7 +444,15 @@ export function foldEvents(events: ChatSessionEvent[]): Omit<ChatSessionView, 'p
         break;
       case 'user/message':
         if (e.source === 'prompt' || e.source === 'steer') {
-          turns.push({ role: 'user', text: e.text, timestamp: e.timestamp, seq: e.seq, rowId: `seq:${e.seq}` });
+          turns.push({
+            role: 'user',
+            text: e.text,
+            timestamp: e.timestamp,
+            seq: e.seq,
+            rowId: `seq:${e.seq}`,
+            ...(e.source === 'prompt' && !e.seed ? { turn: e.turn } : {}),
+            ...(e.attachments && e.attachments.length > 0 ? { attachments: e.attachments } : {})
+          });
         }
         break;
       case 'assistant/chunk':
@@ -473,7 +560,7 @@ export function foldEvents(events: ChatSessionEvent[]): Omit<ChatSessionView, 'p
     streaming = { turn: openTurn, partialText };
   }
 
-  return { cursor, turns, streaming, permission };
+  return { cursor, turns, streaming, permission, rewind: { undo: undoableRewind(raw) !== null } };
 }
 
 function permissionDecisionText(event: Extract<ChatSessionEvent, { type: 'permission/decision' }>): string {

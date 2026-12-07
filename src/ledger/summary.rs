@@ -42,7 +42,7 @@ use crate::config;
 use anyhow::Result;
 use serde::Serialize;
 use std::collections::BTreeMap;
-use time::{Duration, OffsetDateTime};
+use time::Duration;
 
 /// TICKET-071: stable machine-readable aggregate ledger data. Shared by
 /// both the human-readable and `--json` output paths so they can never
@@ -1249,44 +1249,44 @@ pub fn usage_summary_for_backend(
     model: Option<&str>,
     session_id: Option<&str>,
 ) -> Result<BackendUsageSummary> {
-    let entries = read_entries(cfg)?;
-    let cutoff = (OffsetDateTime::now_utc() - time::Duration::days(7))
-        .format(&Rfc3339)
-        .unwrap_or_default();
     let mut out = BackendUsageSummary::default();
-    for entry in &entries {
-        if is_capacity_deferral(entry) {
-            continue;
-        }
-        let same_backend = entry.effective_backend == backend;
+    // Streamed: every dispatch worker calls this, so a full copy of the
+    // ledger per worker scaled peak memory with history x workers (#1681).
+    // Weekly totals keep only (timestamp, costs, strong) per matching run,
+    // so the cutoff can still be taken after the scan, as with a full read.
+    let mut runs: Vec<(String, f64, f64, bool)> = Vec::new();
+    super::visit_entries(cfg, |entry| {
         let same_model = model
             .map(|m| entry.effective_model.as_deref() == Some(m))
             .unwrap_or(true);
-        let this_week = entry.timestamp >= cutoff;
-        let this_session = session_id
-            .map(|s| entry.session_id.as_deref() == Some(s))
-            .unwrap_or(false);
-        if same_backend && same_model && this_week {
-            out.runs_this_week += 1;
-            out.estimated_cost_this_week += entry.usage.estimated_cost_usd.unwrap_or(0.0);
-            out.actual_cost_this_week += entry.usage.actual_cost_usd.unwrap_or(0.0);
+        if is_capacity_deferral(&entry) || entry.effective_backend != backend || !same_model {
+            return Ok(());
         }
-        if same_backend && same_model && this_session {
-            out.runs_this_session += 1;
-        }
-        if same_backend
-            && same_model
-            && entry.confidence_impact.as_deref() != Some("low")
-            && ledger_entry_model_name(entry)
+        let strong = entry.confidence_impact.as_deref() != Some("low")
+            && ledger_entry_model_name(&entry)
                 .map(is_strong_model)
-                .unwrap_or(false)
-        {
-            if this_week {
-                out.strong_runs_this_week += 1;
-            }
-            if this_session {
-                out.strong_runs_this_session += 1;
-            }
+                .unwrap_or(false);
+        if session_id.is_some_and(|s| entry.session_id.as_deref() == Some(s)) {
+            out.runs_this_session += 1;
+            out.strong_runs_this_session += u64::from(strong);
+        }
+        runs.push((
+            entry.timestamp,
+            entry.usage.estimated_cost_usd.unwrap_or(0.0),
+            entry.usage.actual_cost_usd.unwrap_or(0.0),
+            strong,
+        ));
+        Ok(())
+    })?;
+    let cutoff = (crate::clock::now_utc() - time::Duration::days(7))
+        .format(&Rfc3339)
+        .unwrap_or_default();
+    for (timestamp, estimated, actual, strong) in runs {
+        if timestamp >= cutoff {
+            out.runs_this_week += 1;
+            out.estimated_cost_this_week += estimated;
+            out.actual_cost_this_week += actual;
+            out.strong_runs_this_week += u64::from(strong);
         }
     }
     Ok(out)

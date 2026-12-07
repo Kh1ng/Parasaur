@@ -4,7 +4,6 @@ use std::io::Write;
 #[test]
 #[ignore = "controlled memory probe; requires PARASAUR_TEST_LEDGER_MEMORY_RESULT"]
 fn active_workers_do_not_need_full_ledger_snapshots() {
-    let _lock = serial();
     let result = std::env::var("PARASAUR_TEST_LEDGER_MEMORY_RESULT")
         .expect("measurement output path required");
     let workers: usize = std::env::var("PARASAUR_TEST_LEDGER_MEMORY_WORKERS")
@@ -17,13 +16,59 @@ fn active_workers_do_not_need_full_ledger_snapshots() {
         .parse()
         .unwrap();
     assert!((1..=48).contains(&passes));
+    measure_controller_memory(workers, passes, 64, &result);
+}
+
+/// Issue #1681: each dispatch worker used to parse the whole ledger several
+/// times, before and after its backend ran, so peak RSS grew with history x
+/// workers (about 4.4x a 64 MiB ledger at four workers). Workers now stream
+/// or filter the ledger; only the controller thread holds one copy at a time.
+#[test]
+fn parallel_workers_do_not_each_materialize_the_ledger() {
+    let tmp = test_tempdir();
+    let result = tmp.path().join("report.json");
+    let (sample, worker_reads) = measure_controller_memory(4, 1, 128, result.to_str().unwrap());
+    // Deterministic, and covers each worker's whole life, including the
+    // approval reads after its backend exits.
+    assert_eq!(
+        worker_reads, 0,
+        "dispatch workers materialized the whole ledger"
+    );
+    // The process baseline is about 45 MiB, so this 2x bound only means
+    // "at most one copy at a time" while the ledger is larger than that.
+    // Shrinking the fixture or raising the factor makes it vacuous.
+    let peak_bytes = sample["peakRssKiB"].as_u64().unwrap() * 1024;
+    let ledger_bytes = sample["ledgerBytes"].as_u64().unwrap();
+    assert!(
+        peak_bytes < 2 * ledger_bytes,
+        "controller peak RSS {peak_bytes} B is not bounded by 2x the {ledger_bytes} B ledger: {sample}"
+    );
+}
+
+/// Run a real controller with `workers` blocked fake-provider workers over a
+/// ledger of `entries` 512 KiB records. The profile declares an external
+/// credential scope, so the scoped approval reads run too. Returns the last
+/// /proc sample and how many whole-ledger reads ran off the main thread.
+fn measure_controller_memory(
+    workers: usize,
+    passes: usize,
+    entries: usize,
+    result: &str,
+) -> (serde_json::Value, usize) {
+    let _lock = serial();
     let tmp = test_tempdir();
     let (repo, home, cfg) = setup_fix_dispatch_repo(&tmp, "validation_commands = [\"true\"]\n");
     fs::create_dir_all(repo.join("docs/tickets")).unwrap();
     for id in 911..911 + (workers * passes).max(4) {
         fs::write(repo.join(format!("docs/tickets/TICKET-{id}-memory.md")), format!("# TICKET-{id}: Ledger ownership\n\nGoal: measure worker ledger retention.\nRecommended backend: codex\n")).unwrap();
     }
-    let config: git_agent_harness::config::GahConfig =
+    let mut value: toml::Value = toml::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
+    value["profiles"]["real"].as_table_mut().unwrap().insert(
+        "external_credential_scopes".into(),
+        toml::Value::Table(toml::toml! { [odds] env_vars = ["ODDS_API_KEY"] }),
+    );
+    fs::write(&cfg, toml::to_string(&value).unwrap()).unwrap();
+    let mut config: git_agent_harness::config::GahConfig =
         toml::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
     let mut entry = git_agent_harness::ledger::LedgerEntry::new(
         "unrelated",
@@ -37,13 +82,18 @@ fn active_workers_do_not_need_full_ledger_snapshots() {
     entry.error_summary = Some("x".repeat(512 * 1024));
     let ledger = tmp.path().join("ledger.jsonl");
     let mut file = fs::File::create(&ledger).unwrap();
-    for id in 0..64 {
+    for id in 0..entries {
         entry.work_id = Some(format!("FIXTURE-{id}"));
         serde_json::to_writer(&mut file, &entry).unwrap();
         writeln!(file).unwrap();
     }
     drop(file);
     drop(entry);
+    // Build the SQLite mirror now: its one-time initial build reads the
+    // whole ledger, which a long-running loop did long ago.
+    config.defaults.artifact_root = tmp.path().to_string_lossy().into_owned();
+    git_agent_harness::ledger::sqlite_store::sync_from_jsonl(&config).unwrap();
+    let full_reads = tmp.path().join("full-ledger-reads.log");
     let calls = tmp.path().join("calls");
     fs::create_dir(&calls).unwrap();
     let release = tmp.path().join("release");
@@ -87,8 +137,9 @@ fn active_workers_do_not_need_full_ledger_snapshots() {
         .env("HOME", &home)
         .env("GITHUB_TOKEN", "token")
         .env("PARASAUR_LEDGER_PATH", &ledger)
+        .env("PARASAUR_TEST_FULL_LEDGER_READ_LOG", &full_reads)
         .env("PARASAUR_EVENTS_PATH", tmp.path().join("events.jsonl"));
-    let stderr_path = std::path::Path::new(&result).with_extension("stderr.log");
+    let stderr_path = std::path::Path::new(result).with_extension("stderr.log");
     if passes == 1 {
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
     } else {
@@ -96,7 +147,7 @@ fn active_workers_do_not_need_full_ledger_snapshots() {
         // directly to retained files instead of accumulating in the parent.
         command
             .stdout(
-                fs::File::create(std::path::Path::new(&result).with_extension("stdout.log"))
+                fs::File::create(std::path::Path::new(result).with_extension("stdout.log"))
                     .unwrap(),
             )
             .stderr(fs::File::create(&stderr_path).unwrap());
@@ -131,7 +182,7 @@ fn active_workers_do_not_need_full_ledger_snapshots() {
         } else {
             serde_json::json!({"passesRequested":passes,"debugPassActionLimit":workers,"samples":samples})
         };
-        fs::write(&result, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
+        fs::write(result, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
         if passes > 1 {
             if pass + 1 == passes {
                 let mut value: toml::Value =
@@ -160,4 +211,10 @@ fn active_workers_do_not_need_full_ledger_snapshots() {
             "probe requires real pass boundaries; use the debug binary with its explicit fixture hook");
         assert!(log.contains("factory module disabled; stopping before another iteration"));
     }
+    let worker_reads = fs::read_to_string(&full_reads)
+        .unwrap_or_default()
+        .lines()
+        .filter(|thread| *thread != "main")
+        .count();
+    (samples.pop().unwrap(), worker_reads)
 }
