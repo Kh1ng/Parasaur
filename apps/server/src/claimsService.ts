@@ -16,7 +16,7 @@
 import { readFileSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { ClaimLease, NativeClaimBinding, NativeClaimHold, NativeResultAcknowledgement, NativeReservationRelease } from '@git-agent-harness/contracts';
-import { commitFileAtomic } from './atomicFile.js';
+import { commitFileAtomic, durableWork } from './atomicFile.js';
 
 const DEFAULT_LEASE_SECONDS = 15 * 60; // 15 min; renewal interval is lease/3, see central_claims.rs
 const MIN_LEASE_SECONDS = 60;
@@ -102,11 +102,14 @@ export class ClaimsService {
   }
 
   /** Run one mutation after every earlier one has committed, so each decides
-   * from the durable map and no two read-modify-writes interleave. */
+   * from the durable map and no two read-modify-writes interleave. A shutdown
+   * drain waits for every mutation queued before it started. */
   private mutate<T>(operation: () => Promise<T>): Promise<T> {
-    const current = this.mutations.catch(() => undefined).then(operation);
-    this.mutations = current;
-    return current;
+    return durableWork(() => {
+      const current = this.mutations.catch(() => undefined).then(operation);
+      this.mutations = current;
+      return current;
+    });
   }
 
   /** Publish the in-memory state only after file and directory durability.

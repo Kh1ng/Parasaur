@@ -42,7 +42,7 @@ import { WorkerUpdateService } from './workerUpdate.js';
 import { createCliRouterModelRefresher, createCliRouterQuotaObserver } from './cliRouter.js';
 import { startQuotaRefreshScheduler } from './quotaRefreshScheduler.js';
 import { startMemorySampler } from './diagnostics.js';
-import { settleFileCommits } from './atomicFile.js';
+import { drainDurableWork } from './atomicFile.js';
 
 const PORT = parseInt(process.env.PORT || '3773');
 const HOST = resolveBindHost();
@@ -292,9 +292,13 @@ async function main() {
   // exit; keep-alive or WebSocket connections do not hold up shutdown.
   let shuttingDown = false;
   const shutdown = async () => {
-    if (shuttingDown) return;
+    // A second signal stops at once, without waiting for a slow disk.
+    if (shuttingDown) process.exit(1);
     shuttingDown = true;
     logLifecycle('Shutting down...');
+    // Accept no new state changes; finish the ones already accepted, but not
+    // for so long that a stalled disk holds the stop indefinitely.
+    const drained = drainDurableWork(5000);
     registryService.stopLivenessScheduler();
     app.locals.gitLabEventsQueue?.stop();
     stopChatMaintenanceScheduler();
@@ -305,8 +309,7 @@ async function main() {
     stopRouterQuotaRefresh?.();
     stopRouterModelRefresh?.();
     await stopQuotaRefresh?.();
-    // A request still committing state must not lose its write to the exit.
-    await settleFileCommits();
+    if (!await drained) logLifecycle('Stopped waiting for the disk after 5 s; state changes still in progress were not acknowledged');
     process.exit(0);
   };
   process.on('SIGINT', shutdown);

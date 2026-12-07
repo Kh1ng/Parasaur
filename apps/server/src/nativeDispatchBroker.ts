@@ -109,6 +109,9 @@ function canRetireStart(journal: Journal, exitedJob: unknown): boolean {
     && !journal.last_operation && !journal.last_claim_operation && !journal.receipt_file && !journal.acknowledgement;
 }
 
+/** A run that may no longer receive start or operation permission. */
+const fenced = (journal: Journal) => journal.terminal_observed || journal.phase === 'terminal' || journal.phase === 'cancelled' || !!journal.reservation_release;
+
 function claimShowsExecution(hold: NativeClaimHold | undefined, binding: NativeDispatchBinding): boolean {
   return !!hold && same(hold, binding) && (hold.phase === 'running' || hold.phase === 'result_pending');
 }
@@ -237,7 +240,8 @@ export class NativeDispatchBroker {
     if (!isNativeRunId(runId)) return Promise.reject(Error('Invalid native run identity'));
     return this.serial(runId, () => this.reconcileRun(this.read(runId)));
   }
-  get(runId: string): NativeDispatchView { return view(this.read(runId)); }
+  /** The last journal state on disk: callers decide from it, so a state still being committed is not shown. */
+  get(runId: string): NativeDispatchView { return view(this.read(runId, true)); }
 
   /** Controller recovery observes only dormant runs still backed by canonical
    * ownership. Observation itself never stages or activates a reservation. */
@@ -351,6 +355,11 @@ export class NativeDispatchBroker {
       if (consumedTime >= Date.parse(journal.start_grant!.expires_at)) return { allowed: false, reason: 'expired' };
       const consumed_at = new Date(consumedTime).toISOString();
       await this.update(journal, { start_grant: { ...journal.start_grant!, consumed_at } });
+      // Termination, cancellation or a lost claim seen during the commit
+      // withdraws the permission; the grant stays consumed.
+      const committed = this.read(grant.run_id);
+      if (fenced(committed) || committed.start_grant?.consumed_at !== consumed_at) return { allowed: false, reason: 'invalid_grant' };
+      if (!this.owns(committed.binding)) return { allowed: false, reason: 'claim_lost' };
       if (this.now() >= Date.parse(grant.expires_at)) return { allowed: false, reason: 'expired' };
       return { allowed: true, run_id: grant.run_id, node_id: grant.node_id, context_sha256: grant.context_sha256,
         reservation_id: grant.reservation_id, expires_at: grant.expires_at, consumed_at };
@@ -391,6 +400,11 @@ export class NativeDispatchBroker {
       await this.update(journal,request.purpose==='claim'
         ? {last_claim_operation:{sequence:request.sequence,purpose:'claim',authorized_at}}
         : {last_operation:{sequence:request.sequence,purpose:request.purpose,authorized_at}});
+      // Recheck what the commit wait may have changed; the sequence stays burned.
+      const committed=this.read(request.run_id);
+      const recorded=request.purpose==='claim'?committed.last_claim_operation:committed.last_operation;
+      if (fenced(committed) || recorded?.sequence!==request.sequence || recorded.authorized_at!==authorized_at) return {allowed:false,reason:'invalid_operation'};
+      if (!this.owns(committed.binding)) return {allowed:false,reason:'claim_lost'};
       if (this.now()>=Date.parse(expires_at)) return {allowed:false,reason:'authority_unavailable'};
       return {...request,allowed:true,authorized_at,expires_at};
     } catch { return {allowed:false,reason:'authority_unavailable'}; }
@@ -479,9 +493,11 @@ export class NativeDispatchBroker {
     const journal: Journal = { version: 1, binding, activated, binding_sha256: bindingHash(binding), phase: 'prepared', stage_offered: false, start_offered: false, terminal_observed: false, updated_at: new Date(this.now()).toISOString() };
     await this.write(journal); return journal;
   }
-  private read(run: string): Journal {
+  /** The newest journal, including one still being committed, unless `onDisk`. */
+  private read(run: string, onDisk = false): Journal {
     if (this.persistenceUncertain) throw Error('Native broker persistence is uncertain; inspect and reload its journal');
-    const journal = structuredClone(this.pending.get(run)?.journal) ?? readJson<Journal>(this.journalPath(run));
+    const pending = onDisk ? undefined : this.pending.get(run)?.journal;
+    const journal = pending ? structuredClone(pending) : readJson<Journal>(this.journalPath(run));
     const grant = journal.start_grant;
     const operation = journal.last_operation;
     const claimOperation = journal.last_claim_operation;
@@ -529,10 +545,11 @@ export class NativeDispatchBroker {
    * durable. Commits to one journal reach the disk in call order. */
   private write(journal: Journal): Promise<void> {
     if (this.persistenceUncertain) return Promise.reject(Error('Native broker persistence is uncertain; inspect and reload its journal'));
-    const run = journal.binding.run_id;
-    const committed = commitFileAtomic(this.journalPath(run), `${JSON.stringify(journal)}\n`, 0o600, process.platform !== 'win32')
+    const run = journal.binding.run_id; const text = JSON.stringify(journal);
+    const committed = commitFileAtomic(this.journalPath(run), `${text}\n`, 0o600, process.platform !== 'win32')
       .catch((error: unknown) => { this.persistenceUncertain = true; throw error; });
-    const entry = { journal: structuredClone(journal), committed };
+    // Keep exactly what the disk will hold (no `undefined` fields).
+    const entry = { journal: JSON.parse(text) as Journal, committed };
     this.pending.set(run, entry);
     void committed.finally(() => { if (this.pending.get(run) === entry) this.pending.delete(run); }).catch(() => undefined);
     return committed;

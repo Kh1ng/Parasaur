@@ -1,8 +1,8 @@
 import type { RequestHandler } from 'express';
-import { createHash } from 'node:crypto';
-import { mkdir, open, readFile, type FileHandle } from 'node:fs/promises';
+import { createHash, randomBytes } from 'node:crypto';
+import { link, mkdir, open, readFile, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { flushDirectory } from './atomicFile.js';
+import { durableWork, flushDirectory } from './atomicFile.js';
 
 type Operation =
   | 'compute_output.discard'
@@ -59,6 +59,8 @@ function canonical(value: unknown): string {
  * Duplicate requests return 409: callers must inspect current state, never
  * silently retry with a new key. No response bodies or credentials are stored.
  * Every flush runs off the event loop; audit records are appended in call order.
+ * A receipt appears under its name only when complete, and a shutdown drain
+ * waits for receipt and audit writes already started.
  */
 export function mutationSafety(nodeId: string, directory = process.env.PARASAUR_MUTATION_STORE_PATH ?? resolve('config/mutations')): (operation: Operation) => RequestHandler {
   const syncDirectory = () => flushDirectory(directory, true);
@@ -66,7 +68,8 @@ export function mutationSafety(nodeId: string, directory = process.env.PARASAUR_
   let audit: Promise<unknown> = Promise.resolve();
   function append(record: object): Promise<void> {
     const line = `${JSON.stringify({ schema_version: 1, timestamp: new Date().toISOString(), node_id: nodeId, ...record })}\n`;
-    const current = audit.catch(() => undefined).then(async () => {
+    // Records outcomes of accepted requests, so a shutdown drain still admits it.
+    const current = durableWork(() => audit.catch(() => undefined).then(async () => {
       await mkdir(directory, { recursive: true, mode: 0o700 });
       const file = await open(join(directory, 'audit.jsonl'), 'a+', 0o600);
       try {
@@ -79,7 +82,7 @@ export function mutationSafety(nodeId: string, directory = process.env.PARASAUR_
       finally { await file.close(); }
       // Persist the directory entry too when this append first creates the log.
       await syncDirectory();
-    });
+    }), true);
     audit = current;
     return current;
   }
@@ -120,18 +123,27 @@ export function mutationSafety(nodeId: string, directory = process.env.PARASAUR_
       // ponytail: receipts are retained indefinitely; add indexed archival if
       // operator traffic makes this directory large, never expire replay guards.
       const path = join(directory, `${operationId}.json`);
-      let file: FileHandle;
-      try { file = await open(path, 'wx', 0o600); }
-      catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      // Write and flush the receipt under a private name, then link it into
+      // place: link is the exclusive create, and a stop between steps never
+      // leaves an incomplete receipt under the key.
+      const temporary = `${path}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+      const created = await durableWork(async () => {
+        try {
+          const file = await open(temporary, 'wx', 0o600);
+          try { await file.writeFile(JSON.stringify(record)); await file.sync(); }
+          finally { await file.close(); }
+          try { await link(temporary, path); }
+          catch (error) { if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false; throw error; }
+        } finally { await rm(temporary, { force: true }); }
+        await syncDirectory();
+        return true;
+      });
+      if (!created) {
         // Malformed/partial receipts fail closed. They never authorize a retry.
         const previous = JSON.parse(await readFile(path, 'utf8'));
         if (previous.target_digest !== target) return reject(409, 'idempotency_conflict', 'This key was already used for different input.');
         return reject(409, 'mutation_already_accepted', 'This operation was already accepted and will not run again. Refresh its status before taking another action.');
       }
-      try { await file.writeFile(JSON.stringify(record)); await file.sync(); }
-      finally { await file.close(); }
-      await syncDirectory();
       await append({ ...record, result: 'accepted', reason: 'authorized' });
     } catch {
       return res.status(503).json({ error: 'mutation_storage_unavailable', message: 'Cannot record this operation. No new action was started.', operationId });

@@ -146,3 +146,11 @@ test('independent writers are explicitly last-write-wins and leave valid JSON', 
   );
   assert.equal(new ClaimsService(path).getLease('gah', 'ticket-2')?.node_id, 'node-b');
 });
+
+test('two nodes acquiring the same work while a commit is in flight get exactly one lease', async () => {
+  const service = new ClaimsService(tempClaimsPath());
+  const results = await Promise.allSettled([service.acquire('node-a', 'gah', 'ticket-1'), service.acquire('node-b', 'gah', 'ticket-1')]);
+  assert.deepEqual(results.map(result => result.status), ['fulfilled', 'rejected']);
+  assert.ok((results[1] as PromiseRejectedResult).reason instanceof ClaimConflictError);
+  assert.equal(service.getLease('gah', 'ticket-1')?.node_id, 'node-a');
+});

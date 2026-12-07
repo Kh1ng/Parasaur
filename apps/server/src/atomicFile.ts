@@ -36,6 +36,14 @@ export function writeFileAtomic(path: string, data: string, mode = 0o600, requir
 }
 
 const commits = new Map<string, Promise<void>>();
+const work = new Set<Promise<unknown>>();
+let draining = false;
+
+function track<T>(promise: Promise<T>): Promise<T> {
+  work.add(promise);
+  void promise.finally(() => work.delete(promise)).catch(() => undefined);
+  return promise;
+}
 
 /**
  * The same replacement as `writeFileAtomic`, with the disk waits off the event
@@ -50,12 +58,32 @@ export function commitFileAtomic(path: string, data: string, mode = 0o600, requi
     .then(() => replaceFile(key, data, mode, requireDirectorySync));
   commits.set(key, current);
   void current.finally(() => { if (commits.get(key) === current) commits.delete(key); }).catch(() => undefined);
-  return current;
+  return track(current);
 }
 
-/** Wait for every queued commit. Shutdown calls this so no accepted write is lost. */
-export async function settleFileCommits(): Promise<void> {
-  while (commits.size) await Promise.allSettled([...commits.values()]);
+/**
+ * Run work that writes durable state and that a shutdown drain must wait for,
+ * such as a queued claims mutation that has not reached its commit yet. Once a
+ * drain has started, new work is refused; `continuing` admits work that only
+ * records the outcome of work accepted earlier.
+ */
+export function durableWork<T>(operation: () => Promise<T>, continuing = false): Promise<T> {
+  if (draining && !continuing) return Promise.reject(new Error('The server is stopping; it accepts no new state changes'));
+  return track(operation());
+}
+
+/**
+ * Refuse new durable work, then wait for all admitted work and every queued
+ * commit, for at most `limitMs`. Resolves false if the limit came first: work
+ * still running then had not been acknowledged to anyone, but a replacement
+ * may be left as a temporary file.
+ */
+export async function drainDurableWork(limitMs: number): Promise<boolean> {
+  draining = true;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const drained = (async () => { while (work.size) await Promise.allSettled([...work]); return true; })();
+  try { return await Promise.race([drained, new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), limitMs); })]); }
+  finally { clearTimeout(timer); }
 }
 
 async function replaceFile(path: string, data: string, mode: number, requireDirectorySync: boolean): Promise<void> {

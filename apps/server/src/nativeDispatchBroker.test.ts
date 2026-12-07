@@ -116,7 +116,7 @@ test('a refused start retires only after expiry, matching wrapper exit and confi
 });
 
 test('a slow disk delays only the dispatch waiting for its commit, not the event loop (#1721)', async t => {
-  const f = fixture(); const slow = 150;
+  const f = fixture(); const slow = 400;
   // Either way of flushing a file takes `slow`; only a synchronous flush stops other requests.
   const fsync = fs.fsyncSync;
   t.mock.method(fs, 'fsyncSync', (descriptor: number) => {
@@ -138,7 +138,7 @@ test('a slow disk delays only the dispatch waiting for its commit, not the event
   finally { clearInterval(ticker); t.mock.restoreAll(); syncBuiltinESMExports(); }
   assert.ok(flushes >= 4, 'claims and journal commits were flushed');
   assert.ok(performance.now() - started >= flushes * slow, 'each step still waited for its commit');
-  assert.ok(stalled < slow * 2 / 3, `the event loop stalled for ${Math.round(stalled)} ms`);
+  assert.ok(stalled < slow / 2, `the event loop stalled for ${Math.round(stalled)} ms`);
 });
 
 test('an observed running job cannot be retired as an unused start after reload', async () => {
@@ -937,4 +937,109 @@ test('acknowledgement endpoint is owner-only, strictly scoped and checks current
     registered=false;assert.equal((await endpoint.acknowledgement(request)).status,403);
     registered=true;assert.equal((await endpoint.acknowledgement({...request,receipt_sha256:'f'.repeat(64)})).status,409);
   }finally{await endpoint.close();}
+});
+
+/** Hold the journal write whose new contents match until `release`; the disk keeps the previous journal meanwhile. */
+function holdJournal(f: ReturnType<typeof fixture>, t: { mock: { method: typeof test.mock.method } }, match: (journal: Record<string, unknown>) => boolean) {
+  const rename = fs.promises.rename; let release!: () => void; let reached!: () => void;
+  const released = new Promise<void>(resolve => { release = resolve; }); const held = new Promise<void>(resolve => { reached = resolve; });
+  t.mock.method(fs.promises, 'rename', async (source: fs.PathLike, destination: fs.PathLike) => {
+    if (String(destination) === join(f.runPath, 'broker.json') && match(JSON.parse(readFileSync(source, 'utf8')))) { reached(); await released; }
+    return rename(source, destination);
+  });
+  syncBuiltinESMExports();
+  return { held, release };
+}
+const journalOnDisk = (f: ReturnType<typeof fixture>) => JSON.parse(readFileSync(join(f.runPath, 'broker.json'), 'utf8'));
+const settledBy = <T>(promise: Promise<T>, ms: number) => Promise.race([promise.then(() => 'settled'), delay(ms).then(() => 'waiting')]);
+
+test('an operation permission is not delivered when termination is observed during its commit', async t => {
+  const f = fixture(); await f.broker.offerPrepared(f.run, f.binding.context_sha256);
+  const gate = holdJournal(f, t, journal => !!journal.last_operation);
+  try {
+    const permission = f.broker.authorizeOperation(operation(f));
+    await gate.held;
+    f.observe({ ...f.binding, state: 'terminal', receipt_json: '{"fixture":"finished"}' });
+    const reconciled = f.broker.reconcile(f.run);
+    await delay(50); gate.release();
+    assert.deepEqual(await permission, { allowed: false, reason: 'invalid_operation' });
+    await reconciled;
+  } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
+  assert.equal(journalOnDisk(f).last_operation.sequence, 1, 'the refused sequence stays burned');
+  assert.deepEqual(await f.broker.authorizeOperation(operation(f)), { allowed: false, reason: 'invalid_operation' });
+});
+
+test('a start grant is not delivered when termination is observed during its consumption commit', async t => {
+  const f = fixture(); f.failStart(); await f.broker.offerPrepared(f.run, f.binding.context_sha256);
+  const gate = holdJournal(f, t, journal => !!(journal.start_grant as { consumed_at?: string } | undefined)?.consumed_at);
+  try {
+    const consumed = f.broker.consumeStartGrant(f.grant);
+    await gate.held;
+    f.observe({ ...f.binding, state: 'terminal', receipt_json: '{"fixture":"finished"}' });
+    const reconciled = f.broker.reconcile(f.run);
+    await delay(50); gate.release();
+    assert.equal((await consumed).allowed, false);
+    await reconciled;
+  } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
+  assert.ok(journalOnDisk(f).start_grant.consumed_at, 'the refused grant stays consumed');
+});
+
+test('run status reports only durable journal states', async t => {
+  const f = fixture(); await f.broker.offerPrepared(f.run, f.binding.context_sha256);
+  const gate = holdJournal(f, t, journal => journal.phase === 'terminal');
+  f.observe({ ...f.binding, state: 'terminal', receipt_json: '{"fixture":"finished"}' });
+  try {
+    const reconciled = f.broker.reconcile(f.run);
+    await gate.held;
+    assert.equal(f.broker.get(f.run).phase, 'result_pending', 'a terminal phase still in flight is not reported');
+    gate.release(); await reconciled;
+  } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
+  assert.equal(f.broker.get(f.run).phase, 'terminal');
+});
+
+test('a reconciliation commit in flight keeps the run readable', async t => {
+  const f = fixture(); f.failStage();
+  const gate = holdJournal(f, t, journal => journal.phase === 'reconciling');
+  try {
+    const offered = f.broker.offerPrepared(f.run, f.binding.context_sha256);
+    await gate.held;
+    assert.equal(f.broker.get(f.run).phase, 'stage_offered');
+    // acknowledgeResult reads the newest (in-flight) journal.
+    assert.deepEqual(await settledBy(f.broker.acknowledgeResult({ run_id: f.run, node_id: f.binding.node_id, context_sha256: f.binding.context_sha256,
+      reservation_id: 'reservation', receipt_sha256: 'b'.repeat(64) }).then(result => assert.deepEqual(result, { allowed: false, reason: 'invalid_acknowledgement' })), 1000), 'settled');
+    gate.release(); assert.equal((await offered).phase, 'reconciling');
+  } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
+});
+
+test('a result acknowledgement waits until the terminal record is durable', async t => {
+  const f = fixture(); await f.broker.offerPrepared(f.run, f.binding.context_sha256);
+  const receipt = '{"fixture":"finished"}';
+  const gate = holdJournal(f, t, journal => journal.phase === 'terminal');
+  f.observe({ ...f.binding, state: 'terminal', receipt_json: receipt });
+  try {
+    const reconciled = f.broker.reconcile(f.run);
+    await gate.held;
+    const reply = f.broker.acknowledgeResult({ run_id: f.run, node_id: f.binding.node_id, context_sha256: f.binding.context_sha256,
+      reservation_id: f.grant.reservation_id, receipt_sha256: hash(receipt) });
+    assert.equal(await settledBy(reply, 50), 'waiting', 'the worker would delete its result before central has it');
+    gate.release();
+    assert.equal((await reply).allowed, true);
+    await reconciled;
+  } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
+});
+
+test('a journal update made during an in-flight consumption commit keeps the consumption', async t => {
+  const f = fixture(); f.failStart(); await f.broker.offerPrepared(f.run, f.binding.context_sha256);
+  const gate = holdJournal(f, t, journal => !!(journal.start_grant as { consumed_at?: string } | undefined)?.consumed_at);
+  try {
+    const consumed = f.broker.consumeStartGrant(f.grant);
+    await gate.held;
+    f.observe({ ...f.binding, state: 'unknown' });
+    const reconciled = f.broker.reconcile(f.run);
+    await delay(50); gate.release();
+    assert.equal((await consumed).allowed, true);
+    assert.equal((await reconciled).phase, 'reconciling');
+  } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
+  assert.ok(journalOnDisk(f).start_grant.consumed_at, 'the later update kept the consumption record');
+  assert.deepEqual(await f.reload().consumeStartGrant(f.grant), { allowed: false, reason: 'already_consumed' });
 });

@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { open, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import express from 'express';
@@ -151,6 +152,41 @@ test('production mutation routes require keys before invoking CLI actions', asyn
     });
   } finally {
     if (saved === undefined) delete process.env.PARASAUR_MUTATION_STORE_PATH; else process.env.PARASAUR_MUTATION_STORE_PATH = saved;
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('a duplicate that arrives while the first receipt is being written is refused with 409, never a storage error', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'gah-mutations-race-'));
+  const app = express();
+  app.use(express.json(), rateLimit({ windowMs: 60_000, limit: 200, validate: false }), authMiddleware);
+  let calls = 0;
+  app.post('/hold', mutationSafety('node', directory)('hold.set'), (_req, res) => { calls++; res.json({ ok: true }); });
+  const server = http.createServer(app);
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/hold`;
+  const post = () => fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'racing-request-0001' }, body: '{}' });
+  // Hold the first receipt write, where a stop would leave an empty receipt that blocks its key.
+  const probe = await open(join(directory, 'probe'), 'w');
+  const handle = Object.getPrototypeOf(probe) as FileHandle; await probe.close(); rmSync(join(directory, 'probe'));
+  const write = handle.writeFile; let writes = 0; let release!: () => void; let reached!: () => void;
+  const released = new Promise<void>(resolve => { release = resolve; }); const held = new Promise<void>(resolve => { reached = resolve; });
+  t.mock.method(handle, 'writeFile', async function (this: FileHandle, ...args: Parameters<FileHandle['writeFile']>) {
+    if (writes++ === 0) { reached(); await released; }
+    return write.apply(this, args);
+  });
+  try {
+    const first = post();
+    await held;
+    assert.deepEqual(readdirSync(directory).filter(name => /^[a-f0-9]{64}\.json$/.test(name)).map(name => readFileSync(join(directory, name), 'utf8')).filter(text => !text), [],
+      'no receipt is visible before it is complete');
+    const duplicate = await post();
+    release();
+    assert.deepEqual([duplicate.status, (await first).status].sort(), [200, 409]);
+    assert.equal(calls, 1);
+  } finally {
+    release(); t.mock.restoreAll();
+    await new Promise<void>(resolve => server.close(() => resolve()));
     rmSync(directory, { recursive: true, force: true });
   }
 });
