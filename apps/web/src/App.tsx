@@ -17,13 +17,13 @@ import { WorkingNowMenu } from './components/WorkingNowMenu.js';
 import { workingNow } from './lib/kanbanBoard.js';
 import { busySubscriptionIds, subscriptionUsage } from './lib/subscriptionUsage.js';
 import { useGahStore } from './store/gahStore.js';
-import { Maximize2, PanelRight, X } from 'lucide-react';
+import { Command, Maximize2, PanelRight, X } from 'lucide-react';
 import { WorkDetailDrawer } from './components/WorkDetailDrawer.js';
 import { generateProviderInstanceId } from '@git-agent-harness/shared';
 import { useUiStore } from './store/uiStore.js';
 import type { EmbedContext } from './lib/embed.js';
 import { createCommands, type CommandWhen } from './lib/commands.js';
-import { isMacPlatform } from './lib/shortcuts.js';
+import { formatCombo, isMacPlatform, resolveBindings } from './lib/shortcuts.js';
 import { useShortcuts } from './hooks/useShortcuts.js';
 import { CommandPalette } from './components/CommandPalette.js';
 import { ShortcutsHelpDialog } from './components/ShortcutsHelpDialog.js';
@@ -172,7 +172,7 @@ export function App({ standaloneEmbedContext = null }: { /** A standalone link (
   const ensureChat = () => { if (currentPage !== 'chat' && !chatDocked) navigate('chat'); };
   const commands = createCommands({
     togglePalette: () => setPaletteOpen((open) => !open),
-    openShortcutsHelp: () => setShortcutsHelpOpen(true),
+    toggleShortcutsHelp: () => setShortcutsHelpOpen(!shortcutsHelpOpen),
     navigate,
     ensureChat,
     toggleChat,
@@ -180,13 +180,15 @@ export function App({ standaloneEmbedContext = null }: { /** A standalone link (
   });
   const isMac = useMemo(() => isMacPlatform(), []);
   const getWhen = (): CommandWhen => ({
-    paletteOpen,
-    helpOpen: shortcutsHelpOpen,
-    chatOpen: currentPage === 'chat' || chatDocked,
+    turnRunning: chatTurnRunning,
     composerFocused: document.activeElement instanceof HTMLElement && document.activeElement.closest('.chat-composer') !== null,
-    turnRunning: chatTurnRunning
+    embedActive: embedContext !== null
   });
   useShortcuts({ commands, remaps: shortcutRemaps, getWhen, isMac });
+  const paletteBinding = useMemo(() => {
+    const resolved = resolveBindings(commands, shortcutRemaps)['palette.open'];
+    return resolved ? formatCombo(resolved, isMac) : null;
+  }, [commands, shortcutRemaps, isMac]);
   const redispatch = ({ profile, repo, workId, backend }: { profile: string; repo: string; workId: string; backend: Parameters<typeof generateProviderInstanceId>[0] }) => sendMessage({
     type: 'session.start',
     requestId: `redispatch_${Date.now()}`,
@@ -275,7 +277,7 @@ export function App({ standaloneEmbedContext = null }: { /** A standalone link (
       <Navbar currentPage={currentPage} sideView={sideView} onPageChange={navigate} activityUnreadCount={activityUnreadCount}
         chatOpen={isChatPage || chatDocked} onChatToggle={toggleChat}
         onImportProject={openImportProject} onCreateProject={openCreateProject}
-        actions={<>{!noProjects && <WorkingNowMenu jobs={working.jobs} agents={working.agents} unavailable={statusUnavailable} onOpenBoard={() => navigate('kanban')} />}<SubscriptionUsageMenu subscriptions={subscriptions} busy={busySubscriptions} unavailable={Boolean(quota.error)} onOpenQuota={() => navigate('quota')} /><NotificationsMenu liveActivity={liveActivity} muted={sideView === 'events'} unreadCount={activityUnreadCount} revision={activityRevision} autoPopup={notificationPopups} /></>} />
+        actions={<><button type="button" onClick={() => setPaletteOpen(true)} className="activity-bar-button" aria-label="Open command palette" title={paletteBinding ? `Command palette (${paletteBinding})` : 'Command palette'}><Command size={16} aria-hidden="true" /></button>{!noProjects && <WorkingNowMenu jobs={working.jobs} agents={working.agents} unavailable={statusUnavailable} onOpenBoard={() => navigate('kanban')} />}<SubscriptionUsageMenu subscriptions={subscriptions} busy={busySubscriptions} unavailable={Boolean(quota.error)} onOpenQuota={() => navigate('quota')} /><NotificationsMenu liveActivity={liveActivity} muted={sideView === 'events'} unreadCount={activityUnreadCount} revision={activityRevision} autoPopup={notificationPopups} /></>} />
 
       {/* Left to right: icon strip, sidebar view, main panel, chat sidebar. */}
       <div className="flex min-h-0 flex-1">
@@ -327,8 +329,9 @@ export function App({ standaloneEmbedContext = null }: { /** A standalone link (
         <SessionDetailModal session={selectedSession} onClose={() => setSelectedSession(null)} />
       )}
       {selectedWorkId && workDetail(selectedWorkId, () => setSelectedWorkId(null))}
-      {paletteOpen && <CommandPalette onClose={() => setPaletteOpen(false)} commands={commands} remaps={shortcutRemaps} />}
-      {shortcutsHelpOpen && <ShortcutsHelpDialog onClose={() => setShortcutsHelpOpen(false)} commands={commands} remaps={shortcutRemaps} />}
+      <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} commands={commands} remaps={shortcutRemaps}
+        when={getWhen()} embedActive={embedContext !== null} onOpenChat={ensureChat} />
+      <ShortcutsHelpDialog open={shortcutsHelpOpen} onClose={() => setShortcutsHelpOpen(false)} commands={commands} remaps={shortcutRemaps} />
     </div>
   );
 }

@@ -562,6 +562,9 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   useEffect(() => updateNavigation({ profile, chat: sessionId }), [profile, sessionId]);
   const [sessions, setSessions] = useState<ChatSessionSummary[]>([]);
   const [sessionsError, setSessionsError] = useState(false);
+  /** True once the active profile's session list has loaded at least once;
+   * next/previous chat waits for it instead of cycling an empty list. */
+  const [sessionsLoaded, setSessionsLoaded] = useState(false);
   const [accountLabels, setAccountLabels] = useState<{ scope: string; labels: Record<string, string> } | null>(null);
   /** A new chat created for another project lands in the same render batch
    * as the profile switch; the [profile] effect restores its session id. */
@@ -702,6 +705,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
         if (activeProfileRef.current !== forProfile) return;
         setSessions(fetched);
         setSessionsError(false);
+        setSessionsLoaded(true);
       })
       .catch(() => {
         // #1002: a transient fetch failure must not wipe the rail — that made
@@ -733,6 +737,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
     const pendingSession = pendingSessionRef.current;
     pendingSessionRef.current = null;
     setSessions([]);
+    setSessionsLoaded(false);
     setStorage(null);
     setSelectedSessionIds(new Set());
     if (selection.profile !== profile || pendingSession !== null) setSessionId(pendingSession);
@@ -1549,28 +1554,41 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   const liveChatSessions = sessions.filter((session) => session.outcome === 'live');
   const archivedChatSessions = sessions.filter((session) => session.outcome !== 'live');
   // Global shortcuts forward chat commands through the ui store (the app shell
-  // cannot reach this page's composer, turn, and session list directly).
+  // cannot reach this page's composer, turn, and session list directly). Only
+  // the shell's own chat page claims commands — the GitLab embed view mounts a
+  // second instance that must not run them — and exactly one claim wins.
+  const isEmbedChat = gitlabContext != null;
   const chatCommand = useUiStore((s) => s.chatCommand);
+  const claimChatCommand = useUiStore((s) => s.claimChatCommand);
   const clearChatCommand = useUiStore((s) => s.clearChatCommand);
   const setChatTurnRunning = useUiStore((s) => s.setChatTurnRunning);
-  useEffect(() => { setChatTurnRunning(turnBusy); }, [turnBusy, setChatTurnRunning]);
   useEffect(() => {
-    if (!chatCommand) return;
+    if (isEmbedChat) return;
+    setChatTurnRunning(turnBusy);
+    return () => setChatTurnRunning(false);
+  }, [turnBusy, isEmbedChat, setChatTurnRunning]);
+  useEffect(() => {
+    if (!chatCommand || chatCommand.claimed || isEmbedChat) return;
+    // Cycle needs the session list; wait for it instead of clearing the
+    // command against an empty list (this effect re-runs when it loads).
+    if ((chatCommand.kind === 'nextChat' || chatCommand.kind === 'prevChat') && !sessionsLoaded) return;
+    if (!claimChatCommand()) return;
     clearChatCommand();
-    if (chatCommand.kind === 'focusComposer') inputRef.current?.focus();
-    else if (chatCommand.kind === 'stopTurn') handleCancel();
-    else if (chatCommand.kind === 'newChat') setNewChatOpen(true);
-    else if (chatCommand.kind === 'nextChat' || chatCommand.kind === 'prevChat') {
+    const kind = chatCommand.kind;
+    if (kind === 'focusComposer') inputRef.current?.focus();
+    else if (kind === 'stopTurn') handleCancel();
+    else if (kind === 'newChat') { if (isConnected) setNewChatOpen(true); } // same guard as the New chat button
+    else if (kind === 'nextChat' || kind === 'prevChat') {
       // Cycle the default conversation through the live sessions.
       const order: (string | null)[] = [null, ...liveChatSessions.map((session) => session.id)];
       if (order.length > 1) {
         const current = Math.max(order.indexOf(sessionId), 0);
-        const delta = chatCommand.kind === 'nextChat' ? 1 : -1;
+        const delta = kind === 'nextChat' ? 1 : -1;
         setSessionId(order[(current + delta + order.length) % order.length]);
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chatCommand, clearChatCommand]);
+  }, [chatCommand, sessionsLoaded, isEmbedChat, isConnected, claimChatCommand, clearChatCommand]);
   const closeTools = () => setToolsOpen(false);
   const sessionUsage = useMemo<SessionUsageSummary>(() => summarizeChatUsage(
     turns.filter((turn) => turn.role === 'assistant').map((turn) => turn.usage)

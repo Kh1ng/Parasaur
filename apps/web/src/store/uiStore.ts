@@ -8,36 +8,16 @@
 import { create } from 'zustand';
 import { readNavigation, updateNavigation } from '../lib/navigationState.js';
 import { applyTheme, DEFAULT_THEME, isTheme, type Theme } from '../lib/themes.js';
-import type { ChatCommandKind } from '../lib/commands.js';
+import { loadShortcutRemaps, SHORTCUTS_STORAGE_KEY, type ChatCommandKind } from '../lib/commands.js';
 
 export type { Theme } from '../lib/themes.js';
 
 /** Per-user shortcut remaps, persisted like the other `gah-*` localStorage
- * settings. Maps command id to a combo string (`mod+k`), or null for
- * "unassigned"; an absent id means the default binding. */
-const SHORTCUTS_KEY = 'gah-shortcuts';
-
-function initialShortcutRemaps(): Record<string, string | null> {
-  if (typeof window === 'undefined') return {};
-  try {
-    const raw = window.localStorage.getItem(SHORTCUTS_KEY);
-    if (!raw) return {};
-    const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    const remaps: Record<string, string | null> = {};
-    for (const [id, combo] of Object.entries(parsed)) {
-      if (typeof id === 'string' && (combo === null || typeof combo === 'string')) remaps[id] = combo;
-    }
-    return remaps;
-  } catch {
-    return {};
-  }
-}
-
+ * settings; loaded through the registry's validating loader. */
 function persistShortcutRemaps(remaps: Record<string, string | null>): void {
   if (typeof window === 'undefined') return;
   try {
-    window.localStorage.setItem(SHORTCUTS_KEY, JSON.stringify(remaps));
+    window.localStorage.setItem(SHORTCUTS_STORAGE_KEY, JSON.stringify(remaps));
   } catch {
     // Storage unavailable: remaps simply do not survive reload.
   }
@@ -71,10 +51,13 @@ interface UiStoreState {
   /** The shortcuts help view (opened from the `shortcuts.help` command or Settings). */
   shortcutsHelpOpen: boolean;
   setShortcutsHelpOpen: (open: boolean) => void;
-  /** A command the app shell forwards into the mounted chat page. The seq
-   * makes each issue a fresh value so the page's effect fires every time. */
-  chatCommand: { kind: ChatCommandKind; seq: number } | null;
+  /** A command the app shell forwards into the mounted chat page. Exactly one
+   * chat page may claim it (`claimChatCommand`), so a second mounted chat
+   * (the GitLab embed view) cannot run the same command twice. */
+  chatCommand: { kind: ChatCommandKind; claimed: boolean } | null;
   issueChatCommand: (kind: ChatCommandKind) => void;
+  /** Atomically mark the pending command claimed; true for the first caller only. */
+  claimChatCommand: () => boolean;
   clearChatCommand: () => void;
   /** Whether the chat page currently has a turn in flight; feeds the
    * `chat.stop` command's `when` condition. */
@@ -88,7 +71,7 @@ function initialTheme(): Theme {
   return isTheme(stored) ? stored : DEFAULT_THEME;
 }
 
-export const useUiStore = create<UiStoreState>((set) => ({
+export const useUiStore = create<UiStoreState>((set, get) => ({
   theme: initialTheme(),
   profileOverride: typeof window === 'undefined' ? null : readNavigation().profile,
   notificationPopups: typeof window === 'undefined' || window.localStorage.getItem('gah-notification-popups') !== 'false',
@@ -113,7 +96,7 @@ export const useUiStore = create<UiStoreState>((set) => ({
     set({ profileOverride: profile, chatRequest: { profile, sessionId, ...(message ? { message } : {}) } });
   },
   clearChatRequest: () => set({ chatRequest: null }),
-  shortcutRemaps: initialShortcutRemaps(),
+  shortcutRemaps: loadShortcutRemaps(typeof window === 'undefined' ? null : (key) => window.localStorage.getItem(key)),
   setShortcutBinding: (id, combo) => set((state) => {
     const shortcutRemaps = { ...state.shortcutRemaps, [id]: combo };
     persistShortcutRemaps(shortcutRemaps);
@@ -133,7 +116,13 @@ export const useUiStore = create<UiStoreState>((set) => ({
   shortcutsHelpOpen: false,
   setShortcutsHelpOpen: (shortcutsHelpOpen) => set({ shortcutsHelpOpen }),
   chatCommand: null,
-  issueChatCommand: (kind) => set((state) => ({ chatCommand: { kind, seq: (state.chatCommand?.seq ?? 0) + 1 } })),
+  issueChatCommand: (kind) => set({ chatCommand: { kind, claimed: false } }),
+  claimChatCommand: () => {
+    const current = get().chatCommand;
+    if (!current || current.claimed) return false;
+    set({ chatCommand: { ...current, claimed: true } });
+    return true;
+  },
   clearChatCommand: () => set({ chatCommand: null }),
   chatTurnRunning: false,
   setChatTurnRunning: (chatTurnRunning) => set({ chatTurnRunning })

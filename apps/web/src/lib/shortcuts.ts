@@ -23,6 +23,9 @@ export interface KeyEventLike {
   ctrlKey: boolean;
   shiftKey: boolean;
   altKey: boolean;
+  isComposing?: boolean;
+  repeat?: boolean;
+  getModifierState?: (key: string) => boolean;
 }
 
 /** Structural view of an event target, so the editable check is testable in node. */
@@ -48,23 +51,48 @@ export function normalizeKey(key: string): string {
   return key.toLowerCase();
 }
 
-function keyFromEvent(event: KeyEventLike): string | null {
-  if (event.code) {
-    const mapped = CODE_MAP[event.code]
-      ?? /^Key([A-Z])$/.exec(event.code)?.[1]?.toLowerCase()
-      ?? /^Digit([0-9])$/.exec(event.code)?.[1];
-    if (mapped) return mapped;
-  }
-  return normalizeKey(event.key);
+/** The key a physical `code` names, for the cases where `event.key` is not the
+ * right source (digits, macOS Option symbols, named keys). */
+function codeKey(code: string): string | null {
+  return CODE_MAP[code]
+    ?? /^Key([A-Z])$/.exec(code)?.[1]?.toLowerCase()
+    ?? /^Digit([0-9])$/.exec(code)?.[1]
+    ?? null;
 }
 
-/** The combo a keydown event produces. `mod` follows the platform: Cmd on
- * Mac, Ctrl elsewhere. Pure modifier presses return null. */
+/**
+ * The combo a keydown event produces. `mod` follows the platform: Cmd on
+ * Mac, Ctrl elsewhere. Matching is character-first so labels match the key
+ * the user pressed on their layout; `event.code` is used only for digits
+ * (numbered bindings mean the physical digit), named keys, and the macOS
+ * Option case where `key` is a symbol (Option+N reports `˜` but code KeyN).
+ *
+ * Returns null when the event is not a shortcut: a bare modifier, an IME
+ * `Process` key, or the non-platform modifier held (Ctrl on Mac, Cmd on
+ * Windows) — Ctrl+Cmd+K must not match Cmd+K, and Ctrl+/ on a Mac is not
+ * plain `/`.
+ */
 export function eventToCombo(event: KeyEventLike, isMac: boolean): KeyCombo | null {
   if (MODIFIER_KEYS.has(event.key)) return null;
-  const key = keyFromEvent(event);
+  if (isMac ? event.ctrlKey : event.metaKey) return null;
+  const rawKey = normalizeKey(event.key);
+  if (rawKey === 'process') return null;
+  let key: string;
+  if (isMac && event.altKey && event.code) {
+    // macOS Option turns the produced character into a symbol (Option+N → `˜`);
+    // the physical key is what the binding names.
+    key = codeKey(event.code) ?? rawKey;
+  } else if (rawKey.length === 1) {
+    key = rawKey;
+  } else {
+    key = (event.code ? codeKey(event.code) : null) ?? rawKey;
+  }
   if (!key) return null;
-  return { key, mod: isMac ? event.metaKey : event.ctrlKey, shift: event.shiftKey, alt: event.altKey };
+  // Symbols ignore Shift: layouts disagree on which shift level produces a
+  // given symbol (German `/` is Shift+7), so the produced character decides.
+  // Letters, digits and named keys keep Shift.
+  const shift = key.length === 1 && !/[a-z0-9]/i.test(key) ? false : event.shiftKey;
+  return { key, mod: isMac ? event.metaKey : event.ctrlKey, shift, alt: event.altKey };
 }
 
 /** Named (non-single-character) keys a combo string may end with. */
@@ -75,20 +103,19 @@ const KNOWN_KEYS = new Set([
   ...Array.from({ length: 24 }, (_, i) => `f${i + 1}`)
 ]);
 
-/** Parse `mod+shift+k`-style strings; aliases cmd/meta/ctrl/control all mean
- * the platform modifier. Returns null for unparseable input. */
+/** Parse canonical `mod+shift+k`-style strings (the only form `comboKey`
+ * writes and the loader accepts). Returns null for anything else. */
 export function parseCombo(text: string): KeyCombo | null {
   const parts = text.split('+').map((part) => part.trim().toLowerCase()).filter(Boolean);
   if (parts.length === 0) return null;
   const key = parts[parts.length - 1];
   if (!key || MODIFIER_KEYS.has(key)) return null;
   if (key.length !== 1 && !KNOWN_KEYS.has(key)) return null;
-  const mods = parts.slice(0, -1);
   const combo: KeyCombo = { key, mod: false, shift: false, alt: false };
-  for (const mod of mods) {
-    if (mod === 'mod' || mod === 'cmd' || mod === 'meta' || mod === 'ctrl' || mod === 'control') combo.mod = true;
+  for (const mod of parts.slice(0, -1)) {
+    if (mod === 'mod') combo.mod = true;
     else if (mod === 'shift') combo.shift = true;
-    else if (mod === 'alt' || mod === 'option') combo.alt = true;
+    else if (mod === 'alt') combo.alt = true;
     else return null;
   }
   return combo;
@@ -118,6 +145,10 @@ export function isEditableTarget(target: unknown): boolean {
   if (typeof element.closest === 'function' && element.closest('[contenteditable="true"]')) return true;
   return false;
 }
+
+/** Plain (modifier-less) keys the recorder may save; everything else needs
+ * Cmd/Ctrl/Alt so it cannot swallow typing or button activation. */
+export const PLAIN_KEY_ALLOWLIST = new Set(['/']);
 
 export function isMacPlatform(): boolean {
   if (typeof navigator === 'undefined') return false;
@@ -153,7 +184,7 @@ export interface BindingSource {
 
 /** Effective binding per command: a remap wins over the default; a null remap
  * means unassigned; an unparseable remap falls back to the default. */
-export function resolveBindings(defs: BindingSource[], remaps: Record<string, string | null>): Record<string, KeyCombo | null> {
+export function resolveBindings(defs: readonly BindingSource[], remaps: Record<string, string | null>): Record<string, KeyCombo | null> {
   const resolved: Record<string, KeyCombo | null> = {};
   for (const def of defs) {
     const remap = Object.prototype.hasOwnProperty.call(remaps, def.id) ? remaps[def.id] : undefined;

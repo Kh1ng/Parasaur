@@ -8,26 +8,46 @@ describe('eventToCombo', () => {
     expect(comboKey(eventToCombo(winEvent, false)!)).toBe('mod+k');
   });
 
-  it('does not treat the other platform modifier as mod', () => {
-    // Ctrl+K on a Mac is not the mod combo; Cmd+K on Windows is not either.
-    const ctrlOnMac = { key: 'k', code: 'KeyK', metaKey: false, ctrlKey: true, shiftKey: false, altKey: false };
+  it('rejects the non-platform modifier instead of dropping it', () => {
+    // Ctrl+Cmd+K on a Mac must not match Cmd+K; Ctrl+/ on a Mac is not plain "/".
+    const ctrlCmdK = { key: 'k', code: 'KeyK', metaKey: true, ctrlKey: true, shiftKey: false, altKey: false };
+    expect(eventToCombo(ctrlCmdK, true)).toBeNull();
     const cmdOnWindows = { key: 'k', code: 'KeyK', metaKey: true, ctrlKey: false, shiftKey: false, altKey: false };
-    expect(comboKey(eventToCombo(ctrlOnMac, true)!)).toBe('k');
-    expect(comboKey(eventToCombo(cmdOnWindows, false)!)).toBe('k');
+    expect(eventToCombo(cmdOnWindows, false)).toBeNull();
+    const ctrlSlashOnMac = { key: '/', code: 'Slash', metaKey: false, ctrlKey: true, shiftKey: false, altKey: false };
+    expect(eventToCombo(ctrlSlashOnMac, true)).toBeNull();
   });
 
-  it('normalizes shifted letters via the physical code, not the shifted symbol', () => {
-    const cmdShiftK = { key: 'K', code: 'KeyK', metaKey: true, ctrlKey: false, shiftKey: true, altKey: false };
-    expect(comboKey(eventToCombo(cmdShiftK, true)!)).toBe('mod+shift+k');
-    // macOS Option+N reports key `˜` but code KeyN: the binding still matches.
+  it('matches the produced character first, so labels match the pressed key on any layout', () => {
+    // Dvorak: the key labelled T sits at code KeyK; Ctrl+T-position must be "t", not "k".
+    const dvorak = { key: 't', code: 'KeyK', metaKey: false, ctrlKey: true, shiftKey: false, altKey: false };
+    expect(comboKey(eventToCombo(dvorak, false)!)).toBe('mod+t');
+    // German layout: "/" is Shift+7 — the symbol wins and Shift is ignored for symbols.
+    const germanSlash = { key: '/', code: 'Digit7', metaKey: false, ctrlKey: false, shiftKey: true, altKey: false };
+    expect(comboKey(eventToCombo(germanSlash, false)!)).toBe('/');
+    // US Shift+/ produces "?" and must not match a plain "/" binding.
+    const usQuestion = { key: '?', code: 'Slash', metaKey: false, ctrlKey: false, shiftKey: true, altKey: false };
+    expect(comboKey(eventToCombo(usQuestion, false)!)).toBe('?');
+  });
+
+  it('uses the physical digit for macOS Option+digit, where key is a symbol', () => {
+    // Cmd+Option+1 reports key `¡` but code Digit1: the binding is mod+alt+1.
+    const cmdOption1 = { key: '¡', code: 'Digit1', metaKey: true, ctrlKey: false, shiftKey: false, altKey: true };
+    expect(comboKey(eventToCombo(cmdOption1, true)!)).toBe('mod+alt+1');
+    // Character-first elsewhere: Ctrl+Shift+1 on Windows reports "!" and stays "!".
+    const ctrlShift1 = { key: '!', code: 'Digit1', metaKey: false, ctrlKey: true, shiftKey: true, altKey: false };
+    expect(comboKey(eventToCombo(ctrlShift1, false)!)).toBe('mod+!');
+  });
+
+  it('recovers the physical key for macOS Option symbols', () => {
+    // Option+N reports key `˜` but code KeyN: the binding still matches alt+n.
     const optionN = { key: '˜', code: 'KeyN', metaKey: false, ctrlKey: false, shiftKey: false, altKey: true };
     expect(comboKey(eventToCombo(optionN, true)!)).toBe('alt+n');
-    // Arrow keys and digits come out lowercase/normalized.
-    expect(comboKey(eventToCombo({ key: 'ArrowDown', code: 'ArrowDown', metaKey: false, ctrlKey: true, shiftKey: false, altKey: true }, false)!)).toBe('mod+alt+arrowdown');
-    expect(comboKey(eventToCombo({ key: '1', code: 'Digit1', metaKey: true, ctrlKey: false, shiftKey: true, altKey: false }, true)!)).toBe('mod+shift+1');
   });
 
-  it('ignores bare modifier presses', () => {
+  it('normalizes named keys and ignores IME Process keys and bare modifiers', () => {
+    expect(comboKey(eventToCombo({ key: 'ArrowDown', code: 'ArrowDown', metaKey: true, ctrlKey: false, shiftKey: true, altKey: false }, true)!)).toBe('mod+shift+arrowdown');
+    expect(eventToCombo({ key: 'Process', code: 'Slash', metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, isComposing: true }, false)).toBeNull();
     for (const key of ['Meta', 'Control', 'Shift', 'Alt']) {
       expect(eventToCombo({ key, metaKey: true, ctrlKey: true, shiftKey: true, altKey: true }, true)).toBeNull();
     }
@@ -35,22 +55,26 @@ describe('eventToCombo', () => {
 });
 
 describe('parseCombo', () => {
-  it('parses modifiers and keys with aliases', () => {
+  it('parses canonical modifier+key strings', () => {
     expect(parseCombo('mod+k')).toEqual({ key: 'k', mod: true, shift: false, alt: false });
-    expect(parseCombo('Cmd+Shift+K')).toEqual({ key: 'k', mod: true, shift: true, alt: false });
-    expect(parseCombo('ctrl+alt+ArrowDown')).toEqual({ key: 'arrowdown', mod: true, shift: false, alt: true });
+    expect(parseCombo('mod+shift+K')).toEqual({ key: 'k', mod: true, shift: true, alt: false });
+    expect(parseCombo('mod+alt+ArrowDown')).toEqual({ key: 'arrowdown', mod: true, shift: false, alt: true });
     expect(parseCombo('/')).toEqual({ key: '/', mod: false, shift: false, alt: false });
-    expect(parseCombo('mod+shift+1')).toEqual({ key: '1', mod: true, shift: true, alt: false });
+    expect(parseCombo('mod+alt+1')).toEqual({ key: '1', mod: true, shift: false, alt: true });
   });
 
-  it('rejects unknown modifiers and modifier-only strings', () => {
+  it('rejects aliases, unknown modifiers, multi-digit keys, and modifier-only strings', () => {
+    expect(parseCombo('ctrl+k')).toBeNull();
+    expect(parseCombo('cmd+k')).toBeNull();
+    expect(parseCombo('option+n')).toBeNull();
     expect(parseCombo('hyper+k')).toBeNull();
+    expect(parseCombo('mod+shift+10')).toBeNull();
     expect(parseCombo('mod')).toBeNull();
     expect(parseCombo('')).toBeNull();
   });
 
   it('round-trips through comboKey', () => {
-    for (const text of ['mod+k', 'mod+alt+n', 'mod+shift+x', '/', 'mod+alt+arrowdown', 'mod+shift+9']) {
+    for (const text of ['mod+k', 'mod+alt+n', 'mod+shift+x', '/', 'mod+alt+arrowdown', 'mod+shift+arrowup', 'mod+alt+9']) {
       const combo = parseCombo(text)!;
       expect(comboKey(combo)).toBe(text);
       expect(parseCombo(comboKey(combo))).toEqual(combo);
@@ -61,7 +85,7 @@ describe('parseCombo', () => {
 describe('combosEqual', () => {
   it('compares key and all modifiers', () => {
     const base = parseCombo('mod+k')!;
-    expect(combosEqual(base, parseCombo('cmd+K')!)).toBe(true);
+    expect(combosEqual(base, parseCombo('mod+K')!)).toBe(true);
     expect(combosEqual(base, parseCombo('mod+shift+k')!)).toBe(false);
     expect(combosEqual(base, parseCombo('k')!)).toBe(false);
   });
@@ -112,21 +136,13 @@ describe('findConflicts', () => {
     const entries = [
       { id: 'a', combo: parseCombo('mod+k') },
       { id: 'b', combo: parseCombo('mod+shift+x') },
-      { id: 'c', combo: parseCombo('cmd+K') }, // same combo as `a`
+      { id: 'c', combo: parseCombo('mod+K') }, // same combo as `a`
       { id: 'd', combo: null }
     ];
     const conflicts = findConflicts(entries);
     expect(conflicts).toHaveLength(1);
     expect(comboKey(conflicts[0].combo)).toBe('mod+k');
     expect(conflicts[0].ids).toEqual(['a', 'c']);
-  });
-
-  it('treats platform-equivalent spellings as the same combo', () => {
-    const conflicts = findConflicts([
-      { id: 'a', combo: parseCombo('ctrl+k') },
-      { id: 'b', combo: parseCombo('mod+k') }
-    ]);
-    expect(conflicts).toHaveLength(1);
   });
 
   it('returns nothing when bindings are unique or unassigned', () => {

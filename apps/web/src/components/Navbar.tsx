@@ -21,10 +21,11 @@ import {
 import { ProjectSwitcher } from './ProjectSwitcher.js';
 import { RepoLinksMenu } from './RepoLinksMenu.js';
 import type { MainPage, Page, SideView } from '../lib/navigationState.js';
+import { MAIN_NAV } from '../lib/mainNav.js';
 
-export type NavItem<Id extends Page> = { id: Id; label: string; icon: typeof LayoutDashboard };
+type NavItem<Id extends Page> = { id: Id; label: string; icon: typeof LayoutDashboard };
 /** A navbar entry: its own page, plus the pages shown as tabs under it. */
-export type NavGroup = NavItem<MainPage> & { tabs?: NavItem<MainPage>[]; /** Show the pages in a dropdown under the navbar entry instead of as tabs above the page. */ menu?: boolean };
+type NavGroup = NavItem<MainPage> & { tabs?: NavItem<MainPage>[]; /** Show the pages in a dropdown under the navbar entry instead of as tabs above the page. */ menu?: boolean };
 
 type NavbarProps = {
   currentPage: MainPage;
@@ -44,24 +45,30 @@ type NavbarProps = {
 
 export const FRONTEND_BUILD = `v${__GAH_VERSION__} (${__GAH_COMMIT__})`;
 
+/** Icons per destination; the structure itself lives in lib/mainNav.ts so the
+ * command registry can read it without importing this component. */
+const NAV_ICONS: Record<MainPage, typeof LayoutDashboard> = {
+  overview: LayoutDashboard,
+  agentpool: Users,
+  work: ListChecks,
+  kanban: KanbanSquare,
+  git: FolderGit2,
+  planning: Orbit,
+  telemetry: BarChart3,
+  quota: Gauge,
+  nodes: Server,
+  chat: MessageSquare
+};
+
 /** The top navbar: each entry fills the main panel. A group opens on its
- * first page and lists the rest as tabs above the page. Exported so the
- * command registry derives page shortcuts from this one list. */
-export const mainItems: NavGroup[] = [
-  { id: 'overview', label: 'Overview', icon: LayoutDashboard },
-  { id: 'agentpool', label: 'Agents', icon: Users },
-  { id: 'work', label: 'Factory', icon: ListChecks },
-  { id: 'kanban', label: 'Kanban', icon: KanbanSquare },
-  { id: 'git', label: 'Projects', icon: FolderGit2, tabs: [
-    { id: 'git', label: 'Git', icon: GitBranch },
-    { id: 'planning', label: 'Planning', icon: Orbit }
-  ] },
-  { id: 'telemetry', label: 'Usage', icon: BarChart3, menu: true, tabs: [
-    { id: 'telemetry', label: 'Telemetry', icon: BarChart3 },
-    { id: 'quota', label: 'Quota', icon: Gauge }
-  ] },
-  { id: 'nodes', label: 'Fleet', icon: Server }
-];
+ * first page and lists the rest as tabs above the page. */
+const mainItems: NavGroup[] = MAIN_NAV.map((entry) => ({
+  id: entry.id,
+  label: entry.label,
+  icon: NAV_ICONS[entry.id],
+  menu: entry.id === 'telemetry',
+  tabs: entry.tabs?.map((tab) => ({ id: tab.id, label: tab.label, icon: NAV_ICONS[tab.id] }))
+}));
 
 const groupOf = (page: MainPage) => mainItems.find((group) => group.id === page || group.tabs?.some((tab) => tab.id === page));
 

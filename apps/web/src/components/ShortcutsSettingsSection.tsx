@@ -1,15 +1,19 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Keyboard, RotateCcw } from 'lucide-react';
 import { COMMAND_DEFS } from '../lib/commands.js';
-import { comboKey, eventToCombo, findConflicts, formatCombo, hasModifier, isMacPlatform, resolveBindings } from '../lib/shortcuts.js';
+import { combosEqual, comboKey, eventToCombo, findConflicts, formatCombo, hasModifier, isMacPlatform, parseCombo, PLAIN_KEY_ALLOWLIST, resolveBindings } from '../lib/shortcuts.js';
 import { useUiStore } from '../store/uiStore.js';
 
 /**
  * Settings card for remapping shortcuts. Bindings persist in localStorage
  * (`gah-shortcuts`) like the other per-user web settings. Recording captures
- * the next keydown (Escape cancels, a modified Backspace unassigns); conflicts
- * between current bindings are detected and shown, and each row plus the
- * whole list can be reset to defaults.
+ * the next keydown (Escape cancels, a modified Backspace unassigns) and
+ * validates before saving: the combo must round-trip through the same parser
+ * the loader uses, and it needs a modifier unless the key is on the plain-key
+ * allow-list. A conflict with another command is shown with that command's
+ * label and confirmed before the binding is saved. Conflicts between current
+ * bindings are detected and shown, and each row plus the whole list can be
+ * reset to defaults.
  */
 export function ShortcutsSettingsSection() {
   const remaps = useUiStore((state) => state.shortcutRemaps);
@@ -24,6 +28,8 @@ export function ShortcutsSettingsSection() {
     [bindings]
   );
   const [recordingId, setRecordingId] = useState<string | null>(null);
+  const [recordError, setRecordError] = useState<string | null>(null);
+  const [pendingConflict, setPendingConflict] = useState<{ id: string; combo: string; otherLabel: string } | null>(null);
 
   useEffect(() => {
     if (!recordingId) return;
@@ -32,16 +38,41 @@ export function ShortcutsSettingsSection() {
       event.stopPropagation();
       if (event.key === 'Escape') {
         setRecordingId(null);
+        setRecordError(null);
         return;
       }
       const combo = eventToCombo(event, isMac);
       if (!combo) return;
-      setShortcutBinding(recordingId, combo.key === 'backspace' && hasModifier(combo) ? null : comboKey(combo));
+      const key = comboKey(combo);
+      const parsed = parseCombo(key);
+      if (!parsed || !combosEqual(parsed, combo)) {
+        setRecordError('That key cannot be saved as a shortcut.');
+        setRecordingId(null);
+        return;
+      }
+      if (!hasModifier(combo) && !PLAIN_KEY_ALLOWLIST.has(combo.key)) {
+        setRecordError(`Use a modifier (${isMac ? '⌘/⌥' : 'Ctrl/Alt'}) — plain keys are limited to: ${[...PLAIN_KEY_ALLOWLIST].join(', ')}.`);
+        setRecordingId(null);
+        return;
+      }
+      if (combo.key === 'backspace' && hasModifier(combo)) {
+        setShortcutBinding(recordingId, null);
+        setRecordingId(null);
+        return;
+      }
+      // Show the conflicting command's label before saving, not after.
+      const conflicting = COMMAND_DEFS.find((def) => def.id !== recordingId && bindings[def.id] && combosEqual(bindings[def.id]!, combo));
+      if (conflicting) {
+        setPendingConflict({ id: recordingId, combo: key, otherLabel: conflicting.label });
+        setRecordingId(null);
+        return;
+      }
+      setShortcutBinding(recordingId, key);
       setRecordingId(null);
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [recordingId, isMac, setShortcutBinding]);
+  }, [recordingId, isMac, bindings, setShortcutBinding]);
 
   return (
     <section className="card-padded max-w-2xl" aria-labelledby="shortcuts-settings-title">
@@ -64,11 +95,19 @@ export function ShortcutsSettingsSection() {
         <p role="alert" className="badge-warning mb-3 px-2.5 py-1.5 text-xs">
           {conflicts.map((conflict) => (
             <span key={comboKey(conflict.combo)} className="block">
-              {formatCombo(conflict.combo, isMac)} is bound to {conflict.ids.join(' and ')}.
+              {formatCombo(conflict.combo, isMac)} is bound to {conflict.ids.map((id) => COMMAND_DEFS.find((def) => def.id === id)?.label ?? id).join(' and ')}.
             </span>
           ))}
         </p>
       )}
+      {pendingConflict && (
+        <p role="alert" className="badge-warning mb-3 flex flex-wrap items-center gap-2 px-2.5 py-1.5 text-xs">
+          <span>{formatCombo(parseCombo(pendingConflict.combo)!, isMac)} already runs “{pendingConflict.otherLabel}”.</span>
+          <button type="button" className="btn-secondary !px-2 !py-0.5 text-[11px]" onClick={() => { setShortcutBinding(pendingConflict.id, pendingConflict.combo); setPendingConflict(null); }}>Overwrite</button>
+          <button type="button" className="btn-secondary !px-2 !py-0.5 text-[11px]" onClick={() => setPendingConflict(null)}>Cancel</button>
+        </p>
+      )}
+      {recordError && <p role="alert" className="badge-warning mb-3 px-2.5 py-1.5 text-xs">{recordError}</p>}
       <ul className="divide-y divide-subtle rounded-md border border-subtle">
         {COMMAND_DEFS.map((def) => {
           const binding = bindings[def.id];
@@ -83,7 +122,7 @@ export function ShortcutsSettingsSection() {
                 </kbd>
                 <button type="button" className="btn-secondary !px-2 !py-0.5 text-[11px]"
                   aria-label={recording ? `Cancel recording for ${def.label}` : `Change shortcut for ${def.label}`}
-                  onClick={() => setRecordingId(recording ? null : def.id)}>
+                  onClick={() => { setRecordingId(recording ? null : def.id); setRecordError(null); setPendingConflict(null); }}>
                   {recording ? 'Cancel' : 'Change'}
                 </button>
                 {customized && (

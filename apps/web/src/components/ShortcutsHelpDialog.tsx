@@ -8,11 +8,20 @@ const GROUP_TITLES: Record<string, string> = { palette: 'Commands', shortcuts: '
 /**
  * Shortcuts help view: every registered command with its current binding
  * (remaps applied), grouped by command family. Native modal dialog, so focus
- * is trapped and Escape closes it.
+ * is trapped and Escape closes it; always mounted and closed via close() so
+ * focus returns to the opener.
  */
-export function ShortcutsHelpDialog({ onClose, commands, remaps }: { onClose: () => void; commands: Command[]; remaps: Record<string, string | null> }) {
+export function ShortcutsHelpDialog({ open, onClose, commands, remaps }: { open: boolean; onClose: () => void; commands: Command[]; remaps: Record<string, string | null> }) {
   const dialog = useRef<HTMLDialogElement>(null);
-  useEffect(() => { dialog.current?.showModal(); }, []);
+  useEffect(() => {
+    const element = dialog.current;
+    if (!element) return;
+    if (open) {
+      if (!element.open) element.showModal();
+    } else if (element.open) {
+      element.close();
+    }
+  }, [open]);
   const isMac = useMemo(() => isMacPlatform(), []);
   const bindings = useMemo(() => resolveBindings(commands, remaps), [commands, remaps]);
 
@@ -33,7 +42,7 @@ export function ShortcutsHelpDialog({ onClose, commands, remaps }: { onClose: ()
       <div className="flex max-h-[80dvh] flex-col">
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-subtle p-4">
           <h2 className="text-sm font-semibold text-primary">Keyboard shortcuts</h2>
-          <button type="button" onClick={onClose} aria-label="Close shortcuts help" className="inline-flex min-h-11 min-w-11 items-center justify-center text-muted hover:text-primary">
+          <button type="button" onClick={() => dialog.current?.close()} aria-label="Close shortcuts help" className="inline-flex min-h-11 min-w-11 items-center justify-center text-muted hover:text-primary">
             <X size={16} aria-hidden="true" />
           </button>
         </div>
