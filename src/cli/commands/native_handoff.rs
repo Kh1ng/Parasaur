@@ -152,14 +152,19 @@ pub fn run(args: Args) -> Result<()> {
             let input: Input = serde_json::from_slice(&bytes)
                 .map_err(|_| anyhow::anyhow!("Invalid native planning input"))?;
             let cfg = crate::config::load(config_path.as_deref())?;
-            println!(
-                "{}",
-                serde_json::to_string(&crate::dispatch::plan_native(
-                    &cfg,
-                    &input.request,
-                    &input.catalog
-                )?)?
-            );
+            let planned = match crate::dispatch::plan_native(&cfg, &input.request, &input.catalog) {
+                Ok(planned) => serde_json::to_string(&planned)?,
+                Err(error) => {
+                    let Some(refusal) = error
+                        .chain()
+                        .find_map(|cause| cause.downcast_ref::<crate::routing::RouteError>())
+                    else {
+                        return Err(error);
+                    };
+                    serde_json::to_string(&serde_json::json!({"routing_refusal": refusal}))?
+                }
+            };
+            println!("{planned}");
         }
         #[cfg(target_os = "linux")]
         Command::ReleaseReservation {

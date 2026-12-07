@@ -209,6 +209,137 @@ fn capacity_deferred_gitlab_mr_does_not_starve_another_repair() {
 }
 
 #[test]
+fn permanent_native_route_refusal_gates_only_that_work_item() {
+    let (tmp, mut cfg) = crate::ledger::test_util::test_config();
+    cfg.defaults.artifact_root = tmp.path().display().to_string();
+    let mut profile = crate::ledger::test_util::profile();
+    profile.artifact_root = tmp.path().display().to_string();
+    cfg.profiles.insert("real".into(), profile);
+    let args: crate::dispatch::DispatchArgs = serde_json::from_value(serde_json::json!({
+        "profile":"real","mode":"fix","backend":"auto","target":"docs/ticket.md",
+        "current_branch":false,"dry_run":false,"retries":2,"allow_draft_fail":false,
+        "prod":false,"issue_intake_override":false,"allow_unknown_red_baseline":false,
+        "escalate":false,"skip_validation_gate":false,"dispatch_reason":"initial",
+        "work_id":"#155","run_id":uuid::Uuid::new_v4().to_string()
+    }))
+    .unwrap();
+    let refusal = crate::routing::RouteError::NoEligibleBackend {
+        preferred_backend: "codex".into(),
+        preferred_model: Some("fixture-model".into()),
+        skipped: vec![crate::routing::SkippedBackend {
+            backend: "codex".into(),
+            backend_instance: Some("work".into()),
+            model: Some("fixture-model".into()),
+            reason: "already_attempted_after_capability_failure".into(),
+            unavailable_until: None,
+        }],
+        earliest_reset: None,
+    };
+
+    let outcome = super::native_refusal::record_terminal_refusal(
+        &cfg,
+        &args,
+        "dispatch_ticket",
+        Some("#155"),
+        &refusal,
+    )
+    .unwrap()
+    .unwrap();
+
+    assert!(outcome.starts_with("Blocked dispatch_ticket: "));
+    assert!(outcome.contains("already_attempted_after_capability_failure"));
+    let entries = crate::ledger::read_entries(&cfg).unwrap();
+    let gate = crate::ledger::effective_human_gate_from_entries(&entries, "real", "repo", "#155")
+        .expect("permanent routing refusal must become a durable item gate");
+    assert_eq!(
+        gate.reason_code.as_deref(),
+        Some("native_route_unavailable")
+    );
+    assert!(gate
+        .message
+        .as_deref()
+        .is_some_and(|message| message.contains("already_attempted_after_capability_failure")));
+    assert_eq!(
+        gate.routing_diagnostics.unwrap().candidates[0]
+            .skip_reason
+            .as_deref(),
+        Some("already_attempted_after_capability_failure")
+    );
+    let events = crate::events::read_events(&cfg).unwrap();
+    assert!(events.iter().any(|event| {
+        event.event_type == crate::events::EventType::HumanRequired.as_str()
+            && event.work_id.as_deref() == Some("#155")
+            && event.skipped[0].reason == "already_attempted_after_capability_failure"
+    }));
+    assert!(!events
+        .iter()
+        .any(|event| { event.event_type == crate::events::EventType::WorkDeferred.as_str() }));
+
+    let mut snapshot = empty_snapshot();
+    let mut refused = available_ticket("#155");
+    refused.human_required = true;
+    snapshot.available_tickets = vec![refused, available_ticket("#200")];
+    assert_eq!(super::decide_next_action(&snapshot).work_id(), Some("#200"));
+}
+
+#[test]
+fn transient_native_route_refusal_retries_after_bounded_backoff() {
+    let (tmp, mut cfg) = crate::ledger::test_util::test_config();
+    cfg.defaults.artifact_root = tmp.path().display().to_string();
+    let mut profile = crate::ledger::test_util::profile();
+    profile.artifact_root = tmp.path().display().to_string();
+    cfg.profiles.insert("real".into(), profile);
+    let args: crate::dispatch::DispatchArgs = serde_json::from_value(serde_json::json!({
+        "profile":"real","mode":"fix","backend":"auto","target":"docs/ticket.md",
+        "current_branch":false,"dry_run":false,"retries":2,"allow_draft_fail":false,
+        "prod":false,"issue_intake_override":false,"allow_unknown_red_baseline":false,
+        "escalate":false,"skip_validation_gate":false,"dispatch_reason":"initial",
+        "work_id":"#155","run_id":uuid::Uuid::new_v4().to_string()
+    }))
+    .unwrap();
+    let error = anyhow::Error::new(crate::routing::RouteError::NoEligibleBackend {
+        preferred_backend: "codex".into(),
+        preferred_model: Some("fixture-model".into()),
+        skipped: vec![crate::routing::SkippedBackend {
+            backend: "codex".into(),
+            backend_instance: Some("work".into()),
+            model: Some("fixture-model".into()),
+            reason: "max_concurrent_reached".into(),
+            unavailable_until: None,
+        }],
+        earliest_reset: None,
+    });
+    assert!(crate::dispatch::capacity_deferred_error(&error));
+
+    super::record_capacity_deferral(&cfg, &args, "dispatch_ticket", Some("#155"), &error).unwrap();
+    let events = crate::events::read_events(&cfg).unwrap();
+    let mut immediate = empty_snapshot();
+    immediate.available_tickets = vec![available_ticket("#155"), available_ticket("#200")];
+    let suppressed =
+        suppress_recent_capacity_deferrals(&cfg, &mut immediate, &events, &[], "real", "repo");
+    assert!(suppressed.contains("#155"));
+    assert_eq!(
+        super::decide_next_action(&immediate).work_id(),
+        Some("#200")
+    );
+
+    let future = crate::clock::now_utc() + time::Duration::minutes(6);
+    let route_state = route_state_fingerprint(&cfg, "real", future).ok();
+    let after_backoff = super::recently_capacity_deferred_work_ids(
+        &events,
+        &[],
+        "real",
+        "repo",
+        future,
+        route_state.as_deref(),
+    );
+    assert!(
+        !after_backoff.contains("#155"),
+        "transient route refusal is eligible again after the five-minute bound"
+    );
+}
+
+#[test]
 fn capacity_deferral_survives_stuck_action_redispatch() {
     let cfg = controller_config();
     let mut initial = empty_snapshot();

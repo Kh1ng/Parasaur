@@ -82,6 +82,10 @@ pub enum HumanRequiredReason {
     /// operator notified. A valid grant releases the durable hold and the
     /// existing loop re-selects the work automatically.
     ExternalApiApprovalRequired,
+    /// The central found no eligible worker route and the refusal has no
+    /// recovery time. Inspect the skipped routes and explicitly release the
+    /// work-item gate after correcting routing.
+    NativeRouteUnavailable,
     /// Unknown reason - for historical records without a code or genuinely
     /// unclassifiable cases. Missing data is never inferred as a different reason.
     #[default]
@@ -108,6 +112,7 @@ impl HumanRequiredReason {
             Self::StuckLoopGate => "stuck_loop_gate",
             Self::TerminalHarnessFailure => "terminal_harness_failure",
             Self::ExternalApiApprovalRequired => "external_api_approval_required",
+            Self::NativeRouteUnavailable => "native_route_unavailable",
             Self::Unknown => "unknown",
         }
     }
@@ -133,6 +138,7 @@ impl HumanRequiredReason {
             "stuck_loop_gate" => Self::StuckLoopGate,
             "terminal_harness_failure" => Self::TerminalHarnessFailure,
             "external_api_approval_required" => Self::ExternalApiApprovalRequired,
+            "native_route_unavailable" => Self::NativeRouteUnavailable,
             _ => Self::Unknown,
         }
     }
@@ -157,6 +163,7 @@ impl HumanRequiredReason {
             Self::StuckLoopGate,
             Self::TerminalHarnessFailure,
             Self::ExternalApiApprovalRequired,
+            Self::NativeRouteUnavailable,
             Self::Unknown,
         ]
     }

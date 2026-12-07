@@ -31,6 +31,8 @@ mod action_execution;
 mod dispatch_policy;
 #[path = "runtime/native_dispatch.rs"]
 mod native_dispatch;
+#[path = "runtime/native_refusal.rs"]
+mod native_refusal;
 pub(crate) use action_execution::{action_dispatch_context, execute_action};
 pub(crate) use native_dispatch::enabled as native_dispatch_enabled;
 #[cfg(unix)]
@@ -1297,26 +1299,33 @@ pub(crate) fn run_dispatch_and_record(
 ) -> Result<Option<String>> {
     if args.route_admission.is_some() && native_dispatch::enabled(cfg)? {
         let offered = native_dispatch::submit(cfg, args);
-        let (run, detail) = match offered {
-            Ok(offered) => (
-                Some(offered.run_id),
-                format!("Deferred {label}: {}", offered.detail),
-            ),
-            Err(error) => (
-                args.run_id.clone(),
-                format!("Deferred {label}: native handoff unconfirmed: {error}"),
-            ),
+        return match offered {
+            Ok(offered) => {
+                let detail = format!("Deferred {label}: {}", offered.detail);
+                crate::events::record_with_run_id_and_reason_code(
+                    cfg,
+                    crate::events::EventType::WorkDeferred,
+                    Some(&args.profile),
+                    work_id,
+                    Some(&offered.run_id),
+                    detail.clone(),
+                    Some("native_handoff"),
+                )?;
+                Ok(Some(detail))
+            }
+            Err(error) => match error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<crate::routing::RouteError>())
+            {
+                Some(route_error) if route_error.is_capacity_deferral() => {
+                    record_capacity_deferral(cfg, args, label, work_id, &error)
+                }
+                Some(route_error) => {
+                    native_refusal::record_terminal_refusal(cfg, args, label, work_id, route_error)
+                }
+                None => native_refusal::defer_unconfirmed(cfg, args, label, work_id, &error),
+            },
         };
-        crate::events::record_with_run_id_and_reason_code(
-            cfg,
-            crate::events::EventType::WorkDeferred,
-            Some(&args.profile),
-            work_id,
-            run.as_deref(),
-            detail.clone(),
-            Some("native_handoff"),
-        )?;
-        return Ok(Some(detail));
     }
     let target_context = args
         .branch

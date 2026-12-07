@@ -465,6 +465,15 @@ pub fn plan_remediation(context: RemediationContext<'_>) -> RemediationPlan {
             "The dispatch reached a terminal harness refusal and declined to retry (e.g. descendant cleanup failed); inspect the work item and the backend/harness state before explicitly releasing its gate",
             retry_budget_actions(profile_name, work_id),
         ),
+        HumanRequiredReason::NativeRouteUnavailable => no_auto(
+            profile_name,
+            work_id,
+            reference,
+            reason_code,
+            RemediationAuthority::Operator,
+            "The central found no eligible worker route with a known recovery time; correct worker routing, then clear attempts to release the gate",
+            retry_budget_actions(profile_name, work_id),
+        ),
         HumanRequiredReason::Unknown => no_auto(
             profile_name,
             work_id,

@@ -190,7 +190,8 @@ impl RouteDecision {
 
 /// A backend+model combination that was considered but not selected, along
 /// with the reason it was skipped.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SkippedBackend {
     pub backend: String,
     pub backend_instance: Option<String>,
@@ -200,7 +201,8 @@ pub struct SkippedBackend {
 }
 
 /// Error returned when routing cannot find an eligible backend+model combination.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RouteError {
     NoEligibleBackend {
         preferred_backend: String,

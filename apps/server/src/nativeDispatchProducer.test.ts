@@ -9,12 +9,13 @@ import { NativeDispatchProducer } from './nativeDispatchProducer.js';
 import { NativeDispatchBroker,type NativeDispatchBinding,type NativeStartGrant } from './nativeDispatchBroker.js';
 import { ClaimsService } from './claimsService.js';
 import type { NativeWorkerHttpTransport } from './nativeWorkerTransport.js';
+import { NativeRouteRefusalError } from './gahCli.js';
 
 function fixture() {
   const root=mkdtempSync(join(tmpdir(),'gah-native-producer-'));chmodSync(root,0o700);
   const claimsPath=join(root,'claims.json');let claims=new ClaimsService(claimsPath);
   const request={args:{profile:'test',work_id:'#1',run_id:randomUUID(),mode:'fix',backend:'auto',retries:2,dispatch_reason:'initial'}};
-  let plans=0,preparations=0,stages=0,starts=0,failPreparation=false,loseReply=false;
+  let plans=0,preparations=0,stages=0,starts=0,failPreparation=false,loseReply=false,refuseRoute=false;
   const workers=[{node_id:'worker-a',profiles:['test']},{node_id:'worker-b',profiles:['test']}] as RegisteredNode[];
   const transport={async catalog(scope:{node_id:string;profile:string;repo_id:string;repo:string}):Promise<NativeWorkerCatalog>{
     return {protocol:1,...scope,instances:[{backend_instance:'codex',logical_backend:'codex',enabled:true,executable_ready:true,auth_ready:null,supported_models:['fixture-model']}]};
@@ -31,7 +32,15 @@ function fixture() {
   broker=new NativeDispatchBroker(deps());
   const producer=()=>new NativeDispatchProducer({root,centralUrl:'https://central.invalid',coordinatorId:'central',claims,broker,workers:()=>workers,
     profiles:async()=>[{name:'test',repo_id:'repo',repo:'owner/repo'}] as ProfileSummary[],transport,
-    plan:async request=>{plans++;return {args:{...request.args,backend:'codex',model:'fixture-model'}};},
+    plan:async request=>{
+      plans++;
+      if(refuseRoute) throw new NativeRouteRefusalError({
+        kind:'no_eligible_backend',preferred_backend:'codex',preferred_model:'fixture-model',
+        skipped:[{backend:'codex',backend_instance:'work',model:'fixture-model',reason:'already_attempted_after_capability_failure',unavailable_until:null}],
+        earliest_reset:null
+      });
+      return {args:{...request.args,backend:'codex',model:'fixture-model'}};
+    },
     prepare:async options=>{
       preparations++;if(failPreparation)throw Error('PRIVATE_PREPARATION_FAILURE');
       const args=JSON.parse((await import('node:fs')).readFileSync(options.requestFile,'utf8')).args;
@@ -50,6 +59,7 @@ function fixture() {
   return {root,request,workers,get producer(){return current;},get broker(){return broker;},get claims(){return claims;},
     get plans(){return plans;},get preparations(){return preparations;},get stages(){return stages;},get starts(){return starts;},
     failPreparation(){failPreparation=true;},loseReply(){loseReply=true;},
+    refuseRoute(){refuseRoute=true;},
     reload(){claims=new ClaimsService(claimsPath);broker=new NativeDispatchBroker(deps());current=producer();return current;}};
 }
 test('producer reserves ownership without staging until explicit controller activation',async()=>{
@@ -80,4 +90,15 @@ test('worker selection avoids unrelated native load and never adopts an ordinary
   assert.equal((await f.producer.reserve(f.request)).binding.node_id,'worker-b');
   const held=fixture();held.claims.acquire('legacy-worker','test','#1');
   await assert.rejects(held.producer.reserve(held.request),/existing dispatch/);assert.equal(held.plans,0);assert.equal(held.preparations,0);
+});
+test('all worker route refusals retain structured diagnostics instead of an opaque 409',async()=>{
+  const f=fixture();f.refuseRoute();
+  await assert.rejects(f.producer.reserve(f.request),error=>{
+    assert.ok(error instanceof NativeRouteRefusalError);
+    assert.equal(error.routeError.kind,'no_eligible_backend');
+    assert.equal(error.routeError.skipped.length,2);
+    assert.ok(error.routeError.skipped.every(route=>route.reason==='already_attempted_after_capability_failure'));
+    return true;
+  });
+  assert.equal(f.plans,2);assert.equal(f.preparations,0);assert.equal(f.stages,0);
 });

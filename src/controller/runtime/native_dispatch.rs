@@ -50,13 +50,25 @@ fn request(cfg: &GahConfig, path: &str, body: &serde_json::Value) -> Result<Vec<
         .context("Central native service credential unavailable")?;
     let response =
         crate::curl_http::request_controller(url.as_str(), &serde_json::to_string(body)?, &token)?;
-    ensure!(
-        response.status == 200,
-        "Central native {path} unconfirmed (HTTP {}{})",
-        response.status,
-        refusal_reason(&response.body)
-    );
+    if response.status != 200 {
+        if path == "reserve" {
+            if let Some(route_error) = route_refusal(&response.body) {
+                return Err(route_error.into());
+            }
+        }
+        anyhow::bail!(
+            "Central native {path} unconfirmed (HTTP {}{})",
+            response.status,
+            refusal_reason(&response.body)
+        );
+    }
     Ok(response.body)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn route_refusal(body: &[u8]) -> Option<crate::routing::RouteError> {
+    let response: serde_json::Value = serde_json::from_slice(body).ok()?;
+    serde_json::from_value(response.get("route_error")?.clone()).ok()
 }
 
 /// The central's stated reason for refusing, so the loop's log says what to fix.

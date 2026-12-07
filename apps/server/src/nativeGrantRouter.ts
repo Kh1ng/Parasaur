@@ -3,7 +3,7 @@ import rateLimit from 'express-rate-limit';
 import { requireOwner } from './authMiddleware.js';
 import { isNativeRunId, type NativeDispatchBroker, type NativeStartGrant, type NativeOperationRequest, type NativeAcknowledgementRequest } from './nativeDispatchBroker.js';
 import type { NativeDispatchProducer } from './nativeDispatchProducer.js';
-import type { NativeJobRequest } from './gahCli.js';
+import { NativeRouteRefusalError, type NativeJobRequest } from './gahCli.js';
 
 /** Why a controller request was refused, for the owner who has to act on it.
  * These routes are owner-only, so the reason goes back to the caller and into
@@ -28,7 +28,10 @@ export function nativeGrantRouter(deps: {
   router.post('/reserve',async(req,res)=>{
     if(!deps.producer) return void res.status(503).json({error:'Native controller preparation unavailable'});
     try {res.set('Cache-Control','no-store').json(await deps.producer.reserve(req.body as NativeJobRequest));}
-    catch (error) {res.status(409).json({error:'Native preparation unconfirmed; inspect its original work/run',reason:refusal('reserve',error)});}
+    catch (error) {
+      const route_error=error instanceof NativeRouteRefusalError?error.routeError:undefined;
+      res.status(409).json({error:'Native preparation unconfirmed; inspect its original work/run',reason:refusal('reserve',error),...(route_error?{route_error}:{})});
+    }
   });
   const holds:RequestHandler=(req,res)=>{
     const profile=req.method==='POST'?req.body?.profile:req.query.profile;

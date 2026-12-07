@@ -10,9 +10,21 @@ import { NativeDispatchBroker,isNativeRunId,nativeRunPath,type NativeDispatchVie
 import { NativeWorkerHttpTransport } from './nativeWorkerTransport.js';
 import { nativeBinding,openNativeFile } from './nativeWorkerContext.js';
 import { writeFileAtomic } from './atomicFile.js';
-import { runPlanNativeJob,runPrepareNativeJob,type NativeJobRequest } from './gahCli.js';
+import { NativeRouteRefusalError,runPlanNativeJob,runPrepareNativeJob,type NativeJobRequest,type NativeRouteRefusal } from './gahCli.js';
 
 interface Preparation {version:1;profile:string;work_id:string;run_id:string;node_id:string;phase:'preparing'|'prepared'}
+function mergeRouteRefusals(errors:NativeRouteRefusal[]):NativeRouteRefusal|undefined {
+  const first=errors[0];
+  if(!first || errors.some(error=>error.kind!==first.kind)) return;
+  const skipped=errors.flatMap(error=>error.skipped);
+  if(first.kind==='no_eligible_backend') {
+    const resets=errors.flatMap(error=>error.kind==='no_eligible_backend'&&error.earliest_reset?[error.earliest_reset]:[]);
+    const times=resets.map(Date.parse).filter(Number.isFinite);
+    const earliest=times.length?new Date(Math.min(...times)).toISOString():resets[0]??null;
+    return {...first,skipped,earliest_reset:earliest};
+  }
+  return {...first,skipped};
+}
 const read=<T>(path:string):T=>{const fd=openNativeFile(path);try{return JSON.parse(readFileSync(fd).toString()) as T;}finally{closeSync(fd);}};
 function directory(path:string):void {
   if(!existsSync(path)) mkdirSync(path,{mode:0o700});
@@ -97,6 +109,7 @@ export class NativeDispatchProducer {
     if(workers.length===0) throw Error(`No registered worker declares profile '${scope.profile}'`);
     let selected:{node:RegisteredNode;request:NativeJobRequest}|undefined;
     const refused:string[]=[];
+    const routeRefusals:NativeRouteRefusal[]=[];
     for(const node of workers) {
       try {
         const catalog=await this.deps.transport.catalog({node_id:node.node_id,profile:scope.profile,repo_id:profile.repo_id,repo:profile.repo},AbortSignal.timeout(5000));
@@ -106,9 +119,14 @@ export class NativeDispatchProducer {
       } catch (error) {
         // Only a compatible worker with a canonical route may receive context.
         refused.push(`${node.display_name||node.node_id}:${error instanceof Error?error.message:String(error)}`);
+        if(error instanceof NativeRouteRefusalError) routeRefusals.push(error.routeError);
       }
     }
-    if(!selected) throw Error(`No compatible worker has an eligible native route (${refused.join('; ')})`);
+    if(!selected) {
+      const routeRefusal=routeRefusals.length===workers.length?mergeRouteRefusals(routeRefusals):undefined;
+      if(routeRefusal) throw new NativeRouteRefusalError(routeRefusal);
+      throw Error(`No compatible worker has an eligible native route (${refused.join('; ')})`);
+    }
     const preparation:Preparation={version:1,profile:scope.profile,work_id:scope.work,run_id:scope.run,node_id:selected.node.node_id,phase:'preparing'};
     const run=nativeRunPath(this.deps.root,scope.run);directory(run);
     // Index intent precedes the potentially large context copy. A partial
