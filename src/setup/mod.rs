@@ -161,7 +161,41 @@ impl wizard::Effects for SystemEffects {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
             Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
         };
+        // The same audited, revisioned write the Settings route makes
+        // (apps/server/src/server.ts): bump policyRevision so an open
+        // Settings tab gets a conflict, and record who changed what.
+        let from = match settings
+            .get("permissionMode")
+            .and_then(|value| value.as_str())
+        {
+            Some("ask") => "supervised",
+            Some("bypass") => "auto",
+            Some(mode @ ("supervised" | "auto-edits" | "auto" | "full-access")) => mode,
+            _ => "supervised",
+        }
+        .to_string();
+        let revision = settings
+            .get("policyRevision")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0);
+        let mut audit = settings
+            .get("policyAudit")
+            .and_then(|value| value.as_array())
+            .cloned()
+            .unwrap_or_default();
+        audit.push(serde_json::json!({
+            "at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            "actor": "owner",
+            "origin": "gah setup",
+            "field": "permissionMode",
+            "from": from,
+            "to": mode.stored(),
+        }));
+        let keep = audit.len().saturating_sub(200);
         settings.insert("permissionMode".into(), mode.stored().into());
+        settings.insert("policyRevision".into(), (revision + 1).into());
+        settings.insert("policyAudit".into(), audit.split_off(keep).into());
+        settings.remove("legacyBypassNotice");
         let parent = path.parent().context("settings path has no parent")?;
         std::fs::create_dir_all(parent)?;
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
@@ -170,6 +204,12 @@ impl wizard::Effects for SystemEffects {
         temp.persist(&path)
             .map_err(|error| error.error)
             .with_context(|| format!("replacing {}", path.display()))?;
+        // The server treats a missing file as a lost policy once this exists.
+        let mut marker = path.clone().into_os_string();
+        marker.push(".present");
+        if !Path::new(&marker).exists() {
+            std::fs::write(&marker, "A manager chat settings file has been written here; if it goes missing, every chat asks for each action.\n")?;
+        }
         Ok(())
     }
 
@@ -393,12 +433,25 @@ mod tests {
         SystemEffects
             .set_chat_permissions(source.path(), ChatPermissions::Ask)
             .unwrap();
-        let stored: serde_json::Value =
+        let mut stored: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        // Setup writes the same audited, revisioned policy the Settings page
+        // does, so an open Settings tab cannot overwrite it unnoticed.
+        let at = stored["policyAudit"][0]["at"].clone();
+        assert!(at.as_str().is_some_and(|at| at.ends_with('Z')));
+        stored["policyAudit"][0]["at"] = serde_json::json!("now");
         assert_eq!(
             stored,
-            serde_json::json!({"defaultBackend": "codex", "permissionMode": "ask"})
+            serde_json::json!({
+                "defaultBackend": "codex",
+                "permissionMode": "supervised",
+                "policyRevision": 1,
+                "policyAudit": [{"at": "now", "actor": "owner", "origin": "gah setup", "field": "permissionMode", "from": "auto", "to": "supervised"}]
+            })
         );
+        assert!(path
+            .with_file_name("manager-chat-settings.json.present")
+            .exists());
         std::fs::write(&path, "not json").unwrap();
         assert!(SystemEffects
             .set_chat_permissions(source.path(), ChatPermissions::Bypass)

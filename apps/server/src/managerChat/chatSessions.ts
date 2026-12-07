@@ -96,13 +96,13 @@ function readIndex(profile: string, opts?: ChatSessionStoreOptions): ChatSession
 
 /** Writes the index. A chat's permissionMode always comes from the index on
  * disk, read here with no await before the write, except for the one session
- * whose mode `modeFor` names: callers often write snapshots taken before
+ * sessions whose mode `modeFor` names: callers often write snapshots taken before
  * awaited work, and a worker's summary must never set a mode. */
-function writeIndex(profile: string, sessions: ChatSessionSummary[], opts?: ChatSessionStoreOptions, modeFor?: string): void {
+function writeIndex(profile: string, sessions: ChatSessionSummary[], opts?: ChatSessionStoreOptions, modeFor?: ReadonlySet<string>): void {
   const path = indexPath(profile, opts);
   const stored = new Map(readIndex(profile, opts).map((session) => [session.id, session]));
   const merged = sessions.map((session) => {
-    if (session.id === modeFor) return session;
+    if (modeFor?.has(session.id)) return session;
     const { permissionMode: _mode, permissionModeChange: _change, ...rest } = session;
     const { permissionMode, permissionModeChange } = stored.get(session.id) ?? {};
     return { ...rest, ...(permissionMode == null ? {} : { permissionMode }), ...(permissionModeChange ? { permissionModeChange } : {}) };
@@ -338,6 +338,33 @@ export function listAllChatSessions(opts?: ChatSessionStoreOptions): { profile: 
   return projects.sort((a, b) => a.profile.localeCompare(b.profile));
 }
 
+/** Returns every chat, live or archived, whose stored mode is above
+ * supervised to inheriting, recording who did it. Used when the owner
+ * restores a policy that was lost: a stored mode set under a ceiling that no
+ * longer exists must not come back above it. */
+export function resetElevatedPermissionModes(change: NonNullable<ChatSessionSummary['permissionModeChange']>, opts?: ChatSessionStoreOptions): { profile: string; sessionId: string }[] {
+  let dirs: string[] = [];
+  try {
+    dirs = readdirSync(stateBase(opts)).filter((entry) => entry.startsWith('project-'));
+  } catch {
+    return [];
+  }
+  const reset: { profile: string; sessionId: string }[] = [];
+  for (const dir of dirs) {
+    const profile = decodeURIComponent(dir.slice('project-'.length));
+    const elevated = new Set<string>();
+    const sessions = readIndex(profile, opts).map((session) => {
+      if (!session.permissionMode || session.permissionMode === 'supervised') return session;
+      elevated.add(session.id);
+      reset.push({ profile, sessionId: session.id });
+      const { permissionMode: from, ...rest } = session;
+      return { ...rest, permissionModeChange: { ...change, from } };
+    });
+    if (elevated.size > 0) writeIndex(profile, sessions, opts, elevated);
+  }
+  return reset;
+}
+
 export function getSession(profile: string, sessionId: string, opts?: ChatSessionStoreOptions): ChatSessionSummary | null {
   return readIndex(profile, opts).find((s) => s.id === sessionId) ?? null;
 }
@@ -370,7 +397,7 @@ export function updateSession(
     session.title = patch.title;
     session.titleSuggestion = patch.titleSuggestion;
   }
-  writeIndex(profile, sessions, opts, patch.permissionMode !== undefined ? sessionId : undefined);
+  writeIndex(profile, sessions, opts, patch.permissionMode !== undefined ? new Set([sessionId]) : undefined);
   return session;
 }
 

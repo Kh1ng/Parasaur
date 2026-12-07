@@ -620,6 +620,18 @@ test('tool calls stream as structured events and permissions round-trip through 
     assert.equal(lowered.session.permissionMode, 'supervised');
     assert.equal((await loweredReply).reply, 'permission reject-once', 'the pending auto-approval was rechecked and asked');
 
+    // PR #1759 re-check: the same while the auto-approval's decision is
+    // being journaled, the last write before the answer is sent.
+    setChatPermissionMode(profile, sessionId, null, { kind: 'owner' });
+    const decisionHeld = delayPermissionWrite(t, undefined, 'permission/decision');
+    const lateReply = request(client, 'manager.chat.reply', 'turn-lowered-late', {
+      type: 'manager.chat.send', requestId: 'turn-lowered-late', profile, sessionId,
+      message: 'ask permission {"kind":"edit","path":"README.md"}'
+    } satisfies ClientMessage);
+    await decisionHeld;
+    setChatPermissionMode(profile, sessionId, 'supervised', { kind: 'owner' });
+    assert.equal((await lateReply).reply, 'permission reject-once', 'the approval was rechecked after its journal write');
+
     // A chat-level mode applies under the global default and stays under the
     // project ceiling, end to end.
     writeFileSync(process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH!, JSON.stringify({ permissionMode: 'supervised', projectPermissions: { [profile]: { ceiling: 'auto-edits' } } }));
@@ -637,16 +649,21 @@ test('tool calls stream as structured events and permissions round-trip through 
     writeFileSync(process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH!, JSON.stringify({ permissionMode: 'full-access' }));
     setChatPermissionMode(profile, sessionId, null, { kind: 'owner' });
     const device = { kind: 'device' as const, id: 'phone' };
-    const refused: string[] = [];
+    const offered: string[][] = [];
+    let alwaysAnswered: boolean | undefined;
     const deviceTurn = await sendManagerChatMessage(profile, 'ask permission {"kind":"edit","path":"README.md","always":true}', 'turn-device', sessionId, undefined, undefined, {
       initiator: device,
       onPermission: async (event) => {
-        await respondManagerChatPermission(profile, sessionId, event.permissionId, 'allow-always', device).catch((error: Error) => { refused.push(error.message); });
+        offered.push(event.options.map((option) => option.optionId));
+        alwaysAnswered = await respondManagerChatPermission(profile, sessionId, event.permissionId, 'allow-always', { kind: 'owner' });
         await respondManagerChatPermission(profile, sessionId, event.permissionId, 'reject-once', device);
       }
     });
     assert.equal(deviceTurn.turn.text, 'permission reject-once', 'a non-owner turn is asked even under full access');
-    assert.match(refused[0] ?? '', /owner/, 'a non-owner cannot grant a persistent allowance');
+    // An "always" grant would carry into later turns any principal starts,
+    // through the backend's own session rules or settings: never offered.
+    assert.deepEqual(offered, [['allow-once', 'reject-once']]);
+    assert.equal(alwaysAnswered, false, 'not even the owner can answer with an option that was not offered');
     const ownerTurn = await sendManagerChatMessage(profile, 'ask permission {"kind":"edit","path":"/etc/hosts","always":true}', 'turn-owner', sessionId, undefined, undefined, { initiator: { kind: 'owner' } });
     assert.equal(ownerTurn.turn.text, 'permission allow-once', 'an owner turn under full access approves once, never always');
     writeFileSync(process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH!, JSON.stringify({ permissionMode: 'auto' }));

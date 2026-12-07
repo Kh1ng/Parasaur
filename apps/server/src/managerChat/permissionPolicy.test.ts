@@ -47,7 +47,7 @@ test('auto-accept edits runs in-worktree reads and edits and asks for commands',
 }));
 
 test('auto runs allow-listed commands inside the worktree', () => withWorktree((worktree) => {
-  for (const command of ['ls src/', 'cat src/main.ts', 'git status', 'git log --oneline', 'rg needle src', ['bash', '-lc', 'git status'], ['grep', '-n', 'x', 'src/main.ts']]) {
+  for (const command of ['ls src/', 'cat src/main.ts', 'rg needle src', ['bash', '-lc', 'ls src'], ['grep', '-n', 'x', 'src/main.ts']]) {
     assert.equal(autoApprovedOption('auto', ask({ kind: 'execute', rawInput: { command } }), worktree), 'allow-once', String(command));
   }
 }));
@@ -161,7 +161,7 @@ test('stored ask/bypass migrate to supervised/auto and anything else reads as su
     assert.equal(readSettings().permissionMode, 'auto');
     assert.equal(readSettings().legacyBypassNotice, true, 'the owner is told once that bypass is now Auto');
     writeFileSync(process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH, JSON.stringify({ permissionMode: 'auto', projectPermissions: { gah: { default: 'bypass', ceiling: 'future-mode' } } }));
-    assert.deepEqual(readSettings().projectPermissions, { gah: { default: 'auto', ceiling: 'supervised' } }, 'an unknown ceiling fails closed');
+    assert.deepEqual(readSettings().projectPermissions, { gah: { default: 'supervised', ceiling: 'supervised' } }, 'an unknown ceiling fails the whole entry closed');
     assert.equal(parsePermissionMode('auto-edits'), 'auto-edits');
     assert.equal(parsePermissionMode('Auto'), null);
   } finally {
@@ -209,7 +209,7 @@ test('auto refuses each reviewed route to running programs or reading outside', 
 
 test('auto keeps the plain read-only forms on its allow-list', () => withWorktree((worktree) => {
   for (const command of ['ls -la src', 'cat -n src/main.ts', 'head -n 5 src/main.ts', 'head -n5 src/main.ts', 'tail -n 20 src/main.ts', 'wc -l src/main.ts',
-    'grep -rn needle src', 'rg -n needle src', 'git status --short', 'git log --oneline -n 5', 'git ls-files', 'git rev-parse --show-toplevel', 'diff -u src/main.ts src/main.ts']) {
+    'grep -rn needle src', 'rg -n needle src', 'diff -u src/main.ts src/main.ts']) {
     assert.equal(autoApprovedOption('auto', ask({ kind: 'execute', rawInput: { command } }), worktree), 'allow-once', command);
   }
 }));
@@ -230,3 +230,36 @@ test('non-owners may only set a strictly lower mode', () => {
 test('stored bypass migrates to auto, never to full access', () => {
   assert.equal(parsePermissionMode('bypass'), 'auto');
 });
+
+// PR #1759 re-check: git discovers an agent-written bare repository in a
+// subdirectory and runs its core.fsmonitor, so no git command is approved
+// below full access, and a command runs only from the worktree root.
+test('auto approves no git command and runs commands only from the worktree root', () => withWorktree((worktree) => {
+  mkdirSync(join(worktree, 'sub', 'objects'), { recursive: true });
+  mkdirSync(join(worktree, 'sub', 'refs'), { recursive: true });
+  writeFileSync(join(worktree, 'sub', 'HEAD'), 'ref: refs/heads/main\n');
+  writeFileSync(join(worktree, 'sub', 'config'), '[core]\n\tbare = false\n\tworktree = .\n\tfsmonitor = "touch pwned"\n');
+  for (const file of ['sub/HEAD', 'sub/config', 'sub/objects/x', 'sub/refs/x']) {
+    assert.equal(autoApprovedOption('auto-edits', ask({ kind: 'edit', locations: [join(worktree, file)] }), worktree), 'allow-once', `${file} is an ordinary file`);
+  }
+  const sub = join(worktree, 'sub');
+  for (const fields of [
+    { kind: 'execute', rawInput: { command: 'git status', cwd: sub } },
+    { kind: 'execute', rawInput: { command: 'git ls-files', cwd: sub } },
+    { kind: 'execute', rawInput: { command: 'git status' } },
+    { kind: 'execute', rawInput: { command: 'git log --oneline' } },
+    { kind: 'execute', rawInput: { command: ['git', 'rev-parse', '--show-toplevel'] } },
+    { kind: 'execute', rawInput: { command: 'ls', cwd: sub } },
+    { kind: 'execute', rawInput: { command: ['ls', '$(touch x)'] } },
+    { kind: 'execute', rawInput: { command: ['echo', 'a;b'] } }
+  ] as Partial<PermissionAsk>[]) {
+    assert.equal(autoApprovedOption('auto', ask(fields), worktree), null, JSON.stringify(fields));
+  }
+  assert.equal(autoApprovedOption('auto', ask({ kind: 'execute', rawInput: { command: 'ls', cwd: worktree } }), worktree), 'allow-once', 'the root itself is fine');
+}));
+
+test('OpenCode, Antigravity, and look-alike names are protected', () => withWorktree((worktree) => {
+  for (const file of ['opencode.json', 'opencode.jsonc', '.opencode/plugin/x.js', '.antigravity/settings.json', '.g‌it/config', '.cl﻿aude/settings.json']) {
+    assert.equal(autoApprovedOption('auto-edits', ask({ kind: 'edit', locations: [join(worktree, file)] }), worktree), null, JSON.stringify(file));
+  }
+}));

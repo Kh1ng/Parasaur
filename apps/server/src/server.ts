@@ -129,6 +129,7 @@ import {
   chatPermissionMode,
   setChatPermissionMode,
   notePolicyChange,
+  resetElevatedChatModes,
   getChatPreview as getManagerChatPreview,
   setChatPreview as setManagerChatPreview,
   listChatIssuesForProfile as listManagerChatIssues,
@@ -2157,7 +2158,9 @@ export function createServer(
       const body = req.body ?? {};
       const audit: PolicyAuditRecord[] = [];
       const at = new Date().toISOString();
-      const policyChange = body.permissionMode !== undefined || body.projectPermission !== undefined;
+      const origin = `settings page from ${req.ip ?? req.socket.remoteAddress ?? 'an unknown address'}`;
+      const reviewed = body.confirmPolicyReviewed === true;
+      const policyChange = body.permissionMode !== undefined || body.projectPermission !== undefined || reviewed;
       if (policyChange && body.policyRevision !== current.policyRevision) {
         return res.status(409).json({ error: 'stale_policy', message: 'The permission policy changed since this page loaded. Reload and try again.', policyRevision: current.policyRevision });
       }
@@ -2165,7 +2168,7 @@ export function createServer(
       if (body.permissionMode !== undefined) {
         const requested = parsePermissionMode(body.permissionMode);
         if (!requested) return res.status(400).json({ error: 'invalid_permission_mode', message: 'permissionMode must be supervised, auto-edits, auto, or full-access.' });
-        audit.push({ at, actor: 'owner', field: 'permissionMode', from: current.permissionMode, to: requested });
+        audit.push({ at, actor: 'owner', origin, field: 'permissionMode', from: current.permissionMode, to: requested });
         permissionMode = requested;
       }
       const projectPermissions = { ...current.projectPermissions };
@@ -2176,7 +2179,7 @@ export function createServer(
           return res.status(400).json({ error: 'invalid_project_permission', message: 'projectPermission must be { profile, field: default|ceiling, mode: a mode or null }.' });
         }
         const policy = { ...(Object.hasOwn(projectPermissions, profile) ? projectPermissions[profile] : {}) };
-        audit.push({ at, actor: 'owner', field: `project:${profile}:${field}`, from: policy[field as 'default' | 'ceiling'] ?? null, to: requested });
+        audit.push({ at, actor: 'owner', origin, field: `project:${profile}:${field}`, from: policy[field as 'default' | 'ceiling'] ?? null, to: requested });
         if (requested) policy[field as 'default' | 'ceiling'] = requested;
         else delete policy[field as 'default' | 'ceiling'];
         projectPermissions[profile] = policy;
@@ -2192,10 +2195,13 @@ export function createServer(
           ? body.helperRoutes
           : null;
       if (!helperRoutes) return res.status(400).json({ error: 'Invalid helper routes' });
-      // Saving a policy is the owner reviewing it: it clears the unavailable
-      // hold and, with a mode or a dismissal, the bypass notice.
+      // Only an explicit review lifts the unavailable hold: a single saved
+      // field leaves every other project's lost ceiling missing.
       const keepNotice = current.legacyBypassNotice && body.permissionMode === undefined && body.dismissLegacyBypassNotice !== true;
-      const keepUnavailable = current.policyUnavailable && !policyChange;
+      const keepUnavailable = current.policyUnavailable && !reviewed;
+      if (reviewed) audit.push({ at, actor: 'owner', origin, field: 'policyReviewed', from: null, to: null });
+      // Reset first: if the settings write then fails, the hold stays.
+      if (reviewed && current.policyUnavailable) resetElevatedChatModes({ kind: 'owner' });
       writeManagerChatSettings({
         defaultBackend,
         profileOverrides,
@@ -2255,7 +2261,10 @@ export function createServer(
         });
         return;
       }
-      enqueueManagerChatWake(matches[0].name, manager, instruction);
+      // The wake runs with the requester's authority: a paired device's wake
+      // never runs above supervised.
+      const principal = res.locals.authPrincipal;
+      enqueueManagerChatWake(matches[0].name, manager, instruction, principal?.kind === 'owner' ? { kind: 'owner' } : { kind: 'device', id: String(principal?.id ?? 'unknown') });
       res.status(202).json({ accepted: true, profile: matches[0].name });
     } catch (error) {
       res.status(400).json({

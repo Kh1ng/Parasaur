@@ -65,7 +65,7 @@ import { chatRoute, localChatNodeId, rememberWorkspace, type ChatRoute } from '.
 import { restoreProfileSelections } from './profileSelections.js';
 import { reportChatTurn } from '../authHealth.js';
 import { resolveChatProject } from '../projectCatalog.js';
-import { createWorkspace, getSession, sessionBranchName, storeSession } from './chatSessions.js';
+import { createWorkspace, getSession, resetElevatedPermissionModes, sessionBranchName, storeSession } from './chatSessions.js';
 import type { ManagerAdapter } from './registry.js';
 import { chatTitleInput, helperFallback, recordHelperUsage, runHelperTask, type HelperTaskResult } from './helperTasks.js';
 
@@ -436,6 +436,17 @@ export function notePolicyChange(actor: PermissionActor): void {
       console.error(`[managerChat] could not record a policy change in ${active.profile}: ${errorMessage(error)}`);
     }
   }
+}
+
+/** The owner reviewed a policy that had been lost: chats whose stored mode
+ * was above supervised now inherit, and each says so in its transcript. */
+export function resetElevatedChatModes(actor: PermissionActor): number {
+  const reset = resetElevatedPermissionModes({ by: actor.kind, ...(actor.kind === 'device' ? { deviceId: actor.id } : {}), from: null, at: Date.now() }, chatSessionStoreOptions);
+  for (const { profile, sessionId } of reset) {
+    try { recordModeEvent(profile, sessionId, { mode: null, actor, source: 'settings' }); }
+    catch (error) { console.error(`[managerChat] could not record a mode reset in ${profile}: ${errorMessage(error)}`); }
+  }
+  return reset.length;
 }
 
 function lowerNotice(backend: string): string {
@@ -895,7 +906,17 @@ export async function runTurn(
           // request it relays, so their backends run in the strictest mode.
           permissionMode: active.nativeMode = context.route?.remote ? 'supervised' : turnPermissionMode(profile, context.sessionId, active.initiator),
           onToolCall,
-          requestPermission: (request) => new Promise<string>((resolve, reject) => {
+          requestPermission: (asked) => new Promise<string>((resolve, reject) => {
+            // Only one-time answers are offered, to anyone: an "always" grant
+            // or a backend mode switch would outlive this request in the
+            // backend's own session rules or settings and cover later turns
+            // that a non-owner starts.
+            const request = { ...asked, options: asked.options.filter((option) => oneTimeAnswer(option.kind)) };
+            if (request.options.length === 0) {
+              console.warn(`[managerChat] permission "${asked.title}" offered no one-time answer -- declining`);
+              resolve('cancelled');
+              return;
+            }
             // One live permission at a time per turn: the backend blocks
             // until the human answers, the turn is cancelled, or the
             // timeout cancels fail-closed.
@@ -979,7 +1000,14 @@ export async function runTurn(
                 if (decide() !== autoOption) return ask(true);
                 writer.append(decision(autoOption));
                 await writer.flush();
-                resolve(active.cancelled ? cancelled() : autoOption);
+                if (active.cancelled) return resolve(cancelled());
+                // And again after that write, immediately before the answer
+                // goes to the backend: the journal then shows why it asks.
+                if (decide() !== autoOption) {
+                  writer.append({ type: 'harness/error', seq: ++active.seq, turn: active.turnNo, text: 'The permission mode was lowered before this approval was sent, so Parasaur asks instead.', timestamp: Date.now() });
+                  return ask();
+                }
+                resolve(autoOption);
               })
               .catch(reject);
           })
@@ -1073,11 +1101,18 @@ export async function cancelManagerChatTurn(profile: string, sessionId?: string)
 export async function steerManagerChatTurn(
   profile: string,
   message: string,
-  sessionId?: string
+  sessionId: string | undefined,
+  steerer: PermissionActor
 ): Promise<{ outcome: 'injected' }> {
   const key = chatKey(profile, sessionId);
   const active = activeTurns.get(key);
   if (!active) throw new Error('No turn is in flight for this conversation.');
+  // Steering adds instructions to a turn that keeps its starter's authority:
+  // a non-owner may steer only a turn that runs supervised (they may Stop any).
+  const running = Math.max(permissionModeRank(active.nativeMode ?? 'supervised'), permissionModeRank(turnPermissionMode(profile, sessionId, active.initiator)));
+  if (steerer.kind !== 'owner' && running > 0) {
+    throw new Error('Only the owner can steer a turn that runs above Supervised. Stop it, or ask the owner.');
+  }
 
   const result = await (active.adapter ?? resolveAdapter(active.backend)).steerTurn(key, message);
   const sessionOpts = sessionId && sessionId !== 'default' ? { ...logOptions, sessionId } : logOptions;
@@ -1130,12 +1165,13 @@ export async function respondManagerChatPermission(
   return true;
 }
 
-export function enqueueManagerWake(profile: string, backend: string, message: string): void {
+/** Queues a wake turn. It runs with the authority of whoever requested it,
+ * so a paired device's wake runs supervised. */
+export function enqueueManagerWake(profile: string, backend: string, message: string, initiator: PermissionActor): void {
   resolveAdapter(backend);
   const requestId = `wake-${randomUUID()}`;
   void managerWakes.enqueue(JSON.stringify([profile, backend]), retryCount =>
-    // A wake is the server's own configured work, not a remote request.
-    sendManagerChatMessage(profile, message, requestId, undefined, backend, undefined, { wakeRetry: retryCount > 0, initiator: { kind: 'owner' } })
+    sendManagerChatMessage(profile, message, requestId, undefined, backend, undefined, { wakeRetry: retryCount > 0, initiator })
       .finally(() => updatedPublisher?.({ type: 'manager.chat.updated', requestId, profile })));
 }
 

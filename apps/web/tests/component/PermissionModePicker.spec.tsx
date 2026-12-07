@@ -31,3 +31,12 @@ test('a Codex chat labels every mode below full access as sandboxed, not asked',
   await expect(control.locator('option[value="supervised"]')).toHaveText(/Codex: sandboxed, not asked/);
   await expect(control.locator('option[value="full-access"]')).not.toHaveText(/Codex/);
 });
+
+test('a remote or policy-held Codex chat still states what Codex does unasked', async ({ mount, page }) => {
+  await page.route('**/api/manager-chat/settings', (route) => route.fulfill({
+    json: { defaultBackend: 'codex', profileOverrides: {}, availableBackends: [], helperRoutes: [], permissionMode: 'full-access', projectPermissions: {}, policyUnavailable: true }
+  }));
+  const component = await mount(<PermissionModePicker profile="gah" session={{ ...session, backend: 'codex' }} remote onChanged={() => undefined} />);
+  const control = component.getByRole('combobox', { name: 'Permission mode' });
+  await expect(control).toHaveAccessibleDescription(/runs Supervised.*Codex edits files and runs sandboxed commands inside the worktree without asking/);
+});

@@ -555,7 +555,7 @@ async function handleManagerChatCancel(ws: WebSocket, message: Extract<ClientMes
 
 async function handleManagerChatSteer(ws: WebSocket, message: Extract<ClientMessage, { type: 'manager.chat.steer' }>, requestId: string) {
   try {
-    const result = await steerManagerChatTurn(message.profile, message.message, message.sessionId);
+    const result = await steerManagerChatTurn(message.profile, message.message, message.sessionId, webSocketPrincipal(ws));
     ws.send(JSON.stringify({
       type: 'manager.chat.steered',
       requestId,

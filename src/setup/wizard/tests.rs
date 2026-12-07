@@ -634,7 +634,7 @@ fn accepting_the_default_role_sets_up_standalone_so_networking_is_opt_in() {
     assert!(prompter
         .asked
         .iter()
-        .any(|question| question.contains("Skip permission prompts")));
+        .any(|question| question.contains("Use Auto")));
 }
 
 /// #1382: an unattended run keeps the stored mode unless the flag sets it.

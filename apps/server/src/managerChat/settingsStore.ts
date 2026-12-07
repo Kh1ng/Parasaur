@@ -51,6 +51,8 @@ export interface PolicyAuditRecord {
   at: string;
   actor: 'owner' | 'device';
   deviceId?: string;
+  /** Where the change came from: 'gah setup', or the HTTP client's address. */
+  origin?: string;
   /** 'permissionMode', or `project:<profile>:default|ceiling`. */
   field: string;
   from: ManagerChatPermissionMode | null;
@@ -79,9 +81,14 @@ function defaults(): ManagerChatSettings {
 
 export function readSettings(): ManagerChatSettings {
   const path = settingsPath();
-  if (!existsSync(path)) return defaults();
+  if (!existsSync(path)) {
+    if (!existsSync(presenceMarker())) return defaults();
+    console.error(`error: manager chat settings ${path} are missing; every chat asks for each action until the owner reviews the permission policy.`);
+    return { ...defaults(), policyUnavailable: true };
+  }
   try {
     const data = JSON.parse(readFileSync(path, 'utf8'));
+    if (!data || typeof data !== 'object' || Array.isArray(data)) throw new SyntaxError('settings are not a JSON object');
     const projectPermissions = data.projectPermissions === undefined ? {} : parseProjectPermissions(data.projectPermissions);
     return {
       defaultBackend: typeof data.defaultBackend === 'string' ? data.defaultBackend : DEFAULT_BACKEND_ID,
@@ -143,14 +150,16 @@ export function parseProjectPermissions(value: unknown): Record<string, ProjectP
       continue;
     }
     const policy: ProjectPermissionPolicy = {};
+    let unknown = false;
     for (const key of ['default', 'ceiling'] as const) {
       const stored = (raw as Record<string, unknown>)[key];
       if (stored === undefined || stored === null) continue;
       const mode = parsePermissionMode(stored);
       if (mode) policy[key] = mode;
-      else policy.ceiling = 'supervised';
+      else unknown = true;
     }
-    policies[profile] = policy;
+    // Any unrecognised value caps the whole entry, whichever field it was.
+    policies[profile] = unknown ? { default: 'supervised', ceiling: 'supervised' } : policy;
   }
   return policies;
 }
@@ -178,7 +187,14 @@ export function helperRouteFor(profile: string, backend: string, backendInstance
     && route.sourceBackendInstance === backendInstance);
 }
 
+/** Marks that a settings file has existed here, so a later missing file
+ * reads as a lost policy instead of a fresh install. */
+function presenceMarker(): string {
+  return `${settingsPath()}.present`;
+}
+
 export function writeSettings(settings: ManagerChatSettings): void {
+  if (!existsSync(presenceMarker())) writeFileAtomic(presenceMarker(), 'A manager chat settings file has been written here; if it goes missing, every chat asks for each action.\n');
   writeFileAtomic(settingsPath(), JSON.stringify(settings, null, 2));
 }
 

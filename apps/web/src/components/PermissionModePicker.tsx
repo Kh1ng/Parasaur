@@ -11,6 +11,7 @@ import {
   type ManagerChatSettingsSummary
 } from '@git-agent-harness/contracts';
 import { gahApi } from '../api/client.js';
+import { useAutoRefresh } from '../hooks/useAutoRefresh.js';
 
 /** Composer pill for one chat's permission mode. The server decides who may
  * raise it and enforces the project ceiling; this only offers the choices
@@ -29,20 +30,25 @@ export function PermissionModePicker({ profile, session, remote, disabled = fals
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  useEffect(() => {
-    let current = true;
-    gahApi.getManagerChatSettings().then(data => { if (current) setSettings(data); }).catch(() => undefined);
-    return () => { current = false; };
-  }, [profile]);
+  const load = () => { gahApi.getManagerChatSettings().then(setSettings).catch(() => undefined); };
+  useEffect(load, [profile]);
+  // The owner may change the policy elsewhere; show what applies now.
+  useAutoRefresh(load, 5_000);
 
   if (!settings) return null;
   const project = settings.projectPermissions && Object.hasOwn(settings.projectPermissions, profile) ? settings.projectPermissions[profile] : undefined;
   const ceiling = settings.policyUnavailable ? 'supervised' : project?.ceiling ?? 'full-access';
   const mode = settings.policyUnavailable ? 'supervised' : effectivePermissionMode(session.permissionMode, project, settings.permissionMode);
+  // Supervised applies when the policy is unavailable or the chat is remote,
+  // so a backend's own limit for Supervised still applies and is stated.
+  const applied = remote ? 'supervised' : mode;
   const note = error ?? notice
-    ?? (settings.policyUnavailable ? 'The permission policy could not be read, so every request asks until the owner saves it in Settings.'
-      : remote ? 'This chat runs on another machine, so every request asks.'
-      : [settings.legacyBypassNotice ? 'The old "skip prompts" setting is now Auto; see Settings → Chat.' : null, permissionModeLimitation(session.backend, mode)].filter(Boolean).join(' ') || null);
+    ?? ([
+      settings.policyUnavailable ? 'The permission policy could not be read, so every chat runs Supervised until the owner reviews it in Settings.' : null,
+      remote ? 'This chat runs on another machine, so it runs Supervised.' : null,
+      settings.legacyBypassNotice ? 'The old "skip prompts" setting is now Auto; see Settings → Chat.' : null,
+      permissionModeLimitation(session.backend, applied)
+    ].filter(Boolean).join(' ') || null);
   // Codex cannot ask per edit or command below Full access: say so on each such choice.
   const sandboxed = (option: ManagerChatPermissionMode) => session.backend === 'codex' && option !== 'full-access';
 

@@ -184,6 +184,7 @@ test('real HTTP/WS pairing confirms access, rejects CSRF and owner exports, and 
     assert.equal(chatSettings().permissionMode, 'full-access', 'Full access is an explicit owner choice');
     assert.deepEqual(chatSettings().policyAudit.map((record: { field: string; from: string; to: string }) => [record.field, record.from, record.to]),
       [['permissionMode', 'supervised', 'auto'], ['permissionMode', 'auto', 'full-access']], 'each policy change is audited with the change');
+    assert.ok(chatSettings().policyAudit.every((record: { origin?: string }) => /^settings page from /.test(record.origin ?? '')), 'each record names where the change came from');
     assert.equal((await post('/api/manager-chat/backend', { profile: 'paired-test', backendId: 'claude' }, paired)).status, 200);
     assert.equal(chatSettings().permissionMode, 'full-access', 'Unrelated chat-setting writes keep the mode');
 

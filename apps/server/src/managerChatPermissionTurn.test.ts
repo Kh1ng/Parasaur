@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import type { ProfileSummary } from '@git-agent-harness/contracts';
 import { RegistryService } from './registryService.js';
 import { configureChatRouting } from './chatRouting.js';
-import { notePolicyChange, respondManagerChatPermission, sendManagerChatMessage, setSessionLogOptions } from './managerChat/ManagerChatManager.js';
+import { enqueueManagerWake, notePolicyChange, respondManagerChatPermission, sendManagerChatMessage, setSessionLogOptions, steerManagerChatTurn } from './managerChat/ManagerChatManager.js';
 import { resolveAdapter, type ManagerAdapter } from './managerChat/registry.js';
 import { readLog } from './managerChat/sessionLog.js';
 import type { PermissionActor } from './managerChat/permissionPolicy.js';
@@ -73,18 +73,38 @@ test('a turn starts its backend in the initiator\'s mode and records a mid-turn 
   assert.equal(events.length, 1);
   assert.deepEqual(events[0].type === 'permission/mode' && [events[0].effective, events[0].source, events[0].nativeUntilNextTurn], ['supervised', 'settings', 'codex']);
 
+  // A wake runs with the authority of whoever asked for it, and a non-owner
+  // cannot steer an owner's turn that runs above supervised.
+  settings('full-access');
+  const woken = new Promise<void>((resolve) => { started = resolve; });
+  enqueueManagerWake(profile.name, 'codex', 'wake work', { kind: 'device', id: 'phone' });
+  await woken;
+  release();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(modes.at(-1), 'supervised', 'a wake requested by a paired device runs supervised');
+  const steered: string[] = [];
+  Object.assign(codex, { steerTurn: async (_key: string, text: string) => { steered.push(text); return { outcome: 'injected' as const }; } });
+  await turn({ kind: 'owner' }, () => {
+    void steerManagerChatTurn(profile.name, 'device steer', undefined, { kind: 'device', id: 'phone' }).catch((error: Error) => steered.push(`refused: ${error.message}`));
+    void steerManagerChatTurn(profile.name, 'owner steer', undefined, { kind: 'owner' });
+  });
+  assert.equal(modes.at(-1), 'full-access');
+  assert.ok(steered.includes('owner steer'));
+  assert.match(steered.find((text) => text.startsWith('refused')) ?? '', /owner/, 'a device cannot steer a full access owner turn');
+
   // An error inside the policy check asks the human; it never rejects the
   // request without a prompt, and never approves it.
   settings('full-access');
   let decision: string | undefined;
   Object.assign(codex, {
     async runTurn(_conversation: unknown, input: Parameters<ManagerAdapter['runTurn']>[1]) {
-      const options = [{ optionId: 'allow-once', name: 'Allow', kind: 'allow_once' }, { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' }];
+      // The second read of the first option's kind is the classifier's.
       let reads = 0;
-      decision = await input.requestPermission!({ title: 'Edit', locations: [], kind: 'edit', get options() {
-        if (reads++ === 0) throw new Error('policy failure');
-        return options;
-      } });
+      const allow = { optionId: 'allow-once', name: 'Allow', get kind() {
+        if (reads++ === 1) throw new Error('policy failure');
+        return 'allow_once';
+      } };
+      decision = await input.requestPermission!({ title: 'Edit', locations: [], kind: 'edit', options: [allow, { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' }] });
       return { reply: decision, model: null, usage: null };
     }
   });

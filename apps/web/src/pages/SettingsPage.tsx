@@ -20,6 +20,7 @@ import { NODE_CAPACITY_MIN_MIB, NODE_CAPACITY_DEFAULTS, NODE_CAPACITY_CPU_LIMITS
 import type { ManagerChatSettingsSummary, ManagerChatSettingsUpdate, ProfileSummary, GatewaySettingsSummary, MemoryContextPolicy, AdminUpdatePendingInfo, AdminUpdateState, ReleaseChannelStatus, BackendInstanceSummary, HelperRoutePreference, ManagerModelInfo } from '@git-agent-harness/contracts';
 
 const SETTINGS_REFRESH_MS = 60 * 1000;
+const POLICY_REFRESH_MS = 5 * 1000;
 const SETTINGS_SECTIONS_KEY = 'gah.settings.openSections';
 type SettingsSectionId = 'general' | 'skills' | 'memory';
 const SETTINGS_SECTION_IDS: SettingsSectionId[] = ['general', 'skills', 'memory'];
@@ -773,6 +774,9 @@ export function ManagerChatSettingsSection({ configuredProfiles }: { configuredP
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   useWsReconnectRefresh(load);
+  // Another tab, device, or `gah setup` may change the permission policy;
+  // this page must not keep showing (and resubmitting against) an old one.
+  useAutoRefresh(load, POLICY_REFRESH_MS);
 
   const save = async (update: ManagerChatSettingsUpdate) => {
     setLoading(true);
@@ -844,8 +848,10 @@ export function ManagerChatSettingsSection({ configuredProfiles }: { configuredP
 
       {settings.policyUnavailable && (
         <p role="alert" className="text-xs text-critical mb-2">
-          The saved permission policy could not be read, so every chat asks before each action. Choose the default mode
-          and project limits again to restore them.
+          The saved permission policy could not be read, so every chat asks before each action. Set the default mode and
+          each project's default and ceiling below, then confirm. Confirming also returns every chat that had its own mode
+          above Supervised to its project's default.
+          {' '}<button type="button" className="underline hover:text-primary" disabled={loading} onClick={() => save({ confirmPolicyReviewed: true, policyRevision })}>I have reviewed the permission policy</button>
         </p>
       )}
       {settings.legacyBypassNotice && (
@@ -869,8 +875,8 @@ export function ManagerChatSettingsSection({ configuredProfiles }: { configuredP
         Supervised asks before every edit, command, and network request. Auto-accept edits runs file edits inside the
         chat's worktree. Auto also runs read-only commands such as ls, cat, grep, and git status there. Full access never
         asks. A chat can choose its own mode in the composer; only the owner can raise it. Chats on another machine, and
-        turns started from a paired device or a Telegram chat operator, always ask. Owner only.
-        {settings.permissionMode !== 'full-access' && <> For Codex chats: {CODEX_MODE_NOTE}</>}
+        turns started from a paired device or a Telegram chat operator, run Supervised. Owner only. For Codex chats
+        below Full access, including those Supervised turns: {CODEX_MODE_NOTE}
       </p>
 
       {configuredProfiles.length > 0 && (

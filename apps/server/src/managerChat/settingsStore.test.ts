@@ -27,7 +27,7 @@ test('a corrupt settings file is set aside and the conservative defaults apply',
     setBackendForProfile('gah', 'hermes');
     assert.equal(readSettings().profileOverrides.gah, 'hermes');
     assert.equal(logged.mock.callCount(), 1, 'a repaired file is not reported again');
-    assert.deepEqual(readdirSync(dir).sort(), [preserved[0], 'manager-chat-settings.json'].sort(), 'no temporary file is left behind');
+    assert.deepEqual(readdirSync(dir).sort(), [preserved[0], 'manager-chat-settings.json', 'manager-chat-settings.json.present'].sort(), 'no temporary file is left behind');
   } finally {
     if (previous === undefined) delete process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH;
     else process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH = previous;
@@ -81,6 +81,35 @@ test('one malformed project entry fails closed on its own', () => {
     assert.equal(chatModeFromSettings(settings, 'other', null), 'full-access');
     assert.equal(chatModeFromSettings(settings, 'constructor', null), 'full-access', 'inherited object keys are not projects');
     assert.equal(parseProjectPermissions(JSON.parse('{"__proto__":{}}')), null, 'a __proto__ project key is rejected');
+  } finally {
+    if (previous === undefined) delete process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH;
+    else process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH = previous;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// PR #1759 re-check: three more states that resolved open.
+test('a non-object file, a deleted file, and an unknown project default resolve to supervised', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'gah-chat-policy-open-'));
+  const previous = process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH;
+  const path = join(dir, 'manager-chat-settings.json');
+  process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH = path;
+  t.mock.method(console, 'error', () => {});
+  try {
+    for (const body of ['[]', '"x"', '5', 'true']) {
+      writeFileSync(path, body);
+      assert.equal(chatModeFromSettings(readSettings(), 'p', 'full-access'), 'supervised', body);
+      rmSync(path, { force: true });
+      for (const name of readdirSync(dir)) rmSync(join(dir, name), { force: true });
+    }
+    assert.equal(chatModeFromSettings(readSettings(), 'p', 'full-access'), 'full-access', 'a fresh install has no policy to lose');
+    setBackendForProfile('p', 'codex');
+    rmSync(path);
+    assert.equal(chatModeFromSettings(readSettings(), 'p', 'full-access'), 'supervised', 'a settings file that existed and is now missing');
+    for (const name of readdirSync(dir)) rmSync(join(dir, name), { force: true });
+    writeFileSync(path, JSON.stringify({ permissionMode: 'full-access', projectPermissions: { p: { default: 'supervized', ceiling: 'full-access' } } }));
+    assert.equal(chatModeFromSettings(readSettings(), 'p', null), 'supervised', 'an unknown default');
+    assert.equal(chatModeFromSettings(readSettings(), 'p', 'full-access'), 'supervised', 'an unknown value caps the whole entry');
   } finally {
     if (previous === undefined) delete process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH;
     else process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH = previous;

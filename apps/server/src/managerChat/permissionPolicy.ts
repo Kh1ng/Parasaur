@@ -66,13 +66,28 @@ function physicalRelative(target: string, cwd: string): string | null {
 
 /** Path components that hold git metadata or an agent's own settings, which
  * can carry hooks, allow rules, or programs to run. Never approved unasked. */
-const PROTECTED_COMPONENTS = new Set(['.git', '.claude', '.codex', '.vibe', '.gemini', '.agy', '.agent', '.agents', '.mcp.json']);
+const PROTECTED_COMPONENTS = new Set([
+  '.git', '.claude', '.codex', '.vibe', '.mcp.json',
+  // AGY reads workspace rules, skills and workflows from these (its binary
+  // names <workspace_root>/{.agents,_agents,.agent,_agent} and .gemini/).
+  '.gemini', '.agy', '.agent', '.agents', '_agent', '_agents', '.antigravity',
+  // OpenCode project configuration: permission rules, MCP servers, plugins.
+  'opencode.json', 'opencode.jsonc', '.opencode'
+]);
+/** Characters HFS+ and some tools ignore in names, so `.g<ZWNJ>it` can name
+ * `.git`: removed before comparing. */
+const IGNORABLE = /\p{Default_Ignorable_Code_Point}/gu;
 
 /** Inside `worktree` and outside every protected component, compared
  * case-insensitively on the physical path (macOS volumes ignore case). */
 function ordinaryInside(target: string, worktree: string): boolean {
   const relative = physicalRelative(target, worktree);
-  return relative !== null && !relative.split(path.sep).some((part) => PROTECTED_COMPONENTS.has(part.toLowerCase()));
+  return relative !== null && !relative.split(path.sep).some((part) => PROTECTED_COMPONENTS.has(part.replace(IGNORABLE, '').toLowerCase()));
+}
+
+/** The worktree root itself, physically. */
+function isWorktreeRoot(target: string, worktree: string): boolean {
+  return physicalRelative(target, worktree) === '';
 }
 
 /** One backend permission request, as the adapters hand it to the manager. */
@@ -100,10 +115,9 @@ const PATH_KEYS = ['path', 'file_path', 'filePath', 'notebook_path', 'cwd', 'des
 interface CommandRule { short?: string; long?: string[]; valued?: Record<string, RegExp> }
 const COUNT = /^\+?\d{1,6}$/;
 /** The 'auto' mode's whole command allow-list: read-only forms only. Not on
- * it: build and test runners (they run worktree code), `git add` (clean
- * filters, writes the external git directory), `git diff`/`show`/`log -p`
- * (external diff and textconv drivers), `git commit` (hooks), `find`, and
- * `tail -f`. */
+ * it: build and test runners (they run worktree code), `find`, `tail -f`,
+ * and every git command: git discovers a repository the agent can write
+ * (a bare-looking subdirectory) and runs programs its config names. */
 const SAFE_COMMANDS: Record<string, CommandRule> = {
   ls: { short: 'laAhR1trSdF' },
   cat: { short: 'nbsAE' },
@@ -116,16 +130,9 @@ const SAFE_COMMANDS: Record<string, CommandRule> = {
   rg: { short: 'nliIwvcFSsH', long: ['--files', '--hidden', '--fixed-strings', '--ignore-case', '--line-number', '--count', '--files-with-matches', '--no-heading'], valued: { '-m': COUNT, '-A': COUNT, '-B': COUNT, '-C': COUNT } },
   diff: { short: 'uqrNwbB' }
 };
-/** git subcommands that read without running a configured driver, by flag.
- * They still read the owner's own git config (core.fsmonitor), which the
- * agent cannot reach: every path under .git asks. */
-const SAFE_GIT: Record<string, CommandRule> = {
-  status: { short: 'sb', long: ['--short', '--porcelain', '--branch'] },
-  log: { long: ['--oneline', '--name-only', '--name-status', '--decorate', '--no-color'], valued: { '-n': COUNT, '--max-count': COUNT } },
-  'ls-files': { short: 'mdoc', long: ['--others', '--modified', '--cached', '--exclude-standard'] },
-  'rev-parse': { long: ['--show-toplevel', '--abbrev-ref', '--short', '--verify'] }
-};
 const SHELLS = new Set(['sh', 'bash', 'zsh']);
+/** Characters a shell treats specially outside quotes. */
+const SHELL_SPECIAL = /[;&|<>()$`\\*?[\]{}~!#\n\r\t ]/;
 const MAX_COMMAND_CHARS = 4096;
 const MAX_ARGS = 64;
 
@@ -187,6 +194,9 @@ export function autoApprovedOption(mode: ManagerChatPermissionMode, request: Per
   }
   if (request.kind && PATH_KINDS.has(request.kind)) return request.locations.length > 0 ? allow.optionId : null;
   if (mode === 'auto' && request.kind === 'execute') {
+    // Only from the worktree root: a subdirectory can hold files that
+    // change what an allow-listed program does there.
+    if (input.cwd !== undefined && (typeof input.cwd !== 'string' || !isWorktreeRoot(input.cwd, worktree))) return null;
     const argv = commandArgv(input.command);
     return argv && safeCommand(argv, inside) ? allow.optionId : null;
   }
@@ -198,6 +208,12 @@ export function autoApprovedOption(mode: ManagerChatPermissionMode, request: Per
 function commandArgv(command: unknown): string[] | null {
   if (typeof command === 'string') return splitCommand(command);
   if (!Array.isArray(command) || command.length === 0 || !command.every((part) => typeof part === 'string')) return null;
+  // A backend may join the words and hand them to a shell: the same
+  // characters a shell treats specially ask in either form.
+  if ((command as string[]).some((part) => SHELL_SPECIAL.test(part))) {
+    const [program, flag] = command as string[];
+    if (!(SHELLS.has(path.basename(program)) && (flag === '-c' || flag === '-lc') && command.length === 3)) return null;
+  }
   const [program, flag, script, ...rest] = command as string[];
   if (SHELLS.has(path.basename(program)) && (flag === '-c' || flag === '-lc') && script !== undefined && rest.length === 0) {
     return splitCommand(script);
@@ -223,7 +239,7 @@ function splitCommand(script: string): string[] | null {
     } else if (char === ' ' || char === '\t') {
       if (current !== null) argv.push(current);
       current = null;
-    } else if (/[;&|<>()$`\\*?[\]{}~!#\n\r]/.test(char)) {
+    } else if (SHELL_SPECIAL.test(char)) {
       return null;
     } else {
       current = (current ?? '') + char;
@@ -239,11 +255,6 @@ function splitCommand(script: string): string[] | null {
 function safeCommand(argv: string[], inside: (target: string) => boolean): boolean {
   if (argv.length > MAX_ARGS || argv.join(' ').length > MAX_COMMAND_CHARS) return false;
   const [program, ...args] = argv;
-  if (program === 'git') {
-    const rule = Object.hasOwn(SAFE_GIT, args[0] ?? '') ? SAFE_GIT[args[0]] : undefined;
-    // Pathspec magic (`:(top)`, `:!x`) is not a plain path.
-    return !!rule && args.slice(1).every((arg) => !arg.startsWith(':')) && argsAllowed(rule, args.slice(1), inside);
-  }
   const rule = Object.hasOwn(SAFE_COMMANDS, program) ? SAFE_COMMANDS[program] : undefined;
   return !!rule && argsAllowed(rule, args, inside);
 }
