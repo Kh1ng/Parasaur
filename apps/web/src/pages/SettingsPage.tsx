@@ -10,6 +10,7 @@ import { FRONTEND_BUILD } from '../components/Navbar.js';
 import { PageHeader } from '../components/ui/PageHeader.js';
 import { EmptyState } from '../components/ui/EmptyState.js';
 import { SkillBankSettingsSection } from '../components/SkillBankSettingsSection.js';
+import { ScheduledChatTasksSection } from '../components/ScheduledChatTasksSection.js';
 import { StatusBadge } from '../components/ui/StatusBadge.js';
 import { ExternalAnchor } from '../components/ExternalAnchor.js';
 import { ThemePicker } from '../components/ThemePicker.js';
@@ -21,9 +22,9 @@ import type { ManagerChatSettingsSummary, ManagerChatSettingsUpdate, ProfileSumm
 
 const SETTINGS_REFRESH_MS = 60 * 1000;
 const SETTINGS_SECTIONS_KEY = 'gah.settings.openSections';
-type SettingsSectionId = 'general' | 'skills' | 'memory';
-const SETTINGS_SECTION_IDS: SettingsSectionId[] = ['general', 'skills', 'memory'];
-const SETTINGS_SECTION_TITLES: Record<SettingsSectionId, string> = { general: 'General', skills: 'Skill bank', memory: 'TDAI / memory' };
+type SettingsSectionId = 'general' | 'schedules' | 'skills' | 'memory';
+const SETTINGS_SECTION_IDS: SettingsSectionId[] = ['general', 'schedules', 'skills', 'memory'];
+const SETTINGS_SECTION_TITLES: Record<SettingsSectionId, string> = { general: 'General', schedules: 'Scheduled prompts', skills: 'Skill bank', memory: 'TDAI / memory' };
 
 /** What the search bar finds: each card's heading, the section that holds it
  * (none for the cards above the sections), and words people look for it by.
@@ -38,12 +39,13 @@ const SETTINGS_INDEX: { heading: string; section: SettingsSectionId | null; keyw
   { heading: 'Update Parasaur', section: 'general', keywords: 'version upgrade release' },
   { heading: 'Diagnostics', section: 'general', keywords: 'debug ram memory usage export bundle report bug' },
   { heading: 'Agent backends', section: 'general', keywords: 'providers eligibility availability quota' },
+  { heading: 'Scheduled prompts', section: 'schedules', keywords: 'schedule scheduled task cron timer recurring daily weekly prompt automation' },
   { heading: 'Central skill bank', section: 'skills', keywords: 'skills versions' },
   { heading: 'TDAI memory gateway', section: 'memory', keywords: 'memory recall context policy credentials' },
   { heading: 'Memory gateway', section: 'memory', keywords: 'memory setup install' }
 ];
 
-export function SettingsPage() {
+export function SettingsPage({ onOpenChat }: { onOpenChat?: () => void } = {}) {
   const { serverVersion, profile } = useWebSocket();
   const { notificationPopups, setNotificationPopups, profileOverride } = useUiStore();
   const profiles = useGahStore((s) => s.profiles);
@@ -177,6 +179,7 @@ export function SettingsPage() {
       <div className="max-w-4xl space-y-3">
         <div className="grid gap-3 sm:grid-cols-2">
           <SettingsSectionButton id="general" title={SETTINGS_SECTION_TITLES.general} description="Appearance, chat, updates, and backends." open={openSections.has('general')} onToggle={setSectionOpen} />
+          <SettingsSectionButton id="schedules" title={SETTINGS_SECTION_TITLES.schedules} description="Prompts sent to manager chat on a schedule." open={openSections.has('schedules')} onToggle={setSectionOpen} />
           <SettingsSectionButton id="skills" title={SETTINGS_SECTION_TITLES.skills} description="Versioned skills available to backends." open={openSections.has('skills')} onToggle={setSectionOpen} />
           <SettingsSectionButton id="memory" title={SETTINGS_SECTION_TITLES.memory} description="Gateway health, credentials, and recall policy." open={openSections.has('memory')} onToggle={setSectionOpen} />
         </div>
@@ -231,6 +234,10 @@ export function SettingsPage() {
             </article>)}
           </div>}
       </section>
+        </SettingsSectionPanel>}
+
+        {openSections.has('schedules') && <SettingsSectionPanel id="schedules">
+          <ScheduledChatTasksSection configuredProfiles={configuredProfiles} onOpenChat={onOpenChat} />
         </SettingsSectionPanel>}
 
         {openSections.has('skills') && <SettingsSectionPanel id="skills">

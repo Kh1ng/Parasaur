@@ -37,7 +37,8 @@ export function createWorkerChatRouter(deps: {
   const active = new Map<string, ActiveExecution>();
   const workspaceOperations = new Set<string>();
   const profiles = deps.profiles ?? runProfileList;
-  const adapterFor = deps.adapter ?? ((backend: string, profile?: string, instance?: string | null) => resolveInstanceAdapter(profile ?? '', backend, instance));
+  const adapterFor = deps.adapter ?? ((backend: string, profile?: string, instance?: string | null, scheduled?: boolean) =>
+    resolveInstanceAdapter(profile ?? '', backend, instance, scheduled));
   router.post('/', async (req, res) => {
     if (deps.node.role !== 'worker') return void res.status(409).json({ error: 'Agent execution belongs on a worker.' });
     const body = req.body;
@@ -204,7 +205,7 @@ export function createWorkerChatRouter(deps: {
       if (backendInstance !== null && (typeof backendInstance !== 'string' || !/^[a-zA-Z0-9_.-]{1,128}$/.test(backendInstance))) {
         return void res.status(400).json({ error: 'Invalid backend instance.' });
       }
-      const adapter = await adapterFor(backend, body.profile, backendInstance);
+      const adapter = await adapterFor(backend, body.profile, backendInstance, body.action === 'run' && body.scheduled === true);
       if (body.action === 'set-model' || body.action === 'set-effort') {
         const value = body.action === 'set-model' ? body.model : body.reasoningEffort;
         if (typeof value !== 'string' || !value.trim() || value.length > 256) return void res.status(400).json({ error: 'A valid model or reasoning effort is required.' });

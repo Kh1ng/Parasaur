@@ -574,3 +574,80 @@ export interface ChatRewindResult {
   /** What happened to the backend's context, in words for the user. */
   notice: string;
 }
+
+/** Backends whose manager chat adapters route tool permission requests to Parasaur. */
+export const SCHEDULED_CHAT_BACKENDS: readonly string[] = ['claude', 'codex', 'vibe'];
+
+/** When a scheduled chat prompt runs. Local times are `HH:MM` in the named
+ * IANA time zone; `weekday` is 0 (Sunday) to 6. */
+export type ScheduledChatSchedule =
+  | { kind: 'once'; at: string }
+  | { kind: 'interval'; every: number; unit: 'minutes' | 'hours' }
+  | { kind: 'daily'; time: string; timeZone: string }
+  | { kind: 'weekly'; time: string; timeZone: string; weekday: number };
+
+/** A new chat per run, or one existing chat that every run continues. */
+export type ScheduledChatTarget = { kind: 'new' } | { kind: 'session'; sessionId: string };
+
+/** The owner-editable fields of a scheduled chat prompt. `backend` and
+ * `model` are pinned for every run, whatever the target chat currently
+ * uses; `model` is null only for a backend that offers no model choice. A
+ * `session` target runs on that chat's node, fixed at save time. Every
+ * permission request in a scheduled run waits for a person. */
+export interface ScheduledChatTaskInput {
+  name: string;
+  prompt: string;
+  profile: string;
+  backend: string;
+  model: string | null;
+  nodeId: string | null;
+  schedule: ScheduledChatSchedule;
+  target: ScheduledChatTarget;
+  enabled: boolean;
+}
+
+export type ScheduledChatRunOutcome = 'running' | 'succeeded' | 'cancelled' | 'failed' | 'skipped';
+
+export interface ScheduledChatRun {
+  id: string;
+  startedAt: string;
+  finishedAt: string | null;
+  outcome: ScheduledChatRunOutcome;
+  /** The chat this run wrote to, once known. */
+  sessionId: string | null;
+  error: string | null;
+}
+
+export interface ScheduledChatTask extends ScheduledChatTaskInput {
+  id: string;
+  createdAt: string;
+  updatedAt: string;
+  /** The regular slot. Null when paused, suspended, or when a one-off run has already happened. */
+  nextRunAt: string | null;
+  /** An earlier or later retry after a failure; the regular slot keeps its cadence. */
+  retryAt: string | null;
+  /** Why the scheduler stopped this task; cleared by an edit or resume. */
+  suspendedReason: string | null;
+  consecutiveFailures: number;
+  /** Newest first, bounded. */
+  runs: ScheduledChatRun[];
+  /** Chats a `new` target opened, newest first, with their title and log
+   * position when the run ended. Older ones are archived only if nobody has
+   * renamed or written to them since. */
+  chats: ScheduledChatOwnedChat[];
+}
+
+export interface ScheduledChatOwnedChat {
+  sessionId: string;
+  title: string | null;
+  seq: number;
+}
+
+export interface ScheduledChatTaskList {
+  tasks: ScheduledChatTask[];
+  /** Stored entries that failed validation; kept in the file, never run. */
+  quarantined: number;
+  /** Why the store refuses changes and does not schedule, if it does. */
+  unavailable: string | null;
+  limits: { maxTasks: number; minIntervalMinutes: number; minNewChatIntervalMinutes: number; backends: string[] };
+}

@@ -66,7 +66,7 @@ import { resolveChatProject } from '../projectCatalog.js';
 import { createWorkspace, getSession, sessionBranchName, storeSession } from './chatSessions.js';
 import type { ManagerAdapter, ManagerAttachment } from './registry.js';
 import { CHAT_ATTACHMENT_LIMITS, listChatAttachments, loadChatAttachments, mayUseAttachment, selectReplayAttachments, withAttachmentStoreLock, type ChatAttachmentPrincipal } from './chatAttachments.js';
-import { CHAT_ATTACHMENT_BACKENDS, chatAttachmentsUnsupportedMessage } from '@git-agent-harness/contracts';
+import { CHAT_ATTACHMENT_BACKENDS, SCHEDULED_CHAT_BACKENDS, chatAttachmentsUnsupportedMessage } from '@git-agent-harness/contracts';
 import { chatTitleInput, helperFallback, recordHelperUsage, runHelperTask, type HelperTaskResult } from './helperTasks.js';
 
 // Serializes turns per profile -- without this, two concurrent messages for
@@ -135,6 +135,25 @@ export interface ManagerChatTurnHooks {
    * earlier-turn attachments may replay into the model's context. Absent
    * = the server itself (wakes, internal sends): owner-level access. */
   attachmentPrincipal?: ChatAttachmentPrincipal;
+  /** A scheduled prompt (scheduledChatRunner.ts): nobody is watching. */
+  scheduled?: ScheduledTurn;
+}
+
+/** Rules for an unattended turn. They hold on every quota-handoff attempt:
+ * every permission request waits for a person whatever the global mode. */
+export interface ScheduledTurn {
+  /** An unanswered request cancels the whole turn after this long. */
+  permissionTimeoutMs: number;
+  onPermissionTimeout?: () => void;
+  /** Pinned by the task for routing, preparation and the provider; the
+   * chat's current backend, account, model and effort are ignored. */
+  backend: string;
+  model: string | null;
+  /** Replay at most this many history entries. */
+  historyLimit: number;
+  /** Aborting stops the turn, including one still queued or preparing:
+   * a turn aborted before it reaches the provider never reaches it. */
+  signal: AbortSignal;
 }
 
 /** Durable live state changed; clients refetch the authoritative fold. */
@@ -220,6 +239,7 @@ interface ActiveTurn {
   /** In-flight previewProxy.set promises (WP3), awaited before the turn
    * resolves so a clear() racing a pending set can't leak a listener. */
   previewSets: Promise<unknown>[];
+  scheduled?: ScheduledTurn;
 }
 const activeTurns = new Map<string, ActiveTurn>();
 
@@ -358,11 +378,28 @@ export async function archiveChatSession(
   settlement?: { reason: 'merged' | 'closed' | 'delivered' },
   details?: SettleDetails
 ) {
+  return (await archiveChat(profile, sessionId, settlement, details))!;
+}
+
+/** Archives only when `onlyIf` holds, checked under the same exclusion as
+ * the archive itself; otherwise leaves the chat alone and returns null. */
+export function archiveChatSessionIf(profile: string, sessionId: string, onlyIf: NonNullable<Parameters<typeof archiveChat>[4]>) {
+  return archiveChat(profile, sessionId, undefined, undefined, onlyIf);
+}
+
+async function archiveChat(
+  profile: string,
+  sessionId: string,
+  settlement?: { reason: 'merged' | 'closed' | 'delivered' },
+  details?: SettleDetails,
+  onlyIf?: (stored: import('@git-agent-harness/contracts').ChatSessionSummary | null) => boolean
+) {
   if (activeProfiles.has(chatKey(profile, sessionId))) throw new Error('Stop this turn before archiving its workspaces.');
   const key = chatKey(profile, sessionId);
   activeProfiles.add(key);
   try {
   const stored = getSession(profile, sessionId, chatSessionStoreOptions);
+  if (onlyIf && !onlyIf(stored)) return null;
   await flushSession(profile);
   await releaseManagerConversation(key);
   if (stored?.workspaceNodes?.length) {
@@ -758,6 +795,7 @@ export async function runTurn(
         ? await context.route.remote.request<SubscriptionRoute[]>({ action: 'quota-routes', model: context.model })
         : await runSubscriptionRoutes(context.route?.profileName ?? profile, context.model);
       for (const { identity } of candidates) {
+        if (active.scheduled && !SCHEDULED_CHAT_BACKENDS.includes(identity.runner_kind)) continue;
         const instance = identity.explicit_instance ? identity.backend_instance : null;
         const key = `${identity.runner_kind}#${instance ?? ''}`;
         // A turn carrying files only hands off to a backend that takes them.
@@ -778,8 +816,9 @@ export async function runTurn(
       if (active.cancelled) throw new Error('Turn cancelled');
       const { backend: backendId, instance: ownInstance } = routes.get(key)!;
       if (context.route?.remote) await chatRoute(profile, context.route.nodeId, backendId);
-      const adapter = context.route?.remote?.adapter(backendId, context.sessionId === 'default' ? undefined : context.sessionId, ownInstance)
-        ?? await resolveInstanceAdapter(profile, backendId, ownInstance);
+      const scheduled = !!active.scheduled;
+      const adapter = context.route?.remote?.adapter(backendId, context.sessionId === 'default' ? undefined : context.sessionId, ownInstance, scheduled)
+        ?? await resolveInstanceAdapter(profile, backendId, ownInstance, scheduled);
       active.backend = backendId;
       active.adapter = adapter;
       const attempt = async () => {
@@ -830,6 +869,8 @@ export async function runTurn(
             return attemptPrompt.length > 0 ? `${attemptPrompt}\n\n${note}` : note;
           })()
           : attemptPrompt;
+        // Setup above awaits; a cancel during it must not still dispatch.
+        if (active.cancelled) throw new Error('Turn cancelled');
         const r = await adapter.runTurn({ key: context.key, profile }, {
           prompt: modelPrompt,
           history: CHAT_ATTACHMENT_BACKENDS.includes(backendId) ? history : context.historyWithoutAttachments ?? history,
@@ -857,9 +898,10 @@ export async function runTurn(
               return;
             }
             const writer = active.chunkWriter;
+            const mode = active.scheduled ? 'ask' : readSettings().permissionMode;
             const autoOption = context.route?.remote || !writer
               ? null
-              : autoApprovedOption(readSettings().permissionMode, request, context.worktree);
+              : autoApprovedOption(mode, request, context.worktree);
             if (writer && autoOption) {
               const decision = (optionId: string): ChatSessionEvent => ({
                 type: 'permission/decision', seq: ++active.seq, turn: active.turnNo, permissionId, optionId,
@@ -893,9 +935,17 @@ export async function runTurn(
             const timeout = setTimeout(() => {
               if (active.pendingPermission?.permissionId === permissionId) {
                 console.warn(`[managerChat] permission ${permissionId} timed out unanswered -- cancelling`);
+                appendEvents(profile, [{ type: 'permission/decision', seq: ++active.seq, turn: active.turnNo, permissionId, optionId: 'cancelled', timestamp: Date.now() }],
+                  context.sessionId && context.sessionId !== 'default' ? { ...logOptions, sessionId: context.sessionId } : logOptions);
                 active.pendingPermission.resolve('cancelled');
+                // Unattended, the provider may carry on and ask again:
+                // the whole turn stops through the normal cancel path.
+                if (active.scheduled) {
+                  active.scheduled.onPermissionTimeout?.();
+                  void cancelManagerChatTurn(profile, context.sessionId);
+                }
               }
-            }, PERMISSION_TIMEOUT_MS);
+            }, active.scheduled?.permissionTimeoutMs ?? PERMISSION_TIMEOUT_MS);
             timeout.unref?.();
             active.cancelSettled.then(() => {
               if (active.pendingPermission?.permissionId === permissionId) {
@@ -1060,6 +1110,22 @@ export function enqueueManagerWake(profile: string, backend: string, message: st
       .finally(() => updatedPublisher?.({ type: 'manager.chat.updated', requestId, profile })));
 }
 
+/** Settles with `work`, or rejects as soon as `signal` aborts. The work itself carries on unobserved. */
+function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(new Error('Scheduled run cancelled.'));
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(new Error('Scheduled run cancelled.'));
+    signal.addEventListener('abort', abort, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+  });
+}
+
+/** The highest event sequence in a chat's log, so a scheduled task can tell
+ * whether anyone else wrote to the chat since it last looked. */
+export function lastChatSeq(profile: string, sessionId: string): number {
+  return loadLog(profile, { ...logOptions, sessionId }, false).reduce((highest, event) => Math.max(highest, event.seq), 0);
+}
+
 export function sendManagerChatMessage(
   profile: string,
   message: string,
@@ -1135,6 +1201,11 @@ export function sendManagerChatMessage(
   // sessions fail loudly rather than silently landing in the default log.
   const prepareSession = async (): Promise<{ cwd?: string; worktree?: string; backend: string; backendInstance?: string | null; model?: string | null; reasoningEffort?: string | null; route: ChatRoute }> => {
     if (!sessionId || sessionId === 'default') {
+      if (hooks.scheduled) {
+        const { backend, model } = hooks.scheduled;
+        const route = requireAttachmentRoute(await chatRoute(profile, nodeId, backend), backend);
+        return { backend, model, route };
+      }
       const pinned = backendOverride ? undefined : quotaRouteForProfile(profile);
       const backend = backendOverride ?? pinned?.backend ?? backendForProfile(profile);
       const route = requireAttachmentRoute(await chatRoute(profile, nodeId, backend), backend);
@@ -1149,13 +1220,18 @@ export function sendManagerChatMessage(
       const original = session.quotaHandoff;
       session = updateSession(profile, sessionId, { backend: original.backend, backendInstance: original.backendInstance, model: original.model, reasoningEffort: original.reasoningEffort, quotaHandoff: null }, chatSessionStoreOptions);
     }
-    const route = requireAttachmentRoute(await chatRoute(profile, nodeId ?? session.nodeId, session.backend), session.backend);
+    // A scheduled turn routes and prepares on its pinned choice, never on what the chat was switched to.
+    const pinned = hooks.scheduled ? { ...session, backend: hooks.scheduled.backend, backendInstance: null, model: hooks.scheduled.model, reasoningEffort: null } : session;
+    const route = requireAttachmentRoute(await chatRoute(profile, nodeId ?? session.nodeId, pinned.backend), pinned.backend);
     if (!session.title && !message.trim().startsWith('/')) {
       const fallbackTitle = chatTitleFromText(message);
       if (fallbackTitle) {
         session = updateSession(profile, sessionId, { title: fallbackTitle }, chatSessionStoreOptions);
-        void generateChatTitle(profile, sessionId, session, message, route, fallbackTitle)
-          .catch(error => console.error('[managerChat] helper title failed:', error));
+        // The title helper can use a separate backend without a permission UI.
+        if (!hooks.scheduled) {
+          void generateChatTitle(profile, sessionId, session, message, route, fallbackTitle)
+            .catch(error => console.error('[managerChat] helper title failed:', error));
+        }
       }
     }
     const previousNode = session.nodeId ?? localChatNodeId();
@@ -1163,7 +1239,7 @@ export function sendManagerChatMessage(
     const moving = !!previousNode && !!route.nodeId && previousNode !== route.nodeId;
     const carried = moving ? await carryWorkspace(session, previousNode, route) : false;
     if (route.remote) {
-      const prepared = await route.remote.request<{ session: import('@git-agent-harness/contracts').ChatSessionSummary }>({ action: 'prepare', sessionId, branch: session.branch, backend: session.backend, backendInstance: session.backendInstance, model: session.model, reasoningEffort: session.reasoningEffort, title: session.title, syncBranch: carried });
+      const prepared = await route.remote.request<{ session: import('@git-agent-harness/contracts').ChatSessionSummary }>({ action: 'prepare', sessionId, branch: session.branch, backend: pinned.backend, backendInstance: pinned.backendInstance, model: pinned.model, reasoningEffort: pinned.reasoningEffort, title: session.title, syncBranch: carried });
       session = storeSession(rememberWorkspace({ ...session, branch: prepared.session.branch, worktreePath: prepared.session.worktreePath }, route), chatSessionStoreOptions);
       return { backend: session.backend, backendInstance: session.backendInstance, model: session.model, reasoningEffort: session.reasoningEffort, route };
     }
@@ -1192,7 +1268,13 @@ export function sendManagerChatMessage(
   const key = chatKey(profile, sessionId);
   const sessionOpts = sessionId && sessionId !== 'default' ? { ...logOptions, sessionId } : logOptions;
   const prior = turnQueueByProfile.get(key) ?? Promise.resolve();
+  const stopScheduled = () => { void cancelManagerChatTurn(profile, sessionId); };
   const turn = prior.catch(() => undefined).then(async (): Promise<ManagerChatTurnResult> => {
+    // Aborted while queued: stop before touching the chat at all.
+    if (hooks.scheduled?.signal.aborted) throw new Error('Scheduled run cancelled before it started.');
+    if (hooks.scheduled && !SCHEDULED_CHAT_BACKENDS.includes(hooks.scheduled.backend)) {
+      throw new Error(`Backend '${hooks.scheduled.backend}' is not approved to handle scheduled tool permissions.`);
+    }
     if (activeProfiles.has(key)) throw new Error('This conversation workspace is busy. Wait for its operation to finish.');
     activeProfiles.add(key);
     try {
@@ -1204,7 +1286,10 @@ export function sendManagerChatMessage(
     if (!message.trim() && (!attachments || attachments.length === 0)) {
       throw new Error('Message is empty.');
     }
-    const sessionContext = await prepareSession();
+    const prepared = hooks.scheduled ? await untilAborted(prepareSession(), hooks.scheduled.signal) : await prepareSession();
+    const sessionContext = hooks.scheduled
+      ? { ...prepared, backend: hooks.scheduled.backend, backendInstance: null, model: hooks.scheduled.model, reasoningEffort: null }
+      : prepared;
     // Replay policy: earlier prompts' attachments replay for this sender
     // only when it may use them (mayUseAttachment) and their bytes still
     // exist; the rest are named as unavailable.
@@ -1214,10 +1299,11 @@ export function sendManagerChatMessage(
       .filter((attachment) => mayUseAttachment(attachmentPrincipal, attachment.uploadedBy))
       .map((attachment) => attachment.id));
     const existing = loadLog(profile, sessionOpts);
-    const history = deriveModelHistory(existing, (id) => usable.has(id));
+    const limitHistory = (history: ChatTranscriptTurn[]) => hooks.scheduled ? history.slice(-hooks.scheduled.historyLimit) : history;
+    const history = limitHistory(deriveModelHistory(existing, (id) => usable.has(id)));
     // A backend without an attachment channel is told the files are not
     // available to it (used for the start backend and any handoff target).
-    const historyWithoutAttachments = deriveModelHistory(existing, () => false, 'not available to this backend');
+    const historyWithoutAttachments = limitHistory(deriveModelHistory(existing, () => false, 'not available to this backend'));
     // A cold replay re-sends a small budget of earlier attachments, newest
     // first; a turn never sends more than one message's limits in total.
     let turnAttachments: ManagerAttachment[] = [];
@@ -1243,7 +1329,8 @@ export function sendManagerChatMessage(
       resolveCancel: () => resolveCancel(),
       /** In-flight previewProxy.set promises (WP3): awaited before the turn
        * resolves so a clear() racing a pending set can't leak a listener. */
-      previewSets: []
+      previewSets: [],
+      scheduled: hooks.scheduled
     };
     const publishLifecycle = (event: ChatLifecycleUpdate, occurredAt = Date.now()): void => {
       lifecyclePublisher?.({
@@ -1277,6 +1364,8 @@ export function sendManagerChatMessage(
     if (attachments && attachments.length > 0) await withAttachmentStoreLock(logPrompt);
     else logPrompt();
     activeTurns.set(key, active);
+    if (hooks.scheduled?.signal.aborted) stopScheduled();
+    else hooks.scheduled?.signal.addEventListener('abort', stopScheduled, { once: true });
     updatedPublisher?.({
       type: 'manager.chat.updated',
       requestId: requestId ?? '',
@@ -1588,6 +1677,7 @@ export function sendManagerChatMessage(
     } finally {
       activeProfiles.delete(key);
       activeTurns.delete(key);
+      hooks.scheduled?.signal.removeEventListener('abort', stopScheduled);
     }
   });
   turnQueueByProfile.set(key, turn.catch(() => undefined));

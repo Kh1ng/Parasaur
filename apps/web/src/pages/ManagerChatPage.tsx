@@ -23,6 +23,7 @@ import { gahApi } from '../api/client.js';
 import { useAutoRefresh } from '../hooks/useAutoRefresh.js';
 import { useWsReconnectRefresh } from '../hooks/useWsReconnectRefresh.js';
 import { generateRequestId } from '@git-agent-harness/shared';
+import { ScheduledChatBanner } from '../components/ScheduledChatTasksSection.js';
 import { embedContextPreamble, embedContextSignature, type EmbedContext } from '../lib/embed.js';
 import type {
   ManagerChatTurn,
@@ -1920,6 +1921,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
         On {activeSession.backend}{activeSession.backendInstance ? ` [${backendInstanceLabels[activeSession.backendInstance] ?? activeSession.backendInstance}]` : ''}: {activeSession.quotaHandoff.backend} quota limit
         {activeSession.quotaHandoff.resetAt ? ` · resets ${new Date(activeSession.quotaHandoff.resetAt).toLocaleString()}` : ' · reset unknown'}
       </p>}
+      {activeSession && <ScheduledChatBanner profile={profile} sessionId={activeSession.id} />}
 
       {storageOpen && (() => {
         const profileStorage = storage?.profiles[0];

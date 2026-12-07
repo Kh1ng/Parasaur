@@ -28,6 +28,8 @@ import {
   validateBindHost
 } from './bindHost.js';
 import { startChatMaintenanceScheduler, stopChatMaintenanceScheduler } from './managerChat/chatMaintenance.js';
+import { scheduledChatDeps } from './managerChat/scheduledChatRunner.js';
+import { ScheduledChatTasks } from './scheduledChatTasks.js';
 import { previewProxy } from './managerChat/previewProxy.js';
 import { grantAgentMemoryGateway } from './managerChat/childEnv.js';
 import { ActivityFeed } from './activityFeed.js';
@@ -134,10 +136,13 @@ async function main() {
   const webRoot = node.role === 'worker' ? null : resolveWebRoot(process.env.PARASAUR_WEB_ROOT);
   process.env.PARASAUR_WEB_ROOT = webRoot ?? '';
 
+  const scheduledChatTasks = node.role === 'central' ? new ScheduledChatTasks(scheduledChatDeps()) : undefined;
+
   // Create Express app
   const app = createExpressServer({
     coordinatorPort: PORT,
     node,
+    scheduledChatTasks,
     deviceAccess,
     registryService,
     nativeDispatchRoot:node.role==='central'?join(process.env.XDG_STATE_HOME??join(homedir(),'.local','state'),'gah','native-dispatch'):undefined,
@@ -265,6 +270,7 @@ async function main() {
       stopNativeReconciliation=()=>clearInterval(timer);void reconcile();
     }
     logLifecycle(`Parasaur server listening on ${HOST}:${PORT}`);
+    scheduledChatTasks?.start();
     // A slow ledger/availability read must not hide health and repair APIs.
     // The registry owns its pending, failed and recovered readiness state.
     void providerRegistry.refreshAllFromGah().catch(() => {
@@ -312,6 +318,7 @@ async function main() {
     registryService.stopLivenessScheduler();
     app.locals.gitLabEventsQueue?.stop();
     stopChatMaintenanceScheduler();
+    scheduledChatTasks?.close();
     stopWorkerAutoUpdate?.();
     stopNativeReconciliation?.();
     authHealthProber.stop();

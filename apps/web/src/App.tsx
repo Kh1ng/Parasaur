@@ -254,7 +254,7 @@ export function App({ standaloneEmbedContext = null }: { /** A standalone link (
           <aside id="side-panel" aria-label={SIDE_VIEW_LABELS[sideView]}
             className={`side-panel min-w-0 flex-1 overflow-y-auto px-4 py-4 xl:flex-none xl:border-r xl:border-subtle ${sideDetailOpen || sideView === 'agents' ? 'xl:w-[clamp(28rem,40vw,44rem)]' : 'xl:w-[clamp(20rem,25vw,30rem)]'}`}>
             <Suspense fallback={<LoadingState label="Loading…" />}>
-              {sideView === 'settings' ? <SettingsPage /> : sideView === 'profile' ? <ProfilePanel /> : sideView === 'agents' ? <RunningAgentsPanel selectedRunId={sideRunId} onSelect={setSideRunId} onOpenWork={openWorkInSidebar} /> : sideView === 'issues' ? <IssuesPanel renderDetail={(workId, onBack) => workDetail(workId, onBack, true)} detailWorkId={sideWorkId} onSelectWork={setSideWorkId} onDetailChange={setSideDetailOpen} onOpenChat={() => navigate('chat')} /> : <EventsPage openedEventId={openedActivityId} />}
+              {sideView === 'settings' ? <SettingsPage onOpenChat={() => navigate('chat')} /> : sideView === 'profile' ? <ProfilePanel /> : sideView === 'agents' ? <RunningAgentsPanel selectedRunId={sideRunId} onSelect={setSideRunId} onOpenWork={openWorkInSidebar} /> : sideView === 'issues' ? <IssuesPanel renderDetail={(workId, onBack) => workDetail(workId, onBack, true)} detailWorkId={sideWorkId} onSelectWork={setSideWorkId} onDetailChange={setSideDetailOpen} onOpenChat={() => navigate('chat')} /> : <EventsPage openedEventId={openedActivityId} />}
             </Suspense>
           </aside>
         )}
