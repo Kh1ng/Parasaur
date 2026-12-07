@@ -4,7 +4,9 @@
  * repeat and never hammer the provider.
  */
 import { execFile, spawn, spawnSync } from 'node:child_process';
-import { lstatSync, realpathSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { constants, lstatSync, realpathSync } from 'node:fs';
+import { open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import type { GitReviewState } from '@git-agent-harness/contracts';
@@ -75,11 +77,9 @@ function gitInDir(cwd: string, args: string[]): { ok: boolean; out: string; err:
  * started) and the call fails; partial output is never returned.
  * `okExitCodes` covers `git diff --no-index`, which exits 1 when the files
  * differ. */
-function gitAsync(cwd: string, args: string[], deadline: number, okExitCodes: readonly number[] = [0], { input, maxBytes = MAX_DIFF_PATCH_BYTES }: { input?: string; maxBytes?: number } = {}): Promise<{ ok: boolean; out: string }> {
+function gitAsync(cwd: string, args: string[], deadline: number, okExitCodes: readonly number[] = [0], { maxBytes = MAX_DIFF_PATCH_BYTES } = {}): Promise<{ ok: boolean; out: string }> {
   return new Promise((resolve) => {
-    const child = spawn('git', args, { cwd, env: gitReadEnv(), detached: true, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'ignore'] });
-    child.stdin?.on('error', () => { /* git exited early; 'close' reports it */ });
-    child.stdin?.end(input);
+    const child = spawn('git', args, { cwd, env: gitReadEnv(), detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
     const chunks: Buffer[] = [];
     let size = 0;
     let settled = false;
@@ -212,15 +212,39 @@ export interface DiffResult {
   hiddenFiles: string[];
 }
 
-/** An untracked path is read only when it is a regular file (a symlink is
- * followed and must land on one); a symlink to a directory would make
- * `git diff --no-index` read from outside the worktree. */
-function untrackedFileSize(cwd: string, path: string): number | null {
+/** Check the file itself before opening it or passing it to a diff. */
+function regularFileSize(full: string): number | null {
   try {
-    const full = join(cwd, path);
     const stats = lstatSync(full);
-    const target = stats.isSymbolicLink() ? statSync(full) : stats;
-    return target.isFile() ? target.size : null;
+    return stats.isFile() ? stats.size : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Hash a literal worktree filename using Git's blob header and raw bytes.
+ * A file that changes size, cannot be read or runs past the deadline is skipped. */
+async function worktreeBlob(full: string, size: number, algorithm: 'sha1' | 'sha256', deadline: number): Promise<string | null> {
+  try {
+    const file = await open(full, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const stats = await file.stat();
+      if (!stats.isFile() || stats.size !== size) return null;
+      const hash = createHash(algorithm).update(`blob ${size}\0`);
+      const buffer = Buffer.allocUnsafe(Math.min(size, 64 * 1024));
+      let offset = 0;
+      while (offset < size) {
+        if (Date.now() >= deadline) return null;
+        const { bytesRead } = await file.read(buffer, 0, Math.min(buffer.length, size - offset), offset);
+        if (bytesRead === 0) return null;
+        hash.update(buffer.subarray(0, bytesRead));
+        offset += bytesRead;
+      }
+      const after = await file.stat();
+      return after.size === size && after.mtimeMs === stats.mtimeMs ? hash.digest('hex') : null;
+    } finally {
+      await file.close();
+    }
   } catch {
     return null;
   }
@@ -243,47 +267,31 @@ async function withholdProtected(cwd: string, deadline: number, command: 'diff' 
   const fail = () => { throw new Error('git change listing failed or timed out'); };
   const raw = await gitAsync(cwd, ['-c', 'core.quotePath=false', command, '--raw', '-z', '--no-renames', '--no-abbrev', range], deadline, [0], LISTING);
   if (!raw.ok) fail();
-  const entries: { path: string; oldSha: string; newSha: string }[] = [];
+  const entries: { path: string; newMode: string; oldSha: string; newSha: string }[] = [];
   const tokens = nulList(raw.out);
   for (let i = 0; i + 1 < tokens.length; i += 2) {
-    const [, , oldSha, newSha] = tokens[i].split(' ');
-    entries.push({ path: tokens[i + 1], oldSha, newSha });
+    const [, newMode, oldSha, newSha] = tokens[i].split(' ');
+    entries.push({ path: tokens[i + 1], newMode, oldSha, newSha });
   }
 
   // Blobs of every protected file on either side of the diff.
   const protectedBlobs = new Set<string>();
+  let algorithm: 'sha1' | 'sha256' = entries[0]?.oldSha.length === 64 ? 'sha256' : 'sha1';
   const listings = [...trees.map((tree) => ['ls-tree', '-r', '-z', '--full-tree', tree]), ...(command === 'diff-index' ? [['ls-files', '-s', '-z']] : [])];
   for (const args of listings) {
     const listed = await gitAsync(cwd, ['-c', 'core.quotePath=false', ...args], deadline, [0], LISTING);
     if (!listed.ok) fail();
     for (const line of nulList(listed.out)) {
       const tab = line.indexOf('\t');
-      if (!helperSafePath(line.slice(tab + 1))) protectedBlobs.add(line.slice(0, tab).split(' ')[args[0] === 'ls-tree' ? 2 : 1]);
+      if (!helperSafePath(line.slice(tab + 1))) {
+        const sha = line.slice(0, tab).split(' ')[args[0] === 'ls-tree' ? 2 : 1];
+        protectedBlobs.add(sha);
+        if (sha.length === 64) algorithm = 'sha256';
+      }
     }
   }
-  // Worktree content (diff-index): hash every changed or untracked regular
-  // file, protected ones into the set and the rest for comparison.
-  const worktreeSha = new Map<string, string>();
   const withheld = new Set<string>();
-  if (command === 'diff-index') {
-    const files = [...entries.map((entry) => entry.path), ...untracked].filter((path) => untrackedFileSize(cwd, path) !== null);
-    // --stdin-paths is line-based: a name with a newline cannot be hashed
-    // there, so it is withheld rather than shown unchecked.
-    for (const path of files) if (path.includes('\n')) withheld.add(path);
-    const hashable = files.filter((path) => !path.includes('\n'));
-    if (hashable.length > 0) {
-      const hashed = await gitAsync(cwd, ['hash-object', '--no-filters', '--stdin-paths'], deadline, [0], { input: hashable.join('\n') + '\n' });
-      if (!hashed.ok) fail();
-      hashed.out.trim().split('\n').forEach((sha, index) => worktreeSha.set(hashable[index], sha));
-    }
-    for (const [path, sha] of worktreeSha) if (!helperSafePath(path)) protectedBlobs.add(sha);
-  }
-
-  const withhold = (path: string, ...shas: (string | undefined)[]) => {
-    if (!helperSafePath(path) || shas.some((sha) => sha && !zeroSha(sha) && protectedBlobs.has(sha))) withheld.add(path);
-  };
-  for (const entry of entries) withhold(entry.path, entry.oldSha, entry.newSha, worktreeSha.get(entry.path));
-  for (const path of untracked) withhold(path, worktreeSha.get(path));
+  const skipped = new Set<string>();
   const paired = await gitAsync(cwd, ['-c', 'core.quotePath=false', command, '--name-status', '-z', '-C', '--find-copies-harder', range], deadline, [0], LISTING);
   if (!paired.ok) fail();
   const pairTokens = nulList(paired.out);
@@ -292,10 +300,63 @@ async function withholdProtected(cwd: string, deadline: number, command: 'diff' 
     i += paths.length + 1;
     if (!paths.every(helperSafePath)) paths.forEach((path) => withheld.add(path));
   }
+
+  if (command === 'diff-index') {
+    const trackedFiles = entries.filter((entry) => entry.newMode.startsWith('100')).map((entry) => entry.path);
+    const untrackedPaths = new Set(untracked);
+    const paths = [...trackedFiles, ...untracked];
+    const uncheckedProtectedSizes = new Set<number>();
+    let unknownProtectedSize = false;
+    let untrackedReads = 0;
+    // Collect protected blobs first so ordinary files can be checked as they are read.
+    for (const path of [...paths.filter((path) => !helperSafePath(path)), ...paths.filter(helperSafePath)]) {
+      const safe = helperSafePath(path);
+      if (safe && withheld.has(path)) continue;
+      const isUntracked = untrackedPaths.has(path);
+      const withinBudget = Date.now() < deadline && (!isUntracked || untrackedReads < MAX_DIFF_UNTRACKED_FILES);
+      if (safe && (!withinBudget || unknownProtectedSize)) {
+        skipped.add(path);
+        continue;
+      }
+      const full = join(cwd, path);
+      const size = regularFileSize(full);
+      if (size === null) {
+        if (safe) skipped.add(path);
+        else if (!isUntracked) unknownProtectedSize = true;
+        continue;
+      }
+      if (safe && uncheckedProtectedSizes.has(size)) {
+        skipped.add(path);
+        continue;
+      }
+      let sha: string | null = null;
+      if (withinBudget && (!isUntracked || size <= MAX_DIFF_FILE_BYTES)) {
+        if (isUntracked) untrackedReads += 1;
+        sha = await worktreeBlob(full, size, algorithm, deadline);
+      }
+      if (!sha) {
+        skipped.add(path);
+        // An unread protected file could still match another file of the same size.
+        if (!safe) uncheckedProtectedSizes.add(size);
+      } else if (!safe) {
+        protectedBlobs.add(sha);
+      } else if (protectedBlobs.has(sha)) {
+        withheld.add(path);
+      }
+    }
+  }
+
+  const withhold = (path: string, ...shas: (string | undefined)[]) => {
+    if (!helperSafePath(path) || shas.some((sha) => sha && !zeroSha(sha) && protectedBlobs.has(sha))) withheld.add(path);
+  };
+  for (const entry of entries) withhold(entry.path, entry.oldSha, entry.newSha);
+  for (const path of untracked) withhold(path);
+  const mayShow = (path: string) => !withheld.has(path) && !skipped.has(path);
   return {
-    tracked: entries.map((entry) => entry.path).filter((path) => !withheld.has(path)),
-    untracked: untracked.filter((path) => !withheld.has(path)),
-    hidden: [...withheld]
+    tracked: entries.map((entry) => entry.path).filter(mayShow),
+    untracked: untracked.filter(mayShow),
+    hidden: [...withheld],
+    truncated: skipped.size > 0
   };
 }
 
@@ -319,23 +380,21 @@ export async function getWorktreeDiff(cwd: string, opts: DiffOptions = {}): Prom
   const allowed = await withholdProtected(cwd, deadline, 'diff-index', 'HEAD', ['HEAD'], nulList(listed.out));
   const tracked = await trackedPatch(cwd, 'diff-index', 'HEAD', allowed.tracked, ws, deadline);
 
-  let truncated = tracked.truncated;
+  let truncated = allowed.truncated || tracked.truncated;
   let bytes = Buffer.byteLength(tracked.patch);
   const chunks = [tracked.patch];
-  let read = 0;
   for (const path of allowed.untracked) {
-    if (read >= MAX_DIFF_UNTRACKED_FILES || Date.now() > deadline) {
+    if (Date.now() >= deadline) {
       truncated = true;
       break;
     }
-    const size = untrackedFileSize(cwd, path);
+    const size = regularFileSize(join(cwd, path));
     if (size === null || size > MAX_DIFF_FILE_BYTES) {
       // Not a regular file, unreadable or oversized: skipped, never read.
       truncated = true;
       continue;
     }
     const result = await gitAsync(cwd, untrackedDiffArgs(ws, path), deadline, [0, 1]);
-    read += 1;
     const cost = Buffer.byteLength(result.out);
     if (!result.ok || bytes + cost > MAX_DIFF_PATCH_BYTES) {
       truncated = true;

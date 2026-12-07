@@ -239,6 +239,44 @@ describe('getWorktreeDiff', () => {
     assert.match(patch, /\+one\ndiff --git a\/b\.txt/);
   });
 
+  for (const path of ['"README.md"', 'README.md\r', '"unmatched']) {
+    test(`reads ${JSON.stringify(path)} literally`, async () => {
+      const dir = initRepo();
+      writeFileSync(join(dir, path), 'ordinary text\n');
+
+      const { patch, truncated } = await getWorktreeDiff(dir);
+
+      assert.match(patch, /\+ordinary text/);
+      assert.equal(truncated, false);
+    });
+  }
+
+  test('caps untracked files by size and count', async () => {
+    const dir = initRepo();
+    writeFileSync(join(dir, '0000'), 'x'.repeat(512 * 1024 + 1));
+    for (let i = 0; i < 201; i++) {
+      writeFileSync(join(dir, `file-${String(i).padStart(3, '0')}.txt`), 'ordinary text\n');
+    }
+
+    const { patch, truncated } = await getWorktreeDiff(dir);
+
+    assert.equal(patch.match(/^diff --git /gm)?.length, 200);
+    assert.doesNotMatch(patch, /a\/(0000|file-200\.txt)/);
+    assert.equal(truncated, true);
+  });
+
+  test('an unreadable untracked file leaves the remaining diff available', { skip: process.getuid?.() === 0 }, async () => {
+    const dir = initRepo();
+    writeFileSync(join(dir, 'unreadable.txt'), 'unreadable\n', { mode: 0 });
+    writeFileSync(join(dir, 'normal.txt'), 'ordinary text\n');
+
+    const { patch, truncated } = await getWorktreeDiff(dir);
+
+    assert.match(patch, /\+ordinary text/);
+    assert.doesNotMatch(patch, /unreadable/);
+    assert.equal(truncated, true);
+  });
+
   test('hides sensitive paths without reading them and lists them as hidden', async () => {
     const dir = initRepo();
     writeFileSync(join(dir, '.env.production'), 'SECRET=do-not-send\n');
@@ -253,16 +291,18 @@ describe('getWorktreeDiff', () => {
     assert.deepEqual(hiddenFiles.sort(), ['.env.production', 'id_rsa']);
   });
 
-  test('skips untracked entries that are not regular files (symlink to a directory)', async () => {
+  test('skips untracked symlinks to outside directories and files', async () => {
     const dir = initRepo();
     const outside = mkdtempSync(join(tmpdir(), 'gah-gitdiff-outside-'));
     writeFileSync(join(outside, 'null'), 'outside content\n');
+    writeFileSync(join(outside, 'unreadable'), '', { mode: 0 });
     symlinkSync(outside, join(dir, 'link-dir'));
+    symlinkSync(join(outside, 'unreadable'), join(dir, 'link-file'));
     writeFileSync(join(dir, 'real.txt'), 'inside\n');
 
     const { patch, truncated } = await getWorktreeDiff(dir);
 
-    assert.doesNotMatch(patch, /outside content/);
+    assert.doesNotMatch(patch, /outside content|link-dir|link-file/);
     assert.match(patch, /real\.txt/);
     assert.equal(truncated, true, 'the skipped non-regular entry is reported');
   });
