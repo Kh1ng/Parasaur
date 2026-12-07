@@ -20,7 +20,7 @@ import cors from 'cors';
 import express, { type Response } from 'express';
 import { cancellationTarget, matchingCancellableWorkers } from '../src/factoryCancellation.js';
 import { WebSocket, WebSocketServer } from 'ws';
-import { DEFAULT_ACTIVITY_NOTIFICATION_PREFERENCES } from '@git-agent-harness/contracts';
+import { DEFAULT_ACTIVITY_NOTIFICATION_PREFERENCES, SCHEDULED_CHAT_BACKENDS } from '@git-agent-harness/contracts';
 import type {
   RunningWorker,
   ActivityNotificationPreferences,
@@ -41,6 +41,7 @@ import type {
   ChatReclaimResult,
   ChatSessionProjectGroup,
   ChatSessionSummary,
+  ChatAttachment,
   ChatSessionView,
   ChatTranscriptTurn,
   ClientMessage,
@@ -234,6 +235,8 @@ interface MockState {
   selectedEfforts: Record<string, string | null>;
   sessions: Map<string, ChatSessionSummary>;
   conversations: Map<string, ConversationState>;
+  /** Uploaded chat attachments (manager chat composer), keyed by id. */
+  attachments: Map<string, { profile: string; sessionId: string; attachment: ChatAttachment }>;
   previews: Map<string, ChatPreviewInfo>;
   timers: Set<ReturnType<typeof setTimeout>>;
 }
@@ -691,6 +694,7 @@ function createState(scenario: MockScenarioName, reset: number, previewOrigin?: 
       ...seededCrossProjectSessions().map((seeded) => [seeded.id, seeded] as const)
     ]),
     conversations: new Map(),
+    attachments: new Map(),
     previews,
     timers: new Set()
   };
@@ -1840,7 +1844,7 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
   app.get('/api/device-agents', (_req, res) => res.json({ supported: true, generated_at: new Date(FIXED_NOW).toISOString(), agents: [], factory_agents: [] }));
   app.get('/api/route-approvals', (_req, res) => res.json([]));
   // Scheduled prompts start real chat turns, so sample data lists none and refuses changes.
-  app.get('/api/scheduled-chat-tasks', (_req, res) => res.json({ tasks: [], quarantined: 0, unavailable: 'Scheduled prompts do not run against sample data.', limits: { maxTasks: 50, minIntervalMinutes: 5, minNewChatIntervalMinutes: 60, backends: ['claude', 'codex', 'vibe', 'agy'] } }));
+  app.get('/api/scheduled-chat-tasks', (_req, res) => res.json({ tasks: [], quarantined: 0, unavailable: 'Scheduled prompts do not run against sample data.', limits: { maxTasks: 50, minIntervalMinutes: 5, minNewChatIntervalMinutes: 60, backends: SCHEDULED_CHAT_BACKENDS } }));
   app.all(['/api/scheduled-chat-tasks', '/api/scheduled-chat-tasks/:id', '/api/scheduled-chat-tasks/:id/:action'], (_req, res) => res.status(409).json({ error: 'sample_data', message: 'Scheduled prompts do not run against sample data.' }));
 
   app.get('/api/work/:workId', (req, res) => {
@@ -2347,6 +2351,32 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
     const restored = restoreSession(profile, id);
     if (!restored) return jsonError(res, 502, 'Failed to restore chat session', 'Mock restore failed');
     res.json(restored);
+  });
+  // Sample data keeps no session logs to rewind.
+  app.post(['/api/manager-chat/sessions/rewind', '/api/manager-chat/sessions/rewind/undo'], (_req, res) =>
+    jsonError(res, 409, 'chat_rewind_unavailable', 'Rewind is not available with sample data.'));
+  // Chat attachments: the composer uploads one octet-stream file at a time
+  // and discards unsent ones; the mock keeps descriptors in memory only.
+  app.post('/api/manager-chat/attachments', express.raw({ type: 'application/octet-stream', limit: '12mb' }), (req, res) => {
+    const profile = bodyString(req.query.profile) ?? 'fixture';
+    const sessionId = bodyString(req.query.sessionId) ?? 'default';
+    const name = bodyString(req.query.name) ?? 'attachment.bin';
+    const mimeType = bodyString(req.query.mime) ?? null;
+    const bytes = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    const id = String(state.attachments.size + 1).padStart(16, '0');
+    const attachment: ChatAttachment = {
+      id,
+      name,
+      mimeType,
+      size: bytes.byteLength,
+      kind: mimeType !== null && mimeType.startsWith('image/') ? 'image' : 'file'
+    };
+    state.attachments.set(id, { profile, sessionId, attachment });
+    res.status(201).json(attachment satisfies ChatAttachment);
+  });
+  app.delete('/api/manager-chat/attachments/:id', (req, res) => {
+    state.attachments.delete(req.params.id);
+    res.json({ deleted: true });
   });
   app.get('/api/manager-chat/preview', (req, res) => {
     const profile = bodyString(req.query.profile) ?? 'fixture';

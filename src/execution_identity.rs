@@ -239,7 +239,7 @@ pub fn authorize_credential_env(
     let work_id = work_id.ok_or_else(|| {
         anyhow::anyhow!("selected credential requires work-scoped external API approval")
     })?;
-    let entries = crate::ledger::read_entries(cfg)
+    let entries = crate::ledger::read_external_approval_entries(cfg)
         .map_err(|_| anyhow::anyhow!("cannot verify selected credential approval"))?;
     let allowed = crate::ledger::active_external_approval_env_vars_from_entries(
         &entries,

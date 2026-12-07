@@ -262,18 +262,19 @@ test('a bad stored entry, including a bad timestamp, is quarantined and does not
     const stored = JSON.parse(readFileSync(f.path, 'utf8'));
     const broken = { ...stored.tasks[0], id: 'broken', schedule: { kind: 'daily', time: '09:00', timeZone: 'Mars/Olympus' } };
     const badTime = { ...stored.tasks[0], id: 'bad-time', nextRunAt: 'soon' };
-    stored.tasks = [broken, badTime, { id: 'shapeless' }, ...stored.tasks];
+    const unsafe = ['agy', 'openhands'].map(backend => ({ ...stored.tasks[0], id: backend, backend }));
+    stored.tasks = [broken, badTime, { id: 'shapeless' }, ...unsafe, ...stored.tasks];
     writeFileSync(f.path, JSON.stringify(stored));
     f.advance(HOUR);
     const tasks = f.open();
-    assert.equal(tasks.list().quarantined, 3);
+    assert.equal(tasks.list().quarantined, 5);
     assert.deepEqual(tasks.list().tasks.map(task => task.id), [good.id]);
     assert.doesNotThrow(() => tasks.start());
     tasks.stop();
     assert.equal(f.calls.length, 1);
     f.calls[0].finish({ cancelled: false });
     await settle();
-    assert.equal(JSON.parse(readFileSync(f.path, 'utf8')).quarantined.length, 3, 'quarantined entries are kept for repair');
+    assert.equal(JSON.parse(readFileSync(f.path, 'utf8')).quarantined.length, 5, 'quarantined entries are kept for repair');
   } finally { f.cleanup(); }
 });
 
@@ -446,7 +447,9 @@ test('input is validated: intervals, backend, IANA zone, target, and a spent one
     const invalid = { code: 'invalid_scheduled_task' };
     await assert.rejects(tasks.create({ ...hourly, schedule: { kind: 'interval', every: 4, unit: 'minutes' } }), invalid);
     await assert.rejects(tasks.create({ ...newChat, schedule: { kind: 'interval', every: 30, unit: 'minutes' } }), invalid);
-    await assert.rejects(tasks.create({ ...hourly, backend: 'hermes' }), invalid);
+    for (const backend of ['hermes', 'agy', 'openhands']) {
+      await assert.rejects(tasks.create({ ...hourly, backend }), invalid);
+    }
     for (const timeZone of ['Mars/Olympus', 'EST', '+05:30', 'europe/london', 'Europe/LONDON']) {
       await assert.rejects(tasks.create({ ...hourly, schedule: { kind: 'daily', time: '09:00', timeZone } }), invalid, timeZone);
     }

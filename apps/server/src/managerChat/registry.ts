@@ -21,7 +21,7 @@ import {
   type SpawnSpec
 } from './acpAdapter.js';
 import { createHeadlessBackend, vibeBackendSpec, agyBackendSpec, openhandsBackendSpec } from './headlessAdapter.js';
-import type { ChatTranscriptTurn, ChatUsage } from '@git-agent-harness/contracts';
+import { SCHEDULED_CHAT_BACKENDS, type ChatAttachment, type ChatTranscriptTurn, type ChatUsage } from '@git-agent-harness/contracts';
 import type { PermissionAsk } from './permissionPolicy.js';
 import { runBackendInstanceRuntime } from '../gahCli.js';
 import { bindOpenCodeModels, instanceAcpSpawn, instanceHeadlessSpec } from './instanceLaunch.js';
@@ -31,6 +31,10 @@ import { createCliRouterModelRefresher } from '../cliRouter.js';
 import { workspaceEnvironment } from './workspaceEnvironment.js';
 
 export type { ManagerCommandInfo, ManagerModelInfo, ManagerReasoningEffortInfo };
+
+/** One attachment a turn carries, with its bytes (never a path). Only ACP
+ * backends in CHAT_ATTACHMENT_BACKENDS receive these (acpAdapter). */
+export type ManagerAttachment = ChatAttachment & { data: Buffer };
 
 export interface ManagerBackendInfo {
   id: string;
@@ -60,6 +64,12 @@ export interface ManagerAdapter extends ManagerBackendInfo {
       /** Per-session reasoning effort (WP2 sessions); backends without the
        * control ignore it rather than failing the turn. */
       reasoningEffort?: string | null;
+      /** Files attached to this turn. Absent = a text-only turn. Never
+       * carries a slash command. */
+      attachments?: ManagerAttachment[];
+      /** Loads earlier turns' attachments for a cold replay, authorized
+       * for the sender; ids it may not use or that are gone are omitted. */
+      loadHistoryAttachments?: (ids: string[]) => { attachments: ManagerAttachment[]; omitted: string[] };
       /** Structured tool-call stream (slice 3). */
       onToolCall?: (tool: {
         toolCallId: string;
@@ -174,12 +184,18 @@ export async function releaseManagerConversation(key: string): Promise<void> {
 }
 
 /** Resolve one named account to its own ACP process and connection map. */
-export async function resolveInstanceAdapter(profile: string, backendId: string, instance?: string | null): Promise<ManagerAdapter> {
+export async function resolveInstanceAdapter(profile: string, backendId: string, instance?: string | null, scheduled = false): Promise<ManagerAdapter> {
+  if (scheduled && !SCHEDULED_CHAT_BACKENDS.includes(backendId)) {
+    throw new Error(`Backend '${backendId}' is not approved to handle scheduled tool permissions.`);
+  }
   if (!instance) return resolveAdapter(backendId);
   void refreshUpdatedAgentModels();
   const key = `${profile}\0${instance}`;
   const runtime = await runBackendInstanceRuntime(profile, instance);
   if (runtime.logical_backend !== backendId) throw new Error(`Backend instance "${instance}" does not serve ${backendId}.`);
+  if (scheduled && !SCHEDULED_CHAT_BACKENDS.includes(runtime.runner_kind)) {
+    throw new Error(`Backend instance '${instance}' is not approved to handle scheduled tool permissions.`);
+  }
   const runtimeKey = JSON.stringify(runtime);
   const cached = INSTANCE_ADAPTERS.get(key);
   if (cached?.runtime === runtimeKey) return cached.adapter;

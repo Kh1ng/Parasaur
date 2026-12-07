@@ -16,7 +16,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import type { ScheduledChatTask, ScheduledChatTaskInput } from '@git-agent-harness/contracts';
+import { SCHEDULED_CHAT_BACKENDS, type ScheduledChatTask, type ScheduledChatTaskInput } from '@git-agent-harness/contracts';
 import { chatNodes } from '../chatRouting.js';
 import { resolveChatProject } from '../projectCatalog.js';
 import { ScheduledChatTargetError, type ScheduledChatDeps } from '../scheduledChatTasks.js';
@@ -45,6 +45,10 @@ export function scheduledChatDeps(options: { permissionTimeoutMs?: number; resol
 
   /** Missing or invalid targets are permanent; an offline node is not. */
   async function inspect(input: ScheduledChatTaskInput, signal?: AbortSignal): Promise<{ nodeId: string | null }> {
+    if (signal?.aborted) throw cancelled();
+    if (!SCHEDULED_CHAT_BACKENDS.includes(input.backend)) {
+      throw refuse(`Backend '${input.backend}' is not approved to handle scheduled tool permissions.`);
+    }
     const project = await abortable(resolveProject(input.profile).catch((error: unknown) => {
       throw refuse(error instanceof Error ? error.message : String(error));
     }), signal);
@@ -64,8 +68,8 @@ export function scheduledChatDeps(options: { permissionTimeoutMs?: number; resol
       if (!nodes.some(node => node.nodeId === nodeId)) throw refuse(`Node '${nodeId}' is not registered for this project.`);
     }
     // Only a backend with no model choice may run without a model.
-    const catalog = await abortable(listModelsForBackend(input.profile, input.backend, nodeId ?? undefined), signal)
-      .catch((error: unknown) => { throw new ScheduledChatTargetError(false, `Cannot list ${input.backend} models: ${error instanceof Error ? error.message : String(error)}`); });
+    const catalog = await abortable(listModelsForBackend(input.profile, input.backend, nodeId ?? undefined)
+      .catch((error: unknown) => { throw new ScheduledChatTargetError(false, `Cannot list ${input.backend} models: ${error instanceof Error ? error.message : String(error)}`); }), signal);
     if (input.model === null && catalog.models.length > 0) throw refuse(`Choose a ${input.backend} model; this backend offers ${catalog.models.length}.`);
     if (input.model !== null && !catalog.models.some(model => model.id === input.model)) throw refuse(`${input.backend} does not offer the model '${input.model}'.`);
     return { nodeId };

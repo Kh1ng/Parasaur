@@ -9,6 +9,20 @@ use crate::dispatch::test_util::{gah_config_with_ledger, profile};
 use std::fs;
 use std::process::Command;
 
+/// Dispatch workers run these per attempt, concurrently; each must read only
+/// approval records, never a full copy of the ledger (#1681).
+#[track_caller]
+fn without_full_ledger_read<T>(cfg: &crate::config::GahConfig, run: impl FnOnce() -> T) -> T {
+    let before = crate::ledger::full_read_count(cfg);
+    let value = run();
+    assert_eq!(
+        crate::ledger::full_read_count(cfg),
+        before,
+        "a dispatch worker path materialized the whole ledger"
+    );
+    value
+}
+
 /// Issue #653 hermetic scenario: the profile declares an external credential
 /// scope, the operator's env file carries the credential, and no grant is
 /// active. The launch must pause with the typed error — before the backend
@@ -37,15 +51,20 @@ fn unapproved_external_credential_pauses_launch_and_grant_resumes() {
     )
     .unwrap();
     let work_id = "#653";
+    // The mirror's one-time initial build reads the whole ledger; a running
+    // loop did that long before any dispatch.
+    crate::ledger::sqlite_store::sync_from_jsonl(&cfg).unwrap();
 
     // 1. Pause: the gap is detected, bounded by the declared scope.
-    let gaps = external_approval_gaps_for_work_item(
-        &cfg,
-        "test",
-        &prof,
-        Some(work_id),
-        Some(env_path.to_str().unwrap()),
-    );
+    let gaps = without_full_ledger_read(&cfg, || {
+        external_approval_gaps_for_work_item(
+            &cfg,
+            "test",
+            &prof,
+            Some(work_id),
+            Some(env_path.to_str().unwrap()),
+        )
+    });
     assert_eq!(gaps.len(), 1, "one unapproved scope must pause");
     assert_eq!(gaps[0].label, "odds");
     assert_eq!(gaps[0].env_vars, vec!["ODDS_API_KEY".to_string()]);
@@ -56,7 +75,9 @@ fn unapproved_external_credential_pauses_launch_and_grant_resumes() {
     ledger.work_id.clone_from(&Some(work_id.to_string()));
     let mut cfg = cfg;
     cfg.profiles.insert("test".to_string(), prof.clone());
-    if raise_external_approval_request(&cfg, "test", &prof, &ledger, &gaps[0]) {
+    if without_full_ledger_read(&cfg, || {
+        raise_external_approval_request(&cfg, "test", &prof, &ledger, &gaps[0])
+    }) {
         notify_external_approval_request(&cfg, "test", &prof, &ledger, &gaps[0]);
     }
     if raise_external_approval_request(&cfg, "test", &prof, &ledger, &gaps[0]) {
@@ -96,7 +117,9 @@ fn unapproved_external_credential_pauses_launch_and_grant_resumes() {
             denial_reason: None,
         },
     );
-    crate::ledger::append_external_approval(&cfg, grant_entry).unwrap();
+    without_full_ledger_read(&cfg, || {
+        crate::ledger::append_external_approval(&cfg, grant_entry).unwrap()
+    });
 
     let entries = crate::ledger::read_entries(&cfg).unwrap();
     let snapshot = crate::ledger::external_approval_snapshot_from_entries(
@@ -120,13 +143,25 @@ fn unapproved_external_credential_pauses_launch_and_grant_resumes() {
         Some(env_path.to_str().unwrap()),
     );
     assert!(gaps_after.is_empty(), "grant must clear the gap");
-    let injected = external_env_vars_for_work_item(
-        &cfg,
-        "test",
-        &prof,
-        Some(work_id),
-        Some(env_path.to_str().unwrap()),
-    );
+    let injected = without_full_ledger_read(&cfg, || {
+        external_env_vars_for_work_item(
+            &cfg,
+            "test",
+            &prof,
+            Some(work_id),
+            Some(env_path.to_str().unwrap()),
+        )
+    });
+    without_full_ledger_read(&cfg, || {
+        crate::execution_identity::authorize_credential_env(
+            &cfg,
+            "test",
+            &prof,
+            Some(work_id),
+            &injected,
+        )
+        .unwrap()
+    });
     assert!(
         injected.iter().any(|(key, _)| key == "ODDS_API_KEY"),
         "granted credential must be injected: {injected:?}"
@@ -134,14 +169,16 @@ fn unapproved_external_credential_pauses_launch_and_grant_resumes() {
 
     // 5. One successful use exhausts the request cap and re-holds without
     // raising a duplicate request after a restart-style ledger reload.
-    crate::ledger::record_external_approval_consumption_for_work_item(
-        &cfg,
-        "test",
-        &prof,
-        Some(work_id),
-        &crate::ledger::LedgerUsage::default(),
-    )
-    .unwrap();
+    without_full_ledger_read(&cfg, || {
+        crate::ledger::record_external_approval_consumption_for_work_item(
+            &cfg,
+            "test",
+            &prof,
+            Some(work_id),
+            &crate::ledger::LedgerUsage::default(),
+        )
+        .unwrap()
+    });
     let entries = crate::ledger::read_entries(&cfg).unwrap();
     let exhausted = crate::ledger::external_approval_snapshot_from_entries(
         &entries,
@@ -177,6 +214,10 @@ fn unapproved_external_credential_pauses_launch_and_grant_resumes() {
         2,
         "cap exhaustion must emit one terminal resolution"
     );
+    without_full_ledger_read(&cfg, || {
+        crate::ledger::complete_external_approvals_for_work_item(&cfg, "test", &prof, Some(work_id))
+            .unwrap()
+    });
 
     let _ = Command::new("true");
 }

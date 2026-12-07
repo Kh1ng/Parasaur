@@ -3,61 +3,6 @@
 //! `PARASAUR_TEST_NOW` is process-local. Child processes receive it only when a
 //! harness explicitly adds it to their command environment.
 //!
-//! Remaining host-clock reads outside this seam, excluding test fixtures:
-//! - `src/agents/state.rs:69`
-//! - `src/agents/state.rs:75`
-//! - `src/auth_health.rs:310`
-//! - `src/auth_health.rs:580`
-//! - `src/cli/commands/diag.rs:51`
-//! - `src/cli/commands/manager_log.rs:13`
-//! - `src/cli/commands/skills.rs:87`
-//! - `src/cli/commands/skills.rs:119`
-//! - `src/credentials/quota.rs:74`
-//! - `src/credentials/quota.rs:99`
-//! - `src/credentials/quota.rs:151`
-//! - `src/credentials/quota.rs:157`
-//! - `src/dispatch/workflows/pm/plans.rs:150`
-//! - `src/dispatch/workflows/pm/plans.rs:250`
-//! - `src/dispatch/workflows/pm/plans.rs:306`
-//! - `src/dispatch/workflows/pm.rs:300`
-//! - `src/doctor.rs:143`
-//! - `src/ledger/jsonl.rs:346`
-//! - `src/ledger/paid_route_notify.rs:37`
-//! - `src/ledger/reconcile.rs:372`
-//! - `src/ledger/reconcile.rs:472`
-//! - `src/ledger/summary.rs:1126`
-//! - `src/ledger/summary.rs:1188`
-//! - `src/notifications.rs:518`
-//! - `src/notifications.rs:618`
-//! - `src/notifications.rs:774`
-//! - `src/quota_store/retention.rs:193`
-//! - `src/server.rs:91`
-//! - `src/sync.rs:393`
-//! - `src/telemetry/exporter.rs:233`
-//! - `src/telemetry/exporter.rs:235`
-//! - `src/telemetry/exporter.rs:284`
-//! - `src/telemetry/exporter.rs:286`
-//! - `src/telemetry/health.rs:189`
-//! - `src/telemetry/health.rs:191`
-//! - `src/telemetry/health.rs:354`
-//! - `src/telemetry/mod.rs:230`
-//! - `src/telemetry/mod.rs:267`
-//! - `src/telemetry/records.rs:550`
-//! - `src/usage/claude.rs:95`
-//! - `src/usage/claude.rs:100`
-//! - `src/usage/claude.rs:134`
-//! - `src/usage/mistral_dashboard.rs:123`
-//! - `src/usage/mistral_dashboard.rs:128`
-//! - `src/usage/mistral_dashboard.rs:176`
-//! - `src/usage/nous.rs:17`
-//! - `src/usage/nous.rs:26`
-//! - `src/usage/nous.rs:152`
-//! - `src/usage/vibe_admin.rs:411`
-//! - `src/usage.rs:641`
-//! - `src/usage_attribution.rs:204`
-//! - `src/work_claim.rs:656`
-//! - `src/work_claim.rs:705`
-
 use std::sync::OnceLock;
 #[cfg(test)]
 use std::sync::{Arc, Condvar, Mutex};
@@ -95,7 +40,10 @@ pub fn init() {
 
 /// Return the configured test instant, or the current UTC time in production.
 pub fn now_utc() -> OffsetDateTime {
-    override_now().unwrap_or_else(OffsetDateTime::now_utc)
+    override_now().unwrap_or_else(|| {
+        // host-clock: production fallback when no test clock override is configured.
+        OffsetDateTime::now_utc()
+    })
 }
 
 /// Return the same instant as a Chrono UTC value for legacy claim metadata.

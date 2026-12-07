@@ -36,7 +36,7 @@ import {
 } from './settingsStore.js';
 import { autoApprovedOption } from './permissionPolicy.js';
 import { effectiveContextPolicy, buildMemoryPrompt } from '../gatewaySettingsStore.js';
-import { appendEvents, createEventWriter, deriveModelHistory, foldSession, loadLog, nextSeqAndTurn, seedOpeningMessage, type SessionLogOptions } from './sessionLog.js';
+import { appendEvents, attachmentPromptNote, createEventWriter, deriveModelHistory, foldSession, loadLog, nextSeqAndTurn, seedOpeningMessage, type SessionLogOptions } from './sessionLog.js';
 import {
   archiveSession,
   chatTitleFromText,
@@ -64,7 +64,9 @@ import { restoreProfileSelections } from './profileSelections.js';
 import { reportChatTurn } from '../authHealth.js';
 import { resolveChatProject } from '../projectCatalog.js';
 import { createWorkspace, getSession, sessionBranchName, storeSession } from './chatSessions.js';
-import type { ManagerAdapter } from './registry.js';
+import type { ManagerAdapter, ManagerAttachment } from './registry.js';
+import { CHAT_ATTACHMENT_LIMITS, listChatAttachments, loadChatAttachments, mayUseAttachment, selectReplayAttachments, withAttachmentStoreLock, type ChatAttachmentPrincipal } from './chatAttachments.js';
+import { CHAT_ATTACHMENT_BACKENDS, SCHEDULED_CHAT_BACKENDS, chatAttachmentsUnsupportedMessage } from '@git-agent-harness/contracts';
 import { chatTitleInput, helperFallback, recordHelperUsage, runHelperTask, type HelperTaskResult } from './helperTasks.js';
 
 // Serializes turns per profile -- without this, two concurrent messages for
@@ -129,6 +131,10 @@ let permissionPublisher: PermissionPublish | undefined;
 export interface ManagerChatTurnHooks {
   onPermission?: PermissionPublish;
   wakeRetry?: boolean;
+  /** The principal sending this message (see webSocketAuth): decides which
+   * earlier-turn attachments may replay into the model's context. Absent
+   * = the server itself (wakes, internal sends): owner-level access. */
+  attachmentPrincipal?: ChatAttachmentPrincipal;
   /** A scheduled prompt (scheduledChatRunner.ts): nobody is watching. */
   scheduled?: ScheduledTurn;
 }
@@ -263,7 +269,7 @@ const PROFILE_INFO_TTL_MS = 30_000;
  * shells out to the Rust CLI. A cache MISS forces one refresh before
  * giving up, so a freshly created profile is chattable immediately
  * (and tests that swap PARASAUR_FIXTURE_PROFILE_LIST see the new list). */
-async function findProfileInfo(profile: string): Promise<ProfileSummary | null> {
+export async function findProfileInfo(profile: string): Promise<ProfileSummary | null> {
   const now = Date.now();
   if (!profileInfoCache || now - profileInfoCache.at > PROFILE_INFO_TTL_MS) {
     profileInfoCache = { at: now, profiles: await runProfileList() };
@@ -451,6 +457,25 @@ export async function restoreChatSession(profile: string, sessionId: string) {
   const profileInfo = await findProfileInfo(route.profileName);
   if (!profileInfo) throw new Error(`Profile '${profile}' not found`);
   return storeSession(rememberWorkspace(await restoreSession(profile, sessionId, profileInfo, chatSessionStoreOptions), route), chatSessionStoreOptions);
+}
+
+/** Claims a conversation for an operation that must not overlap a turn
+ * (rewind). Returns the release function, or null when busy. */
+export function tryClaimConversation(profile: string, sessionId: string): (() => void) | null {
+  const key = chatKey(profile, sessionId);
+  if (activeProfiles.has(key)) return null;
+  activeProfiles.add(key);
+  return () => { activeProfiles.delete(key); };
+}
+
+/** Session log options for one session (honours the test state dir). */
+export function sessionLogOptions(sessionId: string): SessionLogOptions {
+  return { ...logOptions, sessionId };
+}
+
+/** Tells subscribed clients to refetch a session's transcript. */
+export function publishChatUpdated(profile: string, sessionId: string, requestId: string): void {
+  updatedPublisher?.({ type: 'manager.chat.updated', requestId, profile, sessionId });
 }
 
 /** WP3 preview state for one session (null when none). */
@@ -725,6 +750,14 @@ export interface RunTurnContext {
   reasoningEffort?: string | null;
   route?: ChatRoute;
   sessionId?: string;
+  /** Files attached to this turn, resolved from the session's attachment
+   * store (see chatAttachments.ts). Absent = a text-only turn. */
+  attachments?: ManagerAttachment[];
+  /** Earlier turns' attachments for a cold replay, authorized for the
+   * sender (see ManagerAdapter.runTurn). */
+  loadHistoryAttachments?: (ids: string[]) => { attachments: ManagerAttachment[]; omitted: string[] };
+  /** The history as told to a backend without an attachment channel. */
+  historyWithoutAttachments?: ChatTranscriptTurn[];
 }
 
 export async function runTurn(
@@ -762,9 +795,12 @@ export async function runTurn(
         ? await context.route.remote.request<SubscriptionRoute[]>({ action: 'quota-routes', model: context.model })
         : await runSubscriptionRoutes(context.route?.profileName ?? profile, context.model);
       for (const { identity } of candidates) {
+        if (active.scheduled && !SCHEDULED_CHAT_BACKENDS.includes(identity.runner_kind)) continue;
         const instance = identity.explicit_instance ? identity.backend_instance : null;
         const key = `${identity.runner_kind}#${instance ?? ''}`;
-        if (key !== start && listManagerBackends().some(backend => backend.id === identity.runner_kind && backend.implemented)) routes.set(key, { backend: identity.runner_kind, instance });
+        // A turn carrying files only hands off to a backend that takes them.
+        const takesFiles = !context.attachments?.length || CHAT_ATTACHMENT_BACKENDS.includes(identity.runner_kind);
+        if (key !== start && takesFiles && listManagerBackends().some(backend => backend.id === identity.runner_kind && backend.implemented)) routes.set(key, { backend: identity.runner_kind, instance });
       }
       return [...routes.keys()].filter(key => key !== start);
     },
@@ -780,8 +816,9 @@ export async function runTurn(
       if (active.cancelled) throw new Error('Turn cancelled');
       const { backend: backendId, instance: ownInstance } = routes.get(key)!;
       if (context.route?.remote) await chatRoute(profile, context.route.nodeId, backendId);
-      const adapter = context.route?.remote?.adapter(backendId, context.sessionId === 'default' ? undefined : context.sessionId, ownInstance)
-        ?? await resolveInstanceAdapter(profile, backendId, ownInstance);
+      const scheduled = !!active.scheduled;
+      const adapter = context.route?.remote?.adapter(backendId, context.sessionId === 'default' ? undefined : context.sessionId, ownInstance, scheduled)
+        ?? await resolveInstanceAdapter(profile, backendId, ownInstance, scheduled);
       active.backend = backendId;
       active.adapter = adapter;
       const attempt = async () => {
@@ -823,17 +860,28 @@ export async function runTurn(
             });
           }
         }
+        // The attachment note (names only) joins the model-facing prompt,
+        // matching what deriveModelHistory replays for this turn, so the
+        // backend's history catch-up keeps matching turn over turn.
+        const modelPrompt = context.attachments && context.attachments.length > 0
+          ? (() => {
+            const note = attachmentPromptNote(context.attachments!, () => true);
+            return attemptPrompt.length > 0 ? `${attemptPrompt}\n\n${note}` : note;
+          })()
+          : attemptPrompt;
         // Setup above awaits; a cancel during it must not still dispatch.
         if (active.cancelled) throw new Error('Turn cancelled');
         const r = await adapter.runTurn({ key: context.key, profile }, {
-          prompt: attemptPrompt,
-          history,
+          prompt: modelPrompt,
+          history: CHAT_ATTACHMENT_BACKENDS.includes(backendId) ? history : context.historyWithoutAttachments ?? history,
           onChunk,
           onToolResult,
           cwd: context.cwd,
           model,
           reasoningEffort,
           onToolCall,
+          ...(context.attachments && context.attachments.length > 0 ? { attachments: context.attachments } : {}),
+          ...(context.loadHistoryAttachments ? { loadHistoryAttachments: context.loadHistoryAttachments } : {}),
           requestPermission: (request) => new Promise<string>((resolve, reject) => {
             // One live permission at a time per turn: the backend blocks
             // until the human answers, the turn is cancelled, or the
@@ -1072,11 +1120,6 @@ function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
-/** Clients refetch a chat that changed outside a client request. */
-export function publishChatUpdated(profile: string, sessionId: string, requestId: string): void {
-  updatedPublisher?.({ type: 'manager.chat.updated', requestId, profile, sessionId });
-}
-
 /** The highest event sequence in a chat's log, so a scheduled task can tell
  * whether anyone else wrote to the chat since it last looked. */
 export function lastChatSeq(profile: string, sessionId: string): number {
@@ -1090,7 +1133,10 @@ export function sendManagerChatMessage(
   sessionId?: string,
   backendOverride?: string,
   nodeId?: string,
-  hooks: ManagerChatTurnHooks = {}
+  hooks: ManagerChatTurnHooks = {},
+  /** Ids of attachments (chatAttachments.ts) uploaded for this message.
+   * Resolved against the session's store; a missing id fails the send. */
+  attachments?: string[]
 ): Promise<ManagerChatTurnResult> {
   const recordWorkspaceMove = (from: string, to: string, reason: string) => {
     const opts = { ...logOptions, sessionId };
@@ -1139,15 +1185,30 @@ export function sendManagerChatMessage(
     }
   };
 
+  // Attachments are stored on this node and delivered only to ACP backends
+  // with a content channel for them. Any other route fails the send
+  // clearly instead of dropping the files.
+  const requireAttachmentRoute = (route: ChatRoute, backend: string): ChatRoute => {
+    if (!attachments || attachments.length === 0) return route;
+    if (route.remote) throw new Error('Attachments are not available for chats that run on another node.');
+    if (!CHAT_ATTACHMENT_BACKENDS.includes(backend)) throw new Error(chatAttachmentsUnsupportedMessage(backend));
+    return route;
+  };
+
   // Session-bound turns (WP2): resolve the session's worktree cwd (re-
   // materializing it from the branch if prune reclaimed the idle worktree)
   // and serve the turn from the session's own backend. Unknown or archived
   // sessions fail loudly rather than silently landing in the default log.
   const prepareSession = async (): Promise<{ cwd?: string; worktree?: string; backend: string; backendInstance?: string | null; model?: string | null; reasoningEffort?: string | null; route: ChatRoute }> => {
     if (!sessionId || sessionId === 'default') {
+      if (hooks.scheduled) {
+        const { backend, model } = hooks.scheduled;
+        const route = requireAttachmentRoute(await chatRoute(profile, nodeId, backend), backend);
+        return { backend, model, route };
+      }
       const pinned = backendOverride ? undefined : quotaRouteForProfile(profile);
       const backend = backendOverride ?? pinned?.backend ?? backendForProfile(profile);
-      const route = await chatRoute(profile, nodeId, backend);
+      const route = requireAttachmentRoute(await chatRoute(profile, nodeId, backend), backend);
       if (!pinned && (modelOverrideForProfile(profile, backend) || reasoningEffortOverrideForProfile(profile, backend))) {
         await restoreProfileSelections(profile, backend, route.remote?.adapter(backend) ?? resolveAdapter(backend), route.remote?.selectionScope, false);
       }
@@ -1161,13 +1222,16 @@ export function sendManagerChatMessage(
     }
     // A scheduled turn routes and prepares on its pinned choice, never on what the chat was switched to.
     const pinned = hooks.scheduled ? { ...session, backend: hooks.scheduled.backend, backendInstance: null, model: hooks.scheduled.model, reasoningEffort: null } : session;
-    const route = await chatRoute(profile, nodeId ?? session.nodeId, pinned.backend);
+    const route = requireAttachmentRoute(await chatRoute(profile, nodeId ?? session.nodeId, pinned.backend), pinned.backend);
     if (!session.title && !message.trim().startsWith('/')) {
       const fallbackTitle = chatTitleFromText(message);
       if (fallbackTitle) {
         session = updateSession(profile, sessionId, { title: fallbackTitle }, chatSessionStoreOptions);
-        void generateChatTitle(profile, sessionId, session, message, route, fallbackTitle)
-          .catch(error => console.error('[managerChat] helper title failed:', error));
+        // The title helper can use a separate backend without a permission UI.
+        if (!hooks.scheduled) {
+          void generateChatTitle(profile, sessionId, session, message, route, fallbackTitle)
+            .catch(error => console.error('[managerChat] helper title failed:', error));
+        }
       }
     }
     const previousNode = session.nodeId ?? localChatNodeId();
@@ -1208,15 +1272,48 @@ export function sendManagerChatMessage(
   const turn = prior.catch(() => undefined).then(async (): Promise<ManagerChatTurnResult> => {
     // Aborted while queued: stop before touching the chat at all.
     if (hooks.scheduled?.signal.aborted) throw new Error('Scheduled run cancelled before it started.');
+    if (hooks.scheduled && !SCHEDULED_CHAT_BACKENDS.includes(hooks.scheduled.backend)) {
+      throw new Error(`Backend '${hooks.scheduled.backend}' is not approved to handle scheduled tool permissions.`);
+    }
     if (activeProfiles.has(key)) throw new Error('This conversation workspace is busy. Wait for its operation to finish.');
     activeProfiles.add(key);
     try {
+    // Attachment guards run before any session work so both produce a
+    // clear, user-visible error instead of a silent drop.
+    if (message.trim().startsWith('/') && attachments && attachments.length > 0) {
+      throw new Error('Slash commands cannot carry attachments. Send the files in a plain message.');
+    }
+    if (!message.trim() && (!attachments || attachments.length === 0)) {
+      throw new Error('Message is empty.');
+    }
     const prepared = hooks.scheduled ? await untilAborted(prepareSession(), hooks.scheduled.signal) : await prepareSession();
     const sessionContext = hooks.scheduled
       ? { ...prepared, backend: hooks.scheduled.backend, backendInstance: null, model: hooks.scheduled.model, reasoningEffort: null }
       : prepared;
+    // Replay policy: earlier prompts' attachments replay for this sender
+    // only when it may use them (mayUseAttachment) and their bytes still
+    // exist; the rest are named as unavailable.
+    const attachmentPrincipal = hooks.attachmentPrincipal ?? { kind: 'owner' as const };
+    const attachmentSession = sessionId ?? 'default';
+    const usable = new Set(listChatAttachments(profile, attachmentSession, chatSessionStoreOptions)
+      .filter((attachment) => mayUseAttachment(attachmentPrincipal, attachment.uploadedBy))
+      .map((attachment) => attachment.id));
     const existing = loadLog(profile, sessionOpts);
-    const history = hooks.scheduled ? deriveModelHistory(existing).slice(-hooks.scheduled.historyLimit) : deriveModelHistory(existing);
+    const limitHistory = (history: ChatTranscriptTurn[]) => hooks.scheduled ? history.slice(-hooks.scheduled.historyLimit) : history;
+    const history = limitHistory(deriveModelHistory(existing, (id) => usable.has(id)));
+    // A backend without an attachment channel is told the files are not
+    // available to it (used for the start backend and any handoff target).
+    const historyWithoutAttachments = limitHistory(deriveModelHistory(existing, () => false, 'not available to this backend'));
+    // A cold replay re-sends a small budget of earlier attachments, newest
+    // first; a turn never sends more than one message's limits in total.
+    let turnAttachments: ManagerAttachment[] = [];
+    const loadHistoryAttachments = (ids: string[]) => {
+      const currentBytes = turnAttachments.reduce((sum, attachment) => sum + attachment.size, 0);
+      return selectReplayAttachments(profile, attachmentSession, ids, attachmentPrincipal, {
+        maxCount: Math.min(CHAT_ATTACHMENT_LIMITS.maxReplayCount, CHAT_ATTACHMENT_LIMITS.maxPerMessage - turnAttachments.length),
+        maxBytes: Math.min(CHAT_ATTACHMENT_LIMITS.maxReplayBytes, CHAT_ATTACHMENT_LIMITS.maxMessageBytes - currentBytes)
+      }, chatSessionStoreOptions);
+    };
     const turnNo = existing.reduce((highest, event) => Math.max(highest, event.turn), 0) + 1;
     const now = Date.now();
     const compaction = isCompactionCommand(message);
@@ -1235,8 +1332,6 @@ export function sendManagerChatMessage(
       previewSets: [],
       scheduled: hooks.scheduled
     };
-    activeTurns.set(key, active);
-    if (hooks.scheduled?.signal.aborted) stopScheduled(); else hooks.scheduled?.signal.addEventListener('abort', stopScheduled, { once: true });
     const publishLifecycle = (event: ChatLifecycleUpdate, occurredAt = Date.now()): void => {
       lifecyclePublisher?.({
         profile,
@@ -1249,11 +1344,28 @@ export function sendManagerChatMessage(
         ...event
       });
     };
-    appendEvents(profile, [
-      ...(compaction ? [{ type: 'compaction/start' as const, seq: ++active.seq, turn: turnNo, timestamp: now }] : []),
-      { type: 'turn/start', seq: ++active.seq, turn: turnNo, timestamp: now },
-      { type: 'user/message', seq: ++active.seq, turn: turnNo, text: message, source: 'prompt', timestamp: now }
-    ], sessionOpts);
+    // Resolve, authorize, read and log the turn's attachments in one
+    // section under the store lock that discard and expiry also take: a
+    // discard either runs first (the send then fails as missing) or sees
+    // the logged reference and refuses. The bytes are in memory from here.
+    const logPrompt = () => {
+      if (attachments && attachments.length > 0) {
+        turnAttachments = loadChatAttachments(profile, attachmentSession, attachments, attachmentPrincipal, chatSessionStoreOptions);
+      }
+      appendEvents(profile, [
+        ...(compaction ? [{ type: 'compaction/start' as const, seq: ++active.seq, turn: turnNo, timestamp: now }] : []),
+        { type: 'turn/start' as const, seq: ++active.seq, turn: turnNo, timestamp: now },
+        {
+          type: 'user/message' as const, seq: ++active.seq, turn: turnNo, text: message, source: 'prompt' as const, timestamp: now,
+          ...(turnAttachments.length > 0 ? { attachments: turnAttachments.map(({ data: _data, ...descriptor }) => descriptor) } : {})
+        }
+      ], sessionOpts);
+    };
+    if (attachments && attachments.length > 0) await withAttachmentStoreLock(logPrompt);
+    else logPrompt();
+    activeTurns.set(key, active);
+    if (hooks.scheduled?.signal.aborted) stopScheduled();
+    else hooks.scheduled?.signal.addEventListener('abort', stopScheduled, { once: true });
     updatedPublisher?.({
       type: 'manager.chat.updated',
       requestId: requestId ?? '',
@@ -1434,7 +1546,7 @@ export function sendManagerChatMessage(
           detectPreview(text);
         },
         active,
-        { key, sessionId, backend: sessionContext.backend, backendInstance: sessionContext.backendInstance, cwd: sessionContext.cwd, worktree: sessionContext.worktree, model: sessionContext.model, reasoningEffort: sessionContext.reasoningEffort, route: sessionContext.route },
+        { key, sessionId, backend: sessionContext.backend, backendInstance: sessionContext.backendInstance, cwd: sessionContext.cwd, worktree: sessionContext.worktree, model: sessionContext.model, reasoningEffort: sessionContext.reasoningEffort, route: sessionContext.route, ...(turnAttachments.length > 0 ? { attachments: turnAttachments } : {}), loadHistoryAttachments, historyWithoutAttachments },
         onToolCall
       );
       // A cancel is a barrier for the queue: once we've sent session/cancel

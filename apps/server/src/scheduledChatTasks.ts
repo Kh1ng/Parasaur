@@ -12,11 +12,11 @@ import { closeSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, rmS
 import { dirname, resolve } from 'node:path';
 import { Router, type Request, type Response } from 'express';
 import rateLimit from 'express-rate-limit';
+import { SCHEDULED_CHAT_BACKENDS } from '@git-agent-harness/contracts';
 import type { ScheduledChatOwnedChat, ScheduledChatRun, ScheduledChatSchedule, ScheduledChatTask, ScheduledChatTaskInput, ScheduledChatTaskList } from '@git-agent-harness/contracts';
 import { preserveCorruptFile, writeFileAtomic } from './atomicFile.js';
 import type { mutationSafety } from './mutationSafety.js';
 
-export const SCHEDULED_CHAT_BACKENDS: readonly string[] = ['claude', 'codex', 'vibe', 'agy'];
 export const MAX_SCHEDULED_CHAT_TASKS = 50;
 export const MIN_SCHEDULED_CHAT_INTERVAL_MINUTES = 5;
 /** Each run of a `new` target opens a chat and a worktree. */

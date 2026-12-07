@@ -1,7 +1,8 @@
 import type { RequestHandler } from 'express';
-import { createHash } from 'node:crypto';
-import { closeSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { link, mkdir, open, readFile, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { commitFileAtomic, durableWork, flushDirectory, sweepTemporaryFiles } from './atomicFile.js';
 
 type Operation =
   | 'compute_output.discard'
@@ -52,6 +53,7 @@ type Operation =
   | 'scheduled_chat.resume'
   | 'scheduled_chat.run';
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
+type ReceiptState = 'reserved' | 'started' | 'completed' | 'failed';
 
 // JSON object order is not part of the request's meaning; array order is.
 function canonical(value: unknown): string {
@@ -63,29 +65,41 @@ function canonical(value: unknown): string {
  * exclusive receipt prevents repeats across restarts and concurrent servers.
  * Duplicate requests return 409: callers must inspect current state, never
  * silently retry with a new key. No response bodies or credentials are stored.
+ * Every flush runs off the event loop; audit records are appended in call order.
+ * A receipt appears under its name only when complete (the store needs hard
+ * links), and a shutdown drain waits for receipt and audit writes already
+ * started. The receipt records how far its request got: `reserved` (the
+ * action had not started), `started`, then `completed` or `failed`. A key
+ * never runs twice: every retry gets 409 with the receipt's state.
  */
 export function mutationSafety(nodeId: string, directory = process.env.PARASAUR_MUTATION_STORE_PATH ?? resolve('config/mutations')): (operation: Operation) => RequestHandler {
-  function syncDirectory(): void {
-    const folder = openSync(directory, 'r');
-    try { fsyncSync(folder); } finally { closeSync(folder); }
+  const syncDirectory = () => flushDirectory(directory, true);
+  sweepTemporaryFiles(directory);
+
+  let audit: Promise<unknown> = Promise.resolve();
+  function append(record: object): Promise<void> {
+    const line = `${JSON.stringify({ schema_version: 1, timestamp: new Date().toISOString(), node_id: nodeId, ...record })}\n`;
+    // Records outcomes of accepted requests, so a shutdown drain still admits it.
+    const current = durableWork(() => audit.catch(() => undefined).then(async () => {
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      const file = await open(join(directory, 'audit.jsonl'), 'a+', 0o600);
+      try {
+        const { size } = await file.stat();
+        const tail = Buffer.alloc(1);
+        if (size > 0 && ((await file.read(tail, 0, 1, size - 1)).bytesRead !== 1 || tail[0] !== 10)) throw new Error('Incomplete audit record');
+        await file.writeFile(line);
+        await file.sync();
+      }
+      finally { await file.close(); }
+      // Persist the directory entry too when this append first creates the log.
+      await syncDirectory();
+    }), true);
+    audit = current;
+    return current;
   }
 
-  function append(record: object): void {
-    mkdirSync(directory, { recursive: true, mode: 0o700 });
-    const file = openSync(join(directory, 'audit.jsonl'), 'a+', 0o600);
-    try {
-      const size = fstatSync(file).size;
-      const tail = Buffer.alloc(1);
-      if (size > 0 && (readSync(file, tail, 0, 1, size - 1) !== 1 || tail[0] !== 10)) throw new Error('Incomplete audit record');
-      writeFileSync(file, `${JSON.stringify({ schema_version: 1, timestamp: new Date().toISOString(), node_id: nodeId, ...record })}\n`);
-      fsyncSync(file);
-    }
-    finally { closeSync(file); }
-    // Persist the directory entry too when this append first creates the log.
-    syncDirectory();
-  }
-
-  return operation => (req, res, next) => {
+  // Express 4 does not catch a rejected handler; pass it to the error handler.
+  return operation => (req, res, next) => void (async () => {
     res.setHeader('Cache-Control', 'no-store');
     const principal = res.locals.authPrincipal;
     const actor = principal?.kind === 'owner' ? 'owner' : principal?.kind === 'device' ? `device:${principal.id}` : 'unauthenticated';
@@ -93,10 +107,10 @@ export function mutationSafety(nodeId: string, directory = process.env.PARASAUR_
     const target = digest(canonical({ params: req.params, body: req.body ?? null, query: req.query }));
     const operationId = digest(canonical([nodeId, actor, operation, key ?? null]));
     const record = { actor, operation, operation_id: operationId, target_digest: target };
-    const reject = (status: number, code: string, message: string) => {
-      try { append({ ...record, result: 'rejected', reason: code, status }); }
+    const reject = async (status: number, code: string, message: string, state?: ReceiptState) => {
+      try { await append({ ...record, result: 'rejected', reason: code, status }); }
       catch { return res.status(503).json({ error: 'mutation_storage_unavailable', message: 'Cannot record this operation. No new action was started.' }); }
-      return res.status(status).json({ error: code, message, operationId });
+      return res.status(status).json({ error: code, message, operationId, ...(state ? { state } : {}) });
     };
     if (actor === 'unauthenticated') return reject(401, 'authentication_required', 'Authenticate before changing node state.');
     if ((
@@ -116,24 +130,39 @@ export function mutationSafety(nodeId: string, directory = process.env.PARASAUR_
     ) && principal.kind !== 'owner') return reject(403, 'owner_required', 'This operation requires owner access.');
     if (!key || !/^[A-Za-z0-9_-]{16,128}$/.test(key)) return reject(400, 'idempotency_key_required', 'Supply an Idempotency-Key of 16–128 letters, digits, underscores, or hyphens.');
 
+    const path = join(directory, `${operationId}.json`);
+    const receipt = { ...record };
     try {
-      mkdirSync(directory, { recursive: true, mode: 0o700 });
+      await mkdir(directory, { recursive: true, mode: 0o700 });
       // ponytail: receipts are retained indefinitely; add indexed archival if
       // operator traffic makes this directory large, never expire replay guards.
-      const path = join(directory, `${operationId}.json`);
-      let file: number;
-      try { file = openSync(path, 'wx', 0o600); }
-      catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      // Write and flush the receipt under a private name, then link it into
+      // place: link is the exclusive create, and a stop between steps never
+      // leaves an incomplete receipt under the key.
+      const create = () => durableWork(async () => {
+        const temporary = `${path}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+        try {
+          const file = await open(temporary, 'wx', 0o600);
+          try { await file.writeFile(JSON.stringify({ ...receipt, state: 'reserved' })); await file.sync(); }
+          finally { await file.close(); }
+          try { await link(temporary, path); }
+          catch (error) { if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false; throw error; }
+        } finally { await rm(temporary, { force: true }); }
+        await syncDirectory();
+        return true;
+      });
+      if (!await create()) {
         // Malformed/partial receipts fail closed. They never authorize a retry.
-        const previous = JSON.parse(readFileSync(path, 'utf8'));
+        const previous = JSON.parse(await readFile(path, 'utf8'));
         if (previous.target_digest !== target) return reject(409, 'idempotency_conflict', 'This key was already used for different input.');
-        return reject(409, 'mutation_already_accepted', 'This operation was already accepted and will not run again. Refresh its status before taking another action.');
+        // `reserved`: the action had not started when the receipt was read
+        // (a stop, or a request still in progress). It never runs under this key.
+        if (previous.state === 'reserved') return reject(409, 'mutation_already_accepted', 'This key is reserved and its action had not started. It will not run under this key; refresh status, then use a new key if needed.', 'reserved');
+        return reject(409, 'mutation_already_accepted', 'This operation was already accepted and will not run again. Refresh its status before taking another action.', previous.state ?? 'started');
       }
-      try { writeFileSync(file, JSON.stringify(record)); fsyncSync(file); }
-      finally { closeSync(file); }
-      syncDirectory();
-      append({ ...record, result: 'accepted', reason: 'authorized' });
+      await append({ ...record, result: 'accepted', reason: 'authorized' });
+      // From here a retry must assume the action may have run.
+      await durableWork(() => commitFileAtomic(path, JSON.stringify({ ...receipt, state: 'started' }), 0o600, true), true);
     } catch {
       return res.status(503).json({ error: 'mutation_storage_unavailable', message: 'Cannot record this operation. No new action was started.', operationId });
     }
@@ -143,11 +172,17 @@ export function mutationSafety(nodeId: string, directory = process.env.PARASAUR_
     const json = res.json.bind(res);
     res.json = body => {
       res.json = json;
-      try { append({ ...record, result: res.statusCode < 400 ? 'completed' : 'failed', reason: 'http_result', status: res.statusCode }); }
-      catch { return res.status(503).json({ error: 'mutation_outcome_unknown', message: 'The operation may have completed, but its outcome could not be recorded. Refresh status before taking another action.', operationId }); }
-      return json(body);
+      const result = res.statusCode < 400 ? 'completed' : 'failed';
+      durableWork(async () => {
+        await commitFileAtomic(path, JSON.stringify({ ...receipt, state: result }), 0o600, true);
+        await append({ ...record, result, reason: 'http_result', status: res.statusCode });
+      }, true).then(
+        () => json(body),
+        () => res.status(503).json({ error: 'mutation_outcome_unknown', message: 'The operation may have completed, but its outcome could not be recorded. Refresh status before taking another action.', operationId }),
+      ).catch(error => console.error('Failed to send a mutation response:', error));
+      return res;
     };
     res.setHeader('X-GAH-Operation-Id', operationId);
     next();
-  };
+  })().catch(next);
 }

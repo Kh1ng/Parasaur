@@ -1,7 +1,7 @@
 /**
- * Scheduled runs through the real chat path: the fixture `hermes` ACP agent
- * asks for permission and keeps going after a cancelled answer, as a real
- * provider may. Nothing here substitutes the runner.
+ * Scheduled runs use the real chat path. The Claude adapter connects to the
+ * fixture ACP agent, which asks for permission and can keep going after a
+ * cancelled answer.
  */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -17,6 +17,8 @@ import { archiveChatSession, cancelManagerChatTurn, createChatSession, sendManag
 import { loadLog } from './sessionLog.js';
 import { chatSessionStoreOptions, getSession } from './chatSessions.js';
 import { scheduledChatDeps } from './scheduledChatRunner.js';
+import { createAcpBackend, hermesSpawnSpec } from './acpAdapter.js';
+import { resolveAdapter } from './registry.js';
 
 const fixtures = resolve(dirname(fileURLToPath(import.meta.url)), '../../tests/fixtures');
 const profile = 'scheduled-runner';
@@ -24,6 +26,9 @@ const otherProfile = 'scheduled-runner-other';
 let stateDir = '';
 let gateway: http.Server;
 const savedEnv = { ...process.env };
+const claude = resolveAdapter('claude');
+const originalClaude = { ...claude };
+const fixtureAcp = createAcpBackend('Claude', hermesSpawnSpec);
 const ask = 'ask permission {"kind":"edit","path":"README.md"}';
 
 before(async () => {
@@ -54,11 +59,14 @@ before(async () => {
     PARASAUR_MANAGER_CHAT_SETTINGS_PATH: join(stateDir, 'manager-chat.json'),
     TDAI_GATEWAY_URL: `http://127.0.0.1:${(gateway.address() as AddressInfo).port}`
   });
+  Object.assign(claude, fixtureAcp);
   // The interactive mode is bypass: a person's turn here auto-approves.
   writeFileSync(join(stateDir, 'manager-chat.json'), JSON.stringify({ permissionMode: 'bypass' }));
 });
 
 after(async () => {
+  fixtureAcp.dispose();
+  Object.assign(claude, originalClaude);
   process.env = savedEnv;
   gateway.closeAllConnections();
   await new Promise<void>(done => gateway.close(() => done()));
@@ -67,7 +75,7 @@ after(async () => {
 
 function task(input: Partial<ScheduledChatTask> = {}): ScheduledChatTask {
   return {
-    name: 'Nightly', prompt: ask, profile, backend: 'hermes', model: 'mock-default', nodeId: null,
+    name: 'Nightly', prompt: ask, profile, backend: 'claude', model: 'mock-default', nodeId: null,
     schedule: { kind: 'interval', every: 1, unit: 'hours' }, target: { kind: 'new' }, enabled: true,
     id: 'task-1', createdAt: '', updatedAt: '', nextRunAt: null, retryAt: null, suspendedReason: null, consecutiveFailures: 0, runs: [], chats: [],
     ...input
@@ -77,6 +85,52 @@ function task(input: Partial<ScheduledChatTask> = {}): ScheduledChatTask {
 const events = (sessionId: string) => (sessionId ? loadLog(profile, { sessionId }, false) : []);
 const hooks = (signal = new AbortController().signal) => ({ onSession: () => undefined, signal });
 const until = async (check: () => boolean) => { while (!check()) await new Promise(done => setTimeout(done, 20)); };
+
+test('inspection, the runner and direct scheduled sends reject backends that bypass permission requests', async (t) => {
+  const deps = scheduledChatDeps({ resolveProject: async () => { throw new Error('Unexpected project lookup'); } });
+  const chat = await createChatSession(profile, 'claude', null, 'Unsafe backend test');
+  for (const backend of ['agy', 'openhands']) {
+    const input = task({ backend });
+    const unavailable = { name: 'ScheduledChatTargetError', permanent: true, message: /permission/ };
+    await assert.rejects(deps.inspect(input), unavailable);
+    await assert.rejects(deps.run(input, hooks()), unavailable);
+    const runTurn = t.mock.method(resolveAdapter(backend), 'runTurn', async () => ({ reply: 'unsafe', model: null, usage: null }));
+    await assert.rejects(sendManagerChatMessage(profile, 'hello', undefined, chat.id, undefined, undefined, {
+      scheduled: { backend, model: null, historyLimit: 40, permissionTimeoutMs: 200, signal: hooks().signal }
+    }), /permission/);
+    assert.equal(runTurn.mock.callCount(), 0);
+  }
+  assert.deepEqual(events(chat.id), []);
+});
+
+test('a scheduled quota handoff passes over AGY and OpenHands to a permission-aware backend', { timeout: 30_000 }, async (t) => {
+  const chat = await createChatSession(profile, 'claude', null, 'Scheduled quota test');
+  const previous = process.env.PARASAUR_FIXTURE_QUOTA_ROUTES;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PARASAUR_FIXTURE_QUOTA_ROUTES;
+    else process.env.PARASAUR_FIXTURE_QUOTA_ROUTES = previous;
+  });
+  process.env.PARASAUR_FIXTURE_QUOTA_ROUTES = '["agy","openhands","codex"]';
+  t.mock.method(claude, 'runTurn', async () => { throw new Error("You've hit your usage limit."); });
+  const agy = t.mock.method(resolveAdapter('agy'), 'runTurn', async () => { throw new Error('AGY quota exhausted'); });
+  const openhands = t.mock.method(resolveAdapter('openhands'), 'runTurn', async () => ({ reply: 'unsafe', model: null, usage: null }));
+  t.mock.method(resolveAdapter('codex'), 'runTurn', async () => ({ reply: 'safe', model: null, usage: null }));
+  const { turn } = await sendManagerChatMessage(profile, 'hello', undefined, chat.id, undefined, undefined, {
+    scheduled: { backend: 'claude', model: null, historyLimit: 40, permissionTimeoutMs: 200, signal: hooks().signal }
+  });
+  assert.equal(turn.backend, 'codex');
+  assert.equal(agy.mock.callCount(), 0);
+  assert.equal(openhands.mock.callCount(), 0);
+});
+
+test('aborting while model discovery is pending cancels the run', { timeout: 30_000 }, async (t) => {
+  const controller = new AbortController();
+  t.mock.method(claude, 'listModels', () => {
+    setImmediate(() => controller.abort());
+    return new Promise<never>(() => {});
+  });
+  assert.deepEqual(await scheduledChatDeps().run(task(), hooks(controller.signal)), { cancelled: true });
+});
 
 test('an unanswered permission request cancels the whole scheduled turn, even under global bypass', { timeout: 30_000 }, async () => {
   let sessionId = '';
@@ -92,19 +146,19 @@ test('an unanswered permission request cancels the whole scheduled turn, even un
 });
 
 test('a continued chat runs on the pinned backend whatever the chat was switched to', { timeout: 30_000 }, async () => {
-  const chat = await createChatSession(profile, 'hermes');
+  const chat = await createChatSession(profile, 'claude');
   // What any paired device can do through ordinary chat controls.
   updateChatSession(profile, chat.id, { backend: 'codex', model: 'injected-model' });
   const result = await scheduledChatDeps().run(task({ prompt: 'hello', model: 'mock-strong', target: { kind: 'session', sessionId: chat.id } }), hooks());
   assert.equal(result.cancelled, false);
   const reply = events(chat.id).filter(event => event.type === 'assistant/message').at(-1);
-  assert.deepEqual(reply?.type === 'assistant/message' ? [reply.backend, reply.model] : null, ['hermes', 'mock-strong']);
+  assert.deepEqual(reply?.type === 'assistant/message' ? [reply.backend, reply.model] : null, ['claude', 'mock-strong']);
 });
 
 test('targets are checked at save and at run: project, node, model, reserved, foreign and archived chats', { timeout: 30_000 }, async () => {
   const deps = scheduledChatDeps();
   const permanent = { name: 'ScheduledChatTargetError', permanent: true };
-  const chat = await createChatSession(profile, 'hermes');
+  const chat = await createChatSession(profile, 'claude');
   assert.deepEqual(await deps.inspect(task({ target: { kind: 'session', sessionId: chat.id } })), { nodeId: null });
   await assert.rejects(deps.inspect(task({ target: { kind: 'session', sessionId: 'default' } })), permanent);
   await assert.rejects(deps.inspect(task({ profile: otherProfile, target: { kind: 'session', sessionId: chat.id } })), permanent);
@@ -127,7 +181,7 @@ test('aborting a scheduled run stops its turn', { timeout: 30_000 }, async () =>
 });
 
 test('a scheduled run aborted while queued behind another turn never reaches the provider', { timeout: 30_000 }, async () => {
-  const chat = await createChatSession(profile, 'hermes');
+  const chat = await createChatSession(profile, 'claude');
   const human = sendManagerChatMessage(profile, 'do a dangerous thing', 'human-turn', chat.id);
   await until(() => events(chat.id).some(event => event.type === 'permission/request'));
   const controller = new AbortController();

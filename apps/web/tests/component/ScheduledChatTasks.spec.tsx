@@ -17,13 +17,27 @@ test('the list refreshes a finished run on its own and says permission requests 
   await page.routeWebSocket('**/ws*', (socket) => socket.close());
   await page.route('**/api/**', (route) => route.fulfill({ json: { nodes: [], sessions: [] } }));
   let outcome: 'running' | 'succeeded' = 'running';
-  await page.route('**/api/scheduled-chat-tasks', (route) => route.fulfill({ json: {
-    tasks: [task(outcome)], quarantined: 0, unavailable: null,
-    limits: { maxTasks: 50, minIntervalMinutes: 5, minNewChatIntervalMinutes: 60, backends: ['claude'] }
-  } }));
+  let overlapped = false;
+  await page.route('**/api/scheduled-chat-tasks', (route) => {
+    const current = task(outcome);
+    if (overlapped) current.runs.unshift({
+      id: 'run-2', startedAt: '2026-12-07T09:01:00Z', finishedAt: '2026-12-07T09:01:00Z',
+      outcome: 'skipped', sessionId: null, error: 'The previous run had not finished.'
+    });
+    return route.fulfill({ json: {
+      tasks: [current], quarantined: 0, unavailable: null,
+      limits: { maxTasks: 50, minIntervalMinutes: 5, minNewChatIntervalMinutes: 60, backends: ['claude'] }
+    } });
+  });
   const component = await mount(<WebSocketProvider><ScheduledChatTasksSection configuredProfiles={[{ name: 'fixture', display_name: 'Fixture' } as never]} /></WebSocketProvider>);
   await expect(component.getByText('running', { exact: true })).toBeVisible();
   await expect(component.getByText(/Every permission request in a scheduled run waits for you/)).toBeVisible();
+  overlapped = true;
+  await page.clock.fastForward(15_000);
+  await expect(component.getByText('skipped', { exact: true })).toBeVisible();
+  await expect(component.getByRole('button', { name: 'Run now' })).toBeDisabled();
+  await expect(component.getByText('running', { exact: true })).toBeVisible();
+  overlapped = false;
   outcome = 'succeeded';
   await page.clock.fastForward(15_000);
   await expect(component.getByText('succeeded', { exact: true })).toBeVisible();

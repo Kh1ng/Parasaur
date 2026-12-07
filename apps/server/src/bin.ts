@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { sweepChatAttachmentsAtStartup } from './managerChat/chatAttachments.js';
 import './legacySettings.js';
 import { createAuthorizedWebSocketServer } from './webSocketAuth.js';
 import { startModelPriceRefresh } from './modelPricing.js';
@@ -44,6 +45,7 @@ import { WorkerUpdateService } from './workerUpdate.js';
 import { createCliRouterModelRefresher, createCliRouterQuotaObserver } from './cliRouter.js';
 import { startQuotaRefreshScheduler } from './quotaRefreshScheduler.js';
 import { startMemorySampler } from './diagnostics.js';
+import { drainDurableWork } from './atomicFile.js';
 
 const PORT = parseInt(process.env.PORT || '3773');
 const HOST = resolveBindHost();
@@ -244,6 +246,11 @@ async function main() {
   // of only at the daily prune, so "the work shipped" is visible while it
   // still matters.
   if (node.role === 'central') startChatMaintenanceScheduler();
+  // Before listening, so no upload is in flight: reclaim a crash's leftover
+  // attachment temp files, orphaned blobs and expired drafts.
+  if (node.role === 'central') {
+    await sweepChatAttachmentsAtStartup().catch(() => console.warn('Chat attachment startup sweep failed; leftovers are retried at the next upload.'));
+  }
 
   let stopRouterModelRefresh: (() => void) | undefined;
   let stopRouterQuotaRefresh: (() => void) | undefined;
@@ -297,9 +304,17 @@ async function main() {
   // exit; keep-alive or WebSocket connections do not hold up shutdown.
   let shuttingDown = false;
   const shutdown = async () => {
-    if (shuttingDown) return;
+    // A second signal stops at once, without waiting for a slow disk.
+    if (shuttingDown) process.exit(1);
     shuttingDown = true;
     logLifecycle('Shutting down...');
+    // Nothing below may hold the stop indefinitely: the quota process cleanup
+    // takes at most 10 s, and this timer ends the process regardless.
+    setTimeout(() => { logLifecycle('Shutdown did not finish in 11 s; exiting'); process.exit(1); }, 11_000);
+    // Accept no new state changes; finish the ones already accepted, but not
+    // for so long that a stalled disk holds the stop indefinitely. This runs
+    // alongside the cleanup below.
+    const drained = drainDurableWork(5000);
     registryService.stopLivenessScheduler();
     app.locals.gitLabEventsQueue?.stop();
     stopChatMaintenanceScheduler();
@@ -311,6 +326,7 @@ async function main() {
     stopRouterQuotaRefresh?.();
     stopRouterModelRefresh?.();
     await stopQuotaRefresh?.();
+    if (!await drained) logLifecycle('Stopped waiting for the disk after 5 s; state changes still in progress were not acknowledged');
     process.exit(0);
   };
   process.on('SIGINT', shutdown);

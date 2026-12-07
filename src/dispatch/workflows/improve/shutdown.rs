@@ -221,6 +221,10 @@ pub(super) fn checkpoint_and_cleanup_after_shutdown(
     }
 
     // Issue #362: Enhanced recovery artifact with checkpoint SHA for resumption
+    let timestamp: u64 = crate::clock::now_utc()
+        .unix_timestamp()
+        .try_into()
+        .unwrap_or_default();
     let recovery_artifact = serde_json::json!({
         "run_id": run_id.unwrap_or("unknown"),
         "attempt_number": attempt_number,
@@ -230,10 +234,7 @@ pub(super) fn checkpoint_and_cleanup_after_shutdown(
         "checkpointed": checkpointed,
         "checkpoint_sha": checkpoint_sha,
         "is_resumable": checkpointed,
-        "timestamp": std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs(),
+        "timestamp": timestamp,
     });
     fs::write(
         attempt_session.join("shutdown-recovery.json"),

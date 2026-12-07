@@ -22,6 +22,9 @@ test('named adapter cache enforces backend ownership and changes after credentia
     await assert.rejects(resolveInstanceAdapter('credential-test', 'opencode', 'hermes-work'), /does not serve opencode/);
     writeFileSync(state, JSON.stringify({ ...runtime, credential_revision: 'generation-2' }));
     assert.notEqual(await resolveInstanceAdapter('credential-test', 'hermes', 'hermes-work'), first);
+    // A named account can advertise a logical backend that differs from its runner.
+    writeFileSync(state, JSON.stringify({ ...runtime, logical_backend: 'claude', runner_kind: 'agy' }));
+    await assert.rejects(resolveInstanceAdapter('credential-test', 'claude', 'hermes-work', true), /scheduled tool permissions/);
   } finally {
     if (previous === undefined) delete process.env.PARASAUR_BINARY; else process.env.PARASAUR_BINARY = previous;
     rmSync(dir, { recursive: true, force: true });

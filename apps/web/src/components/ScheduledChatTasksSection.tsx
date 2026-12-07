@@ -238,12 +238,13 @@ export function ScheduledChatTasksSection({ configuredProfiles, onOpenChat }: { 
         : <ul className="space-y-2">
           {tasks.map(task => {
             const last = task.runs[0];
-            const running = last?.outcome === 'running';
+            const running = task.runs.some(run => run.outcome === 'running');
             return (
               <li key={task.id} className="border border-subtle rounded-md p-3 space-y-1">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-sm font-medium text-primary break-words">{task.name}</span>
                   <span className="flex flex-wrap gap-1">
+                    {running && last?.outcome !== 'running' && <StatusBadge tone={OUTCOME_TONE.running} label="running" />}
                     {task.suspendedReason ? <StatusBadge tone="critical" label="Suspended" /> : !task.enabled && <StatusBadge tone="unknown" label="Paused" />}
                   </span>
                 </div>
