@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { summarizeChatUsage, type SessionUsageSummary } from '../lib/chatUsage.js';
 import ReactMarkdown from 'react-markdown';
-import { MoreHorizontal, Send, Square, MessageSquare, GitBranch, Plus, Archive, Wrench, ShieldAlert, MonitorPlay, X, ExternalLink, HardDrive, RefreshCw, Sparkles, GitPullRequest, AlertTriangle, FileText, Image as ImageIcon, Loader2 } from 'lucide-react';
+import { MoreHorizontal, Send, Square, MessageSquare, GitBranch, Plus, Archive, Wrench, ShieldAlert, MonitorPlay, X, ExternalLink, HardDrive, RefreshCw, Sparkles, GitPullRequest, AlertTriangle, FileText, Image as ImageIcon, Loader2, TerminalSquare } from 'lucide-react';
 import { useWebSocket } from '../ws/WebSocketContext.js';
+import { TerminalPanel } from '../components/TerminalPanel.js';
 import { ExternalAnchor } from '../components/ExternalAnchor';
 import { ChatAttachButton } from '../components/ChatAttachButton';
 import { pastedFiles } from '../lib/chatAttachments.js';
@@ -502,7 +503,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   * conversation's outgoing turns, the same resolved context the embed view's
   * seeded issue/MR chats carry. Absent outside the embed surfaces. */
   gitlabContext?: EmbedContext | null }) {
-  const { sendMessage, messages, isConnected, reconnectSeq } = useWebSocket();
+  const { sendMessage, messages, isConnected, reconnectSeq, terminalAvailable } = useWebSocket();
   const wsProfile = useWebSocket().profile;
   const profileOverride = useUiStore((s) => s.profileOverride);
   const setProfileOverride = useUiStore((s) => s.setProfileOverride);
@@ -546,6 +547,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   /** WP3: the session's live preview + panel visibility. */
   const [preview, setPreview] = useState<ChatPreviewInfo | null>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [terminalOpen, setTerminalOpen] = useState(false);
   const [previewPortDraft, setPreviewPortDraft] = useState('');
   /** WP3: mixed-content detection — an HTTPS dashboard embedding an HTTP
    * preview gets blocked by the browser. A blocked frame keeps an
@@ -733,6 +735,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   );
   useEffect(() => {
     setNodeChoice(null); setRewindTurn(null); setRewindNotice(null); setUndoAvailable(false);
+    setTerminalOpen(false);
   }, [profile, sessionId]);
   const skillBackend = activeSession?.backend ?? activeBackendId;
   /** The plain refusal when this chat's backend cannot take attachments. */
@@ -764,6 +767,13 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
     return () => { cancelled = true; clearTimeout(timer); controller.abort(); };
   }, [profile, skillBackend, chosenNode, nodeReady, accountLabelScope, activeSession?.backendInstance, reconnectSeq]);
   const remoteSession = !!activeSession && (!!currentProfileInfo?.remote || (!!activeSession.nodeId && activeSession.nodeId !== centralNodeId));
+  const showTerminal = terminalOpen && activeSession?.archivedAt === null && !remoteSession;
+  const showPreview = previewOpen && !!activeSession && !remoteSession;
+  const workspaceColumns = showTerminal && showPreview
+    ? 'wide:grid-cols-[15rem_minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)]'
+    : showTerminal || showPreview
+      ? 'wide:grid-cols-[15rem_minmax(0,1fr)_minmax(0,26rem)]'
+      : 'wide:grid-cols-[15rem_minmax(0,1fr)]';
   const [skillBinding, setSkillBinding] = useState<SkillBindingSummary | null>(null);
   const [skillBindingChanging, setSkillBindingChanging] = useState(false);
 
@@ -1936,6 +1946,22 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
                   Preview{preview ? ` :${preview.devPort}` : ''}
                 </button>
               )}
+              {activeSession && activeSession.archivedAt === null && (
+                <button
+                  type="button"
+                  onClick={() => { setTerminalOpen((v) => !v); closeTools(); }}
+                  disabled={remoteSession || !terminalAvailable}
+                  className="chat-menu-item"
+                  aria-expanded={terminalOpen}
+                  title={remoteSession
+                    ? 'The terminal is unavailable for a chat running on another node.'
+                    : !terminalAvailable
+                      ? 'Terminals are available only to the owner, on a node with the terminal addon installed.'
+                      : 'Open a shell in this session’s workspace'}
+                >
+                  <TerminalSquare size={14} aria-hidden="true" /> Terminal
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => { setStorageOpen((open) => !open); closeTools(); }}
@@ -2078,7 +2104,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
         />
       )}
 
-      <div className={`relative grid min-h-0 min-w-0 flex-1 gap-4 narrow:overflow-y-auto ${previewOpen && activeSession && !remoteSession ? 'wide:grid-cols-[15rem_minmax(0,1fr)_minmax(0,26rem)]' : 'wide:grid-cols-[15rem_minmax(0,1fr)]'}`}>
+      <div className={`relative grid min-h-0 min-w-0 flex-1 gap-4 narrow:overflow-y-auto ${workspaceColumns}`}>
         {/* Below xl the rail floats over the conversation so opening it never reflows the chat. */}
         <div id="chat-navigation" className={`narrow:[&_button]:!min-h-11 narrow:[&_summary]:min-h-11 min-h-0 ${navigationOpen ? 'narrow:absolute narrow:inset-x-0 narrow:top-0 narrow:z-20 narrow:max-h-full narrow:flex narrow:flex-col narrow:shadow-2xl' : 'narrow:hidden'}`}>
           {navigationOpen && (
@@ -2102,105 +2128,6 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
             }}
           />
         </div>
-
-      {/* WP3 preview panel: the session's dev server through the node's
-          dedicated preview port. Auto-detect lights it up mid-turn; the
-          port can also be set manually. */}
-      {previewOpen && activeSession && !remoteSession && (
-        <div className="card-padded flex min-w-0 flex-col order-3 narrow:h-[65vh] wide:order-none">
-          <div className="flex items-center justify-between gap-2 pb-2">
-            <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted">
-              <MonitorPlay size={13} aria-hidden="true" /> Preview
-            </h3>
-            <div className="flex items-center gap-1">
-              {preview && safePreviewUrl(preview.url) !== null && (
-                <ExternalAnchor
-                  href={safePreviewUrl(preview.url) ?? undefined}
-                  className="rounded p-1 text-muted hover:bg-overlay/5 hover:text-primary"
-                  title="Open preview"
-                >
-                  <ExternalLink size={13} aria-hidden="true" />
-                </ExternalAnchor>
-              )}
-              <button
-                onClick={() => setPreviewOpen(false)}
-                className="rounded p-1 text-muted hover:bg-overlay/5 hover:text-primary"
-                aria-label="Close preview"
-              >
-                <X size={14} aria-hidden="true" />
-              </button>
-            </div>
-          </div>
-          {preview && safePreviewUrl(preview.url) === null ? (
-            <p className="text-xs text-critical px-4 py-6">
-              Preview URL failed validation and was blocked.
-            </p>
-          ) : preview ? (
-            <>
-              <p className="text-[11px] text-muted pb-2">
-                dev server <span className="font-mono">:{preview.devPort}</span> → <span className="font-mono">{previewDisplayUrl(preview.url)}</span>
-              </p>
-              <div className="relative flex-1 min-h-0">
-                <iframe
-                  src={safePreviewUrl(preview.url) ?? undefined}
-                  title="Session preview"
-                  className="h-full min-h-0 w-full rounded-md border border-subtle bg-white"
-                  sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
-                />
-                {previewBlocked && (
-                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 rounded-md bg-card/95 px-4 text-center">
-                    <p className="text-xs leading-relaxed text-secondary">
-                      The browser blocked the embedded preview (HTTPS page, HTTP preview).
-                      Opening it in a new tab works — the preview URL is served over the
-                      tailnet.
-                    </p>
-                    <ExternalAnchor
-                      href={safePreviewUrl(preview.url) ?? '#'}
-                      className="btn-primary text-xs"
-                    >
-                      <ExternalLink size={13} aria-hidden="true" /> Open preview
-                    </ExternalAnchor>
-                  </div>
-                )}
-              </div>
-              <button
-                onClick={stopPreview}
-                className="btn-secondary text-xs mt-2 self-start"
-                title="Stop proxying this port"
-              >
-                Stop preview
-              </button>
-            </>
-          ) : (
-            <div className="flex-1 flex flex-col items-center justify-center text-center text-muted gap-3 px-4">
-              <MonitorPlay size={24} className="opacity-50" aria-hidden="true" />
-              <p className="text-xs leading-relaxed">
-                No preview yet. Ask the agent to start a dev server in this session
-                (e.g. <span className="font-mono">npm run dev</span>) — Parasaur auto-detects
-                the port from the tool output. Or set it manually:
-              </p>
-              <form
-                className="flex gap-1.5 w-full max-w-[14rem]"
-                onSubmit={(e) => { e.preventDefault(); void applyPreviewPort(previewPortDraft); }}
-              >
-                <input
-                  type="number"
-                  min={1}
-                  max={65535}
-                  value={previewPortDraft}
-                  onChange={(e) => setPreviewPortDraft(e.target.value)}
-                  placeholder="e.g. 5173"
-                  className="min-w-0 flex-1 rounded-md border border-subtle bg-raised px-2 py-1.5 text-xs text-primary"
-                  aria-label="Dev server port"
-                />
-                <button type="submit" className="btn-primary text-xs" disabled={!previewPortDraft}>
-                  Set
-                </button>
-              </form>
-            </div>
-          )}
-        </div>
-      )}
 
       <div className="flex h-full min-h-0 min-w-0 flex-col">
         <div className="min-h-0 flex-1 overflow-y-auto">
@@ -2538,6 +2465,124 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
           </div>
         </div>
       </div>
+
+      {showTerminal && activeSession && (
+        <div className="card-padded flex min-w-0 flex-col narrow:h-[65vh]">
+          <div className="flex items-center justify-between gap-2 pb-2">
+            <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted">
+              <TerminalSquare size={13} aria-hidden="true" /> Terminal
+            </h3>
+            <button
+              onClick={() => setTerminalOpen(false)}
+              className="rounded p-1 text-muted hover:bg-overlay/5 hover:text-primary"
+              aria-label="Close terminal panel"
+              title="Hide the panel; the shell keeps running"
+            >
+              <X size={14} aria-hidden="true" />
+            </button>
+          </div>
+          <TerminalPanel profile={profile} sessionId={activeSession.id} />
+        </div>
+      )}
+
+      {/* WP3 preview panel: the session's dev server through the node's
+          dedicated preview port. Auto-detect lights it up mid-turn; the
+          port can also be set manually. */}
+      {showPreview && (
+        <div className="card-padded flex min-w-0 flex-col narrow:h-[65vh]">
+          <div className="flex items-center justify-between gap-2 pb-2">
+            <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted">
+              <MonitorPlay size={13} aria-hidden="true" /> Preview
+            </h3>
+            <div className="flex items-center gap-1">
+              {preview && safePreviewUrl(preview.url) !== null && (
+                <ExternalAnchor
+                  href={safePreviewUrl(preview.url) ?? undefined}
+                  className="rounded p-1 text-muted hover:bg-overlay/5 hover:text-primary"
+                  title="Open preview"
+                >
+                  <ExternalLink size={13} aria-hidden="true" />
+                </ExternalAnchor>
+              )}
+              <button
+                onClick={() => setPreviewOpen(false)}
+                className="rounded p-1 text-muted hover:bg-overlay/5 hover:text-primary"
+                aria-label="Close preview"
+              >
+                <X size={14} aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+          {preview && safePreviewUrl(preview.url) === null ? (
+            <p className="text-xs text-critical px-4 py-6">
+              Preview URL failed validation and was blocked.
+            </p>
+          ) : preview ? (
+            <>
+              <p className="text-[11px] text-muted pb-2">
+                dev server <span className="font-mono">:{preview.devPort}</span> → <span className="font-mono">{previewDisplayUrl(preview.url)}</span>
+              </p>
+              <div className="relative flex-1 min-h-0">
+                <iframe
+                  src={safePreviewUrl(preview.url) ?? undefined}
+                  title="Session preview"
+                  className="h-full min-h-0 w-full rounded-md border border-subtle bg-white"
+                  sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+                />
+                {previewBlocked && (
+                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 rounded-md bg-card/95 px-4 text-center">
+                    <p className="text-xs leading-relaxed text-secondary">
+                      The browser blocked the embedded preview (HTTPS page, HTTP preview).
+                      Opening it in a new tab works — the preview URL is served over the
+                      tailnet.
+                    </p>
+                    <ExternalAnchor
+                      href={safePreviewUrl(preview.url) ?? '#'}
+                      className="btn-primary text-xs"
+                    >
+                      <ExternalLink size={13} aria-hidden="true" /> Open preview
+                    </ExternalAnchor>
+                  </div>
+                )}
+              </div>
+              <button
+                onClick={stopPreview}
+                className="btn-secondary text-xs mt-2 self-start"
+                title="Stop proxying this port"
+              >
+                Stop preview
+              </button>
+            </>
+          ) : (
+            <div className="flex-1 flex flex-col items-center justify-center text-center text-muted gap-3 px-4">
+              <MonitorPlay size={24} className="opacity-50" aria-hidden="true" />
+              <p className="text-xs leading-relaxed">
+                No preview yet. Ask the agent to start a dev server in this session
+                (e.g. <span className="font-mono">npm run dev</span>) — Parasaur auto-detects
+                the port from the tool output. Or set it manually:
+              </p>
+              <form
+                className="flex gap-1.5 w-full max-w-[14rem]"
+                onSubmit={(e) => { e.preventDefault(); void applyPreviewPort(previewPortDraft); }}
+              >
+                <input
+                  type="number"
+                  min={1}
+                  max={65535}
+                  value={previewPortDraft}
+                  onChange={(e) => setPreviewPortDraft(e.target.value)}
+                  placeholder="e.g. 5173"
+                  className="min-w-0 flex-1 rounded-md border border-subtle bg-raised px-2 py-1.5 text-xs text-primary"
+                  aria-label="Dev server port"
+                />
+                <button type="submit" className="btn-primary text-xs" disabled={!previewPortDraft}>
+                  Set
+                </button>
+              </form>
+            </div>
+          )}
+        </div>
+      )}
       </div>
     </div>
   );

@@ -1479,6 +1479,10 @@ export type HumanRequiredReasonCode =
   | 'stuck_loop_gate'
   | 'terminal_harness_failure'
   | 'external_api_approval_required'
+  | 'route_unavailable'
+  /** Legacy spelling of `route_unavailable`, still read from older ledgers. */
+  | 'native_route_unavailable'
+  | 'native_handoff_unconfirmed'
   | 'unknown';
 
 export type ControllerActivityStatus = 'running' | 'finished' | 'failed';
@@ -2002,6 +2006,11 @@ export interface ManagerModelsSummary {
 // the store + /api/skills; #965 resolves bindings per backend instance.
 // ---------------------------------------------------------------------------
 
+/** Who may receive a skill: the manager chat, dispatched worker jobs, or
+ * both (the default). Issue #1730: the built-in `gah-manager` skill is
+ * manager-only, so a worker job never receives the manager's role text. */
+export type SkillAudience = 'manager' | 'worker' | 'both';
+
 /** One versioned skill record in the central bank. Multiple versions of the
  * same id coexist; unversioned reads resolve to the newest. */
 export interface Skill {
@@ -2016,6 +2025,10 @@ export interface Skill {
   /** Declared backend compatibility (e.g. ['hermes', 'codex']). Empty = all
    * backends. Used by #965 to decide which bindings are applicable. */
   backends: string[];
+  /** Who may receive this skill. Absent on banks written before #1730 and
+   * treated as 'both' — except the built-in 'gah-manager' id, which is
+   * always manager-only. */
+  audience?: SkillAudience;
   /** Provenance: where the skill came from (e.g. 'docs/gah-manager-skill.md'). */
   source: string;
   createdAt: number;
@@ -2048,6 +2061,8 @@ export interface SkillCreateData {
   description?: string;
   content: string;
   backends?: string[];
+  /** Defaults to 'both'. #1730: 'manager' skills never reach worker jobs. */
+  audience?: SkillAudience;
   source?: string;
 }
 
@@ -2057,6 +2072,8 @@ export interface SkillSummary {
   displayName: string;
   description: string;
   backends: string[];
+  /** Who may receive this skill; the server fills the default 'both'. */
+  audience?: SkillAudience;
   source: string;
   /** True when this skill has live bindings (deletion would be refused). */
   bound: boolean;

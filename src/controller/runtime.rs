@@ -2,7 +2,7 @@ use super::decision::decide_next_action;
 use super::human_required_reason::HumanRequiredReason;
 use super::recovery::{
     defer_if_branch_attached, human_required_already_reported, human_required_report_identity,
-    latest_clear_attempts_timestamp, no_admission_diagnostics, read_recovery_reports,
+    latest_stuck_loop_reset_timestamp, no_admission_diagnostics, read_recovery_reports,
     read_stuck_loop, recently_capacity_deferred_work_ids, reconcile_abandoned_dispatches,
     record_action_events, remediation_plan_for_action, report_blocked_work_items_once,
     retain_snapshot_candidates,
@@ -31,10 +31,13 @@ mod action_execution;
 mod dispatch_policy;
 #[path = "runtime/native_dispatch.rs"]
 mod native_dispatch;
+#[path = "runtime/native_refusal.rs"]
+mod native_refusal;
 pub(crate) use action_execution::{action_dispatch_context, execute_action};
 pub(crate) use native_dispatch::enabled as native_dispatch_enabled;
 #[cfg(unix)]
 pub(crate) use native_dispatch::project_native_holds;
+pub(in crate::controller) use native_refusal::NATIVE_ROUTE_RETRY;
 #[path = "runtime/dispatch_state.rs"]
 mod dispatch_state;
 use dispatch_state::{
@@ -77,6 +80,15 @@ mod pm;
 pub struct LoopOnceResult {
     pub action: NextAction,
     pub outcome: String,
+    #[serde(skip)]
+    refill_disposition: RefillDisposition,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefillDisposition {
+    Ordinary,
+    ItemDeferred,
+    SharedDeferred,
 }
 
 /// Resolve the CLI parallel argument without consuming recurring mode's zero
@@ -418,7 +430,11 @@ fn run_pass(
         if json {
             println!(
                 "{}",
-                serde_json::to_string_pretty(&LoopOnceResult { action, outcome })?
+                serde_json::to_string_pretty(&LoopOnceResult {
+                    action,
+                    outcome,
+                    refill_disposition: RefillDisposition::Ordinary,
+                })?
             );
         } else {
             if newly_reported {
@@ -497,7 +513,7 @@ fn run_selected_action(
     let original_review_generation = action_review_generation(snapshot, &original_action);
     let mut action = original_action.clone();
     let reset_after = original_action.work_id().and_then(|work_id| {
-        latest_clear_attempts_timestamp(
+        latest_stuck_loop_reset_timestamp(
             &ledger_entries,
             profile_name,
             &crate::config::get_profile(cfg, profile_name).ok()?.repo_id,
@@ -794,7 +810,7 @@ fn run_parallel_once(
                 let mut action = original_action.clone();
 
                 let reset_after = original_action.work_id().and_then(|work_id| {
-                    latest_clear_attempts_timestamp(
+                    latest_stuck_loop_reset_timestamp(
                         &ledger_entries,
                         profile_name,
                         &crate::config::get_profile(cfg, profile_name).ok()?.repo_id,
@@ -1034,11 +1050,19 @@ fn run_parallel_once(
                                 action_for_thread.work_id(),
                                 event_outcome,
                             );
+                            let refill_disposition = if outcome.starts_with("Deferred item ") {
+                                RefillDisposition::ItemDeferred
+                            } else if outcome.starts_with("Deferred ") {
+                                RefillDisposition::SharedDeferred
+                            } else {
+                                RefillDisposition::Ordinary
+                            };
                             let _ = done_tx.send((
                                 sequence,
                                 LoopOnceResult {
                                     action: action_for_thread,
                                     outcome,
+                                    refill_disposition,
                                 },
                             ));
                         });
@@ -1088,7 +1112,14 @@ fn run_parallel_once(
                             repeated_stop_sequences.insert(next_sequence);
                         }
 
-                        results.push((next_sequence, LoopOnceResult { action, outcome }));
+                        results.push((
+                            next_sequence,
+                            LoopOnceResult {
+                                action,
+                                outcome,
+                                refill_disposition: RefillDisposition::Ordinary,
+                            },
+                        ));
                     }
                 }
                 break;
@@ -1146,6 +1177,7 @@ fn run_parallel_once(
             ) {
                 update_parallel_refill_budget(
                     &result.outcome,
+                    result.refill_disposition,
                     effective_parallel_limit,
                     &mut fill_attempts_remaining,
                     &mut refill_suppressed,
@@ -1233,18 +1265,22 @@ fn action_admitted_work(action: &NextAction, outcome: &str) -> bool {
 
 fn update_parallel_refill_budget(
     outcome: &str,
+    disposition: RefillDisposition,
     parallel_limit: usize,
     fill_attempts_remaining: &mut usize,
     refill_suppressed: &mut bool,
 ) -> bool {
     let error = outcome.starts_with("Error:");
     let failed = parallel_outcome_is_failure(outcome);
-    let capacity_deferred = outcome.starts_with("Deferred ");
     if error {
         *refill_suppressed = true;
         *fill_attempts_remaining = 0;
-    } else if capacity_deferred {
+    } else if disposition == RefillDisposition::SharedDeferred {
         *fill_attempts_remaining = 0;
+    } else if disposition == RefillDisposition::ItemDeferred {
+        if !*refill_suppressed {
+            *fill_attempts_remaining = parallel_limit;
+        }
     } else if !*refill_suppressed {
         *fill_attempts_remaining = parallel_limit;
     }
@@ -1295,28 +1331,21 @@ pub(crate) fn run_dispatch_and_record(
     work_id: Option<&str>,
     args: &crate::dispatch::DispatchArgs,
 ) -> Result<Option<String>> {
+    run_dispatch_and_record_with_submit(cfg, label, work_id, args, native_dispatch::submit)
+}
+
+fn run_dispatch_and_record_with_submit(
+    cfg: &crate::config::GahConfig,
+    label: &str,
+    work_id: Option<&str>,
+    args: &crate::dispatch::DispatchArgs,
+    submit: impl FnOnce(
+        &crate::config::GahConfig,
+        &crate::dispatch::DispatchArgs,
+    ) -> Result<native_dispatch::Offered>,
+) -> Result<Option<String>> {
     if args.route_admission.is_some() && native_dispatch::enabled(cfg)? {
-        let offered = native_dispatch::submit(cfg, args);
-        let (run, detail) = match offered {
-            Ok(offered) => (
-                Some(offered.run_id),
-                format!("Deferred {label}: {}", offered.detail),
-            ),
-            Err(error) => (
-                args.run_id.clone(),
-                format!("Deferred {label}: native handoff unconfirmed: {error}"),
-            ),
-        };
-        crate::events::record_with_run_id_and_reason_code(
-            cfg,
-            crate::events::EventType::WorkDeferred,
-            Some(&args.profile),
-            work_id,
-            run.as_deref(),
-            detail.clone(),
-            Some("native_handoff"),
-        )?;
-        return Ok(Some(detail));
+        return native_dispatch::record_outcome(cfg, label, work_id, args, submit(cfg, args));
     }
     let target_context = args
         .branch
@@ -1374,14 +1403,11 @@ pub(crate) fn run_dispatch_and_record(
                 Some("spend_budget"),
             )?;
             if args.route_admission.is_none() {
-                // A direct CLI command must not exit successfully if spend
-                // crossed its ceiling while it waited for the profile lock.
                 Err(e)
             } else {
                 Ok(Some(format!("Deferred {label}: {e}; no backend launched")))
             }
         }
-        // Another loop holds the issue. That is a skip, not a failed dispatch.
         Err(e) if crate::dispatch::issue_claim_lost(&e).is_some() => {
             crate::events::record_with_run_id(
                 cfg,

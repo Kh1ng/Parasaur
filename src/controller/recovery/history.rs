@@ -36,6 +36,16 @@ pub(in crate::controller) fn read_recovery_reports(
     Ok(reports.into_iter().map(|(_, event)| event).collect())
 }
 
+/// A selection that ended in a confirmed, retryable no-start outcome (local
+/// route contention, a typed native fleet refusal, a confirmed cancellation)
+/// made no agent call: an expected wait, not a stuck loop. Untyped native
+/// refusals are not; they escalate through their own counter.
+pub(super) fn confirmed_retry(event: &crate::events::ControllerEvent) -> bool {
+    event.event_type == "dispatch_finished"
+        && (event.details.contains(": deferred_capacity:")
+            || event.reason_code.as_deref() == Some(crate::controller::runtime::NATIVE_ROUTE_RETRY))
+}
+
 /// Fold the selected action's decision suffix and route-approval suffix while
 /// validating the entire journal. Memory is independent of journal length.
 pub(in crate::controller) fn read_stuck_loop(
@@ -65,10 +75,7 @@ pub(in crate::controller) fn read_stuck_loop(
             approvals = 0;
             return;
         }
-        if event.event_type == "work_deferred"
-            || (event.event_type == "dispatch_finished"
-                && event.details.contains(": deferred_capacity:"))
-        {
+        if event.event_type == "work_deferred" || confirmed_retry(&event) {
             decisions = 0;
         }
         if event.event_type == "action_decided"
@@ -187,7 +194,14 @@ mod tests {
                     2 => event("dispatch_finished", "operator approval required"),
                     3 => event("dispatch_finished", "paid route approval required"),
                     4 => event("work_deferred", "attached branch"),
-                    5 => event("dispatch_finished", "fix_mr: deferred_capacity: waiting"),
+                    5 if random.is_multiple_of(2) => {
+                        event("dispatch_finished", "fix_mr: deferred_capacity: waiting")
+                    }
+                    5 => {
+                        let mut e = event("dispatch_finished", "fix_mr: native_route_unavailable");
+                        e.reason_code = Some(crate::controller::runtime::NATIVE_ROUTE_RETRY.into());
+                        e
+                    }
                     6 => event("action_decided", "fix_mr: test review_generation=g2"),
                     7 => {
                         let mut e = event("context_built", "legacy boundary");

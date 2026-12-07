@@ -422,7 +422,7 @@ pub(crate) fn issue_budget_usages(
             }
             continue;
         }
-        if crate::ledger::gates::launched_no_backend(entry) {
+        if crate::ledger::gates::refused_before_start(entry) {
             continue;
         }
         let Ok(kind) = JobKind::parse(&entry.mode) else {

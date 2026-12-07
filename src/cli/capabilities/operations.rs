@@ -466,6 +466,25 @@ pub(super) fn add_ledger_operations(manifest: &mut CapabilityManifest) {
         cli_command_path: "gah ledger clear-attempts".to_string(),
         is_stable: true,
     });
+
+    manifest.add_operation(OperationDefinition {
+        operation_id: "ledger.release_route_gate".to_string(),
+        display_name: "Release Native Route Gate".to_string(),
+        class: OperationClass::Mutation,
+        profile_scope: ProfileScope::ProfileRequired,
+        request_schema: None,
+        response_schema: None,
+        streaming: StreamingBehavior::None,
+        idempotency: Idempotency::NonIdempotent,
+        secret_fields: vec![],
+        remote_disposition: RemoteDisposition::LocalOnly,
+        local_only_reason: Some(LocalOnlyReason::FilesystemAccessRequired),
+        documentation: Some(
+            "Release a native routing gate without resetting prior attempts or budgets".to_string(),
+        ),
+        cli_command_path: "gah ledger release-route-gate".to_string(),
+        is_stable: true,
+    });
 }
 
 pub(super) fn add_hold_operations(manifest: &mut CapabilityManifest) {

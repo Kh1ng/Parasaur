@@ -14,6 +14,7 @@ import { ShortcutsSettingsSection } from '../components/ShortcutsSettingsSection
 import { StatusBadge } from '../components/ui/StatusBadge.js';
 import { ExternalAnchor } from '../components/ExternalAnchor.js';
 import { ThemePicker } from '../components/ThemePicker.js';
+import { CustomThemesSection } from '../components/CustomThemesSection.js';
 import { oldestFetchedAt, formatAge, formatReleaseBuild, isStale } from '../lib/format.js';
 import { gahApi, backendInstancesApi, diagnosticsApi, GahApiError } from '../api/client.js';
 import type { ConfigSetData, NotificationSettingsSummary, NodeCapacitySettings, NodeResources } from '@git-agent-harness/contracts';
@@ -31,7 +32,7 @@ const SETTINGS_SECTION_TITLES: Record<SettingsSectionId, string> = { general: 'G
  * Per-profile dispatch and routing live in the Profile sidebar, not here. */
 const SETTINGS_INDEX: { heading: string; section: SettingsSectionId | null; keywords: string }[] = [
   { heading: 'Connection & pairing', section: null, keywords: 'access token device pair qr central server' },
-  { heading: 'Appearance', section: 'general', keywords: 'theme dark light gruvbox tokyo night notifications popup bell' },
+  { heading: 'Appearance', section: 'general', keywords: 'theme dark light gruvbox tokyo night custom duplicate import export vs code colour contrast notifications popup bell' },
   { heading: 'Global manager', section: 'general', keywords: 'manager wake autonomy' },
   { heading: 'Machine capacity', section: 'general', keywords: 'node capacity memory cpu cores ceiling reservation floor admission workers' },
   { heading: 'Telegram and Discord notifications', section: 'general', keywords: 'notifications alerts telegram discord channel' },
@@ -187,6 +188,7 @@ export function SettingsPage() {
       <section className="card-padded max-w-md">
         <h3 className="text-sm font-semibold text-primary mb-3">Appearance</h3>
         <ThemePicker />
+        <CustomThemesSection />
         <label className="mt-4 flex items-start gap-2 text-sm text-primary">
           <input type="checkbox" checked={notificationPopups} onChange={(event) => setNotificationPopups(event.target.checked)} className="mt-1" />
           <span>

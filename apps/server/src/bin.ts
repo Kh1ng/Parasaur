@@ -43,6 +43,7 @@ import { WorkerUpdateService } from './workerUpdate.js';
 import { createCliRouterModelRefresher, createCliRouterQuotaObserver } from './cliRouter.js';
 import { startQuotaRefreshScheduler } from './quotaRefreshScheduler.js';
 import { startMemorySampler } from './diagnostics.js';
+import { terminals } from './terminals.js';
 import { drainDurableWork } from './atomicFile.js';
 
 const PORT = parseInt(process.env.PORT || '3773');
@@ -315,10 +316,12 @@ async function main() {
     stopWorkerAutoUpdate?.();
     stopNativeReconciliation?.();
     authHealthProber.stop();
+    const terminalsClosed = terminals.closeAll();
     server.close();
     stopRouterQuotaRefresh?.();
     stopRouterModelRefresh?.();
     await stopQuotaRefresh?.();
+    await terminalsClosed;
     if (!await drained) logLifecycle('Stopped waiting for the disk after 5 s; state changes still in progress were not acknowledged');
     process.exit(0);
   };

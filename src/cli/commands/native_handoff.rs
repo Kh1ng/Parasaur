@@ -9,6 +9,23 @@ pub struct Args {
     pub command: Command,
 }
 
+fn plan_output<T: serde::Serialize>(planned: Result<T>) -> Result<String> {
+    match planned {
+        Ok(planned) => Ok(serde_json::to_string(&planned)?),
+        Err(error) => {
+            let Some(refusal) = error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<crate::routing::RouteError>())
+            else {
+                return Err(error);
+            };
+            Ok(serde_json::to_string(
+                &serde_json::json!({"routing_refusal": refusal}),
+            )?)
+        }
+    }
+}
+
 #[derive(clap::Subcommand)]
 pub enum Command {
     Plan {
@@ -152,14 +169,12 @@ pub fn run(args: Args) -> Result<()> {
             let input: Input = serde_json::from_slice(&bytes)
                 .map_err(|_| anyhow::anyhow!("Invalid native planning input"))?;
             let cfg = crate::config::load(config_path.as_deref())?;
-            println!(
-                "{}",
-                serde_json::to_string(&crate::dispatch::plan_native(
-                    &cfg,
-                    &input.request,
-                    &input.catalog
-                )?)?
-            );
+            let planned = plan_output(crate::dispatch::plan_native(
+                &cfg,
+                &input.request,
+                &input.catalog,
+            ))?;
+            println!("{planned}");
         }
         #[cfg(target_os = "linux")]
         Command::ReleaseReservation {
@@ -407,4 +422,32 @@ pub fn run(args: Args) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plan_output;
+
+    #[test]
+    fn plan_cli_serializes_typed_route_refusals() {
+        let error = crate::routing::RouteError::NoEligibleBackend {
+            preferred_backend: "codex".into(),
+            preferred_model: Some("fixture-model".into()),
+            skipped: vec![crate::routing::SkippedBackend {
+                backend: "codex".into(),
+                backend_instance: Some("work".into()),
+                model: Some("fixture-model".into()),
+                reason: "already_attempted_after_capability_failure".into(),
+                unavailable_until: None,
+            }],
+            earliest_reset: None,
+        };
+        let output = plan_output::<serde_json::Value>(Err(error.into())).unwrap();
+        let output: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(output["routing_refusal"]["kind"], "no_eligible_backend");
+        assert_eq!(
+            output["routing_refusal"]["skipped"][0]["reason"],
+            "already_attempted_after_capability_failure"
+        );
+    }
 }
