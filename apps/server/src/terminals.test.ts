@@ -107,6 +107,28 @@ test('a shell that ignores SIGHUP is killed and keeps its slot until it exits', 
   assert.throws(() => process.kill(pid, 0), /ESRCH/, 'the shell process is gone');
 }));
 
+test('closeKey resolves only once the shell has exited (archive waits on it)', posix, withDir(async (dir, manager) => {
+  const client = new Recorder();
+  const { terminalId } = manager.open('archive', dir, 80, 24, client);
+  manager.input(terminalId, "trap '' HUP; echo PID=$$\n", client);
+  await until(() => /PID=\d+/.test(client.output()), 'pid');
+  const pid = Number(/PID=(\d+)/.exec(client.output())![1]);
+  await manager.closeKey('archive');
+  assert.equal(manager.count, 0);
+  assert.throws(() => process.kill(pid, 0), /ESRCH/, 'the shell is gone before closeKey resolves');
+}));
+
+test('shutdown is bounded when a PTY never reports its exit', async () => {
+  const silent = { pid: 1, cols: 80, rows: 24, process: 'fake', handleFlowControl: false,
+    onData: () => ({ dispose() {} }), onExit: () => ({ dispose() {} }),
+    write() {}, resize() {}, clear() {}, kill() {}, pause() {}, resume() {} };
+  const manager = new TerminalManager({ shell: sh, killGraceMs: 20, exitDeadlineMs: 50, pty: { spawn: () => silent } as never });
+  manager.open('stuck', '/', 80, 24, new Recorder());
+  const started = Date.now();
+  await manager.closeAll();
+  assert.ok(Date.now() - started < 2_000, 'closeAll returned after its deadline');
+});
+
 test(`the ${TERMINAL_LIMIT}-shell cap refuses the next open`, posix, withDir(async (dir, manager) => {
   const client = new Recorder();
   for (let i = 0; i < TERMINAL_LIMIT; i++) manager.open(`cap-${i}`, dir, 80, 24, client);
@@ -124,19 +146,20 @@ test('scrollback keeps only the newest output, up to the limit', posix, withDir(
   assert.match(replay, /TAIL-42/);
 }));
 
-test('a slow socket pauses the shell until it drains', posix, withDir(async (dir, manager) => {
-  const client = new Recorder();
-  const { terminalId } = manager.open('slow', dir, 80, 24, client);
-  client.backlog = 10 * 1024 * 1024;
-  manager.input(terminalId, 'while :; do echo flood; done\n', client);
-  await until(() => client.output().includes('flood'), 'first output');
-  await new Promise((resolve) => setTimeout(resolve, 200));
-  const paused = client.output().length;
-  await new Promise((resolve) => setTimeout(resolve, 300));
-  // The kernel PTY buffer may hand over what was already read; nothing more.
-  assert.ok(client.output().length - paused < 64 * 1024, 'output kept flowing to a backed-up socket');
-  client.backlog = 0;
-  await until(() => client.output().length > paused + 64 * 1024, 'resume after drain');
+test('a stalled socket is evicted; healthy viewers and scrollback keep the final output before exit', posix, withDir(async (dir, manager) => {
+  const stalled = new Recorder();
+  const healthy = new Recorder();
+  const { terminalId } = manager.open('slow', dir, 80, 24, stalled);
+  manager.open('slow', dir, 80, 24, healthy);
+  stalled.backlog = 10 * 1024 * 1024;
+  manager.input(terminalId, 'printf START; sleep 0.3; printf TAIL-$((40+2)); exit 0\n', healthy);
+  await until(() => !!healthy.exited(terminalId), 'exit');
+  const exitIndex = healthy.messages.findIndex((m) => m.type === 'terminal.exited');
+  const output = healthy.messages.slice(0, exitIndex).flatMap((m) => m.type === 'terminal.output' ? [m.data] : []).join('');
+  assert.match(output, /START/);
+  assert.match(output, /TAIL-42/, 'output written just before exit reaches the healthy viewer before the exit event');
+  assert.ok(stalled.messages.some((m) => m.type === 'terminal.detached' && m.terminalId === terminalId), 'the stalled socket is told it was detached');
+  assert.ok(!stalled.output().includes('TAIL-42'), 'nothing more is queued on a stalled socket');
 }));
 
 test('a shell with no client is killed after the idle period; shutdown refuses new shells', posix, withDir(async (dir, manager) => {
@@ -144,6 +167,14 @@ test('a shell with no client is killed after the idle period; shutdown refuses n
   manager.open('idle', dir, 80, 24, client);
   manager.detach(client);
   await until(() => manager.count === 0, 'idle kill', 5_000);
+
+  // Hiding the panel detaches one shell while the socket stays connected;
+  // that alone must start the idle clock.
+  const hidden = new Recorder();
+  const { terminalId } = manager.open('hidden', dir, 80, 24, hidden);
+  manager.detachTerminal(terminalId, hidden);
+  assert.equal(manager.clientCount(terminalId), 0);
+  await until(() => manager.count === 0, 'idle kill after hide', 5_000);
   await manager.closeAll();
   assert.throws(() => manager.open('late', dir, 80, 24, client), code('TERMINAL_SHUTTING_DOWN'));
 }, { idleMs: 100 }));
@@ -153,5 +184,8 @@ test('terminal messages are validated before any workspace lookup', () => {
   assert.match(invalidTerminalMessage({ type: 'terminal.open', profile: 'p', cols: 80, rows: 24 })!, /sessionId/);
   assert.match(invalidTerminalMessage({ type: 'terminal.open', profile: 'p', sessionId: 's', cols: 0, rows: 24 })!, /size/);
   assert.match(invalidTerminalMessage({ type: 'terminal.input', terminalId: 't', data: 'x'.repeat(INPUT_LIMIT + 1) })!, /limited/);
+  // The cap is bytes: 30,000 three-byte characters are 90,000 bytes.
+  assert.match(invalidTerminalMessage({ type: 'terminal.input', terminalId: 't', data: '界'.repeat(30_000) })!, /limited/);
+  assert.equal(invalidTerminalMessage({ type: 'terminal.detach', terminalId: 't' }), null);
   assert.match(invalidTerminalMessage({ type: 'terminal.resize', terminalId: '../x y', cols: 80, rows: 24 })!, /terminalId/);
 });

@@ -12,6 +12,7 @@ import { COORDINATOR_SCHEMA_DIGEST, getCoordinatorIdentity } from './coordinator
 import { createWebSocketHandler } from './wsServer.js';
 import { createAuthorizedWebSocketServer } from './webSocketAuth.js';
 import { DeviceAccess } from './deviceAccess.js';
+import { loadPty } from './terminals.js';
 import { GITLAB_IDENTITY_HEADER, GitLabIdentity } from './integrations/gitlab/identity.js';
 import { runEvents } from './gahCli.js';
 import type { ControllerEvent, NodeRoleStatus, ServerMessage } from '@git-agent-harness/contracts';
@@ -374,9 +375,9 @@ test('worker websocket authenticates execution handshake and rejects manager cha
       assert.equal(response.type, 'error');
       assert.match(response.error, /only available on the central node/);
       // A worker never hands out a shell, even to the coordinator token.
-      const terminal = new Promise<{ type: string; error: string }>((resolve) => ws.once('message', (data) => resolve(JSON.parse(data.toString()))));
-      ws.send(JSON.stringify({ type: 'terminal.open', requestId: 'shell', profile: 'gah', cols: 80, rows: 24 }));
-      assert.match((await terminal).error, /Terminals are only available on the central node/);
+      const terminal = new Promise<ServerMessage>((resolve) => ws.once('message', (data) => resolve(JSON.parse(data.toString()))));
+      ws.send(JSON.stringify({ type: 'terminal.open', requestId: 'shell', profile: 'gah', sessionId: 's', cols: 80, rows: 24 }));
+      assert.deepEqual(await terminal, { type: 'error', requestId: 'shell', error: 'Terminals are only available on the central node.', code: 'WORKER_ROLE_RESTRICTION' });
     } finally { ws.close(); }
   }, { role: 'worker', central_url: 'https://central.test' });
   } finally {
@@ -674,7 +675,8 @@ test('terminals are owner-only: paired-device and GitLab-identity sockets are re
   };
   try {
     const owner = await open({ Authorization: 'Bearer owner-token' });
-    assert.equal(owner.welcome.terminalAvailable, true, 'the owner is offered terminals');
+    // Offered to the owner whenever the optional addon is installed.
+    assert.equal(owner.welcome.terminalAvailable, loadPty() !== null, 'the owner is offered terminals');
     for (const [name, headers] of [
       ['device', { Cookie: `gah_device=${paired.token}` }],
       ['gitlab', { [GITLAB_IDENTITY_HEADER]: 'assertion-token' }]

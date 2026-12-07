@@ -434,6 +434,9 @@ export type ServerMessage =
     }
   /** Shell output, sent only to the sockets attached to the terminal. */
   | { type: "terminal.output"; terminalId: string; data: string }
+  /** This socket fell too far behind and was detached; the shell runs on.
+   * Reopen to reattach and catch up from the scrollback. */
+  | { type: "terminal.detached"; terminalId: string; reason: "slow" }
   /** The shell ended or was killed (close, archive, shutdown). */
   | { type: "terminal.exited"; terminalId: string; exitCode: number | null };
 
@@ -612,6 +615,9 @@ export type ClientMessage =
     }
   | { type: "terminal.input"; terminalId: string; data: string }
   | { type: "terminal.resize"; terminalId: string; cols: number; rows: number }
+  /** Stop streaming this shell to this socket (panel hidden); the shell
+   * keeps running and its idle clock starts when no client is left. */
+  | { type: "terminal.detach"; terminalId: string }
   /** Kill the shell for every attached client. */
   | { type: "terminal.close"; terminalId: string };
 

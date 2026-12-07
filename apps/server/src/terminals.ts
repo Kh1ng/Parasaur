@@ -6,7 +6,6 @@ import { randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
-import type * as pty from 'node-pty';
 import type { ServerMessage } from '@git-agent-harness/contracts';
 import { GAHError } from '@git-agent-harness/shared';
 
@@ -15,13 +14,26 @@ import { GAHError } from '@git-agent-harness/shared';
 export const SCROLLBACK_LIMIT = 512 * 1024;
 /** Each terminal is a live shell; cap them like other process-starting routes. */
 export const TERMINAL_LIMIT = 16;
-/** Large enough for any paste; bounds what one message can push into a PTY. */
+/** UTF-8 bytes per terminal.input message; large enough for any paste. */
 export const INPUT_LIMIT = 64 * 1024;
-/** Pause the PTY while any attached socket has this much unsent output. */
-const BACKPRESSURE_HIGH = 1024 * 1024;
-const BACKPRESSURE_LOW = 256 * 1024;
+/** A socket with this much unsent output is detached instead of queued
+ * further; it reattaches and catches up from the scrollback. */
+const SLOW_CLIENT_BYTES = 1024 * 1024;
 
-export type TerminalMessage = Extract<ServerMessage, { type: 'terminal.output' | 'terminal.exited' }>;
+/** The part of node-pty this module uses. Declared here, not imported:
+ * node-pty is optional, and a host without it must still typecheck. */
+interface Pty {
+  onData(listener: (data: string) => void): unknown;
+  onExit(listener: (event: { exitCode: number; signal?: number }) => void): unknown;
+  write(data: string): void;
+  resize(cols: number, rows: number): void;
+  kill(signal?: string): void;
+}
+interface PtyModule {
+  spawn(file: string, args: string[], options: { name: string; cols: number; rows: number; cwd: string; env: Record<string, string> }): Pty;
+}
+
+export type TerminalMessage = Extract<ServerMessage, { type: 'terminal.output' | 'terminal.exited' | 'terminal.detached' }>;
 /** One attached socket. Identity is the object, so a socket attaches once. */
 export interface TerminalClient {
   send(message: TerminalMessage): void;
@@ -32,14 +44,13 @@ export interface TerminalClient {
 interface Terminal {
   id: string;
   key: string;
-  pty: pty.IPty;
+  pty: Pty;
   chunks: string[];
   length: number;
   clients: Set<TerminalClient>;
   /** Set once a kill is sent; the slot stays taken until the process exits. */
   closing: boolean;
-  paused: boolean;
-  timers: { kill?: NodeJS.Timeout; idle?: NodeJS.Timeout; drain?: NodeJS.Timeout };
+  timers: { kill?: NodeJS.Timeout; idle?: NodeJS.Timeout };
   exited: Promise<void>;
 }
 
@@ -66,33 +77,44 @@ function defaultShell(): { file: string; args: string[] } {
   return { file: process.env.SHELL || '/bin/sh', args: ['-l'] };
 }
 
-let ptyModule: typeof pty | null | undefined;
+let ptyModule: { module: PtyModule } | { reason: string } | undefined;
 /** Loaded on first use and remembered: node-pty is optional, and a host
  * without its native addon (a Linux release runtime) loses only terminals. */
-export function loadPty(): typeof pty | null {
-  if (ptyModule === undefined) {
-    try {
-      ptyModule = createRequire(import.meta.url)('node-pty') as typeof pty;
-      ensureSpawnHelperExecutable();
-    } catch { ptyModule = null; }
-  }
-  return ptyModule;
+export function loadPty(): PtyModule | null {
+  ptyModule ??= (() => {
+    let module: PtyModule;
+    try { module = createRequire(import.meta.url)('node-pty') as PtyModule; }
+    catch { return { reason: 'node-pty is not installed on this node' }; }
+    const helper = ensureSpawnHelperExecutable();
+    return helper ? { reason: helper } : { module };
+  })();
+  return 'module' in ptyModule ? ptyModule.module : null;
+}
+
+export function ptyUnavailableReason(): string | null {
+  loadPty();
+  return ptyModule && 'reason' in ptyModule ? ptyModule.reason : null;
 }
 
 /** node-pty 1.1.0 ships its macOS spawn-helper prebuild without the execute
  * bit, and every spawn then fails with posix_spawnp. Linux builds from source
- * and Windows has no helper, so this only touches the darwin prebuild. */
-function ensureSpawnHelperExecutable(): void {
-  if (process.platform !== 'darwin') return;
+ * and Windows has no helper, so this only touches the darwin prebuild.
+ * Returns why terminals cannot work, or null. */
+function ensureSpawnHelperExecutable(): string | null {
+  if (process.platform !== 'darwin') return null;
   try {
     const root = dirname(createRequire(import.meta.url).resolve('node-pty/package.json'));
     const helper = join(root, 'prebuilds', `${process.platform}-${process.arch}`, 'spawn-helper');
     if (existsSync(helper) && (statSync(helper).mode & 0o111) === 0) chmodSync(helper, 0o755);
-  } catch { /* A read-only install surfaces as TERMINAL_SPAWN_FAILED. */ }
+    return null;
+  } catch {
+    return 'node-pty spawn-helper is not executable and the install is read-only';
+  }
 }
 
 const ID = /^[A-Za-z0-9_.:-]{1,200}$/;
 const size = (value: unknown) => Number.isInteger(value) && (value as number) > 0 && (value as number) <= 1000;
+const terminalId = (message: Record<string, unknown>) => typeof message.terminalId === 'string' && ID.test(message.terminalId);
 
 /** Shape check for every terminal.* message, before any workspace lookup. */
 export function invalidTerminalMessage(message: Record<string, unknown>): string | null {
@@ -102,14 +124,15 @@ export function invalidTerminalMessage(message: Record<string, unknown>): string
       if (typeof message.sessionId !== 'string' || !ID.test(message.sessionId)) return 'sessionId is required';
       return size(message.cols) && size(message.rows) ? null : 'Terminal size must be 1-1000 columns and rows.';
     case 'terminal.input':
-      if (typeof message.terminalId !== 'string' || !ID.test(message.terminalId)) return 'terminalId is required';
+      if (!terminalId(message)) return 'terminalId is required';
       if (typeof message.data !== 'string') return 'Terminal input must be text.';
-      return message.data.length <= INPUT_LIMIT ? null : `Terminal input is limited to ${INPUT_LIMIT} characters per message.`;
+      return Buffer.byteLength(message.data, 'utf8') <= INPUT_LIMIT ? null : `Terminal input is limited to ${INPUT_LIMIT} bytes per message.`;
     case 'terminal.resize':
-      if (typeof message.terminalId !== 'string' || !ID.test(message.terminalId)) return 'terminalId is required';
+      if (!terminalId(message)) return 'terminalId is required';
       return size(message.cols) && size(message.rows) ? null : 'Terminal size must be 1-1000 columns and rows.';
     case 'terminal.close':
-      return typeof message.terminalId === 'string' && ID.test(message.terminalId) ? null : 'terminalId is required';
+    case 'terminal.detach':
+      return terminalId(message) ? null : 'terminalId is required';
     default:
       return 'Unknown terminal message.';
   }
@@ -124,8 +147,12 @@ export class TerminalManager {
     shell?: () => { file: string; args: string[] };
     /** SIGHUP first; SIGKILL if the shell is still alive after this. */
     killGraceMs?: number;
+    /** After SIGKILL, how long to wait for the exit event before giving up. */
+    exitDeadlineMs?: number;
     /** A shell with no attached socket for this long is killed. */
     idleMs?: number;
+    /** Test seam; defaults to the optional node-pty addon. */
+    pty?: PtyModule;
   } = {}) {}
 
   /** Live and still-exiting shells; this is what the cap counts. */
@@ -139,10 +166,10 @@ export class TerminalManager {
     let terminal = this.byKey.get(key);
     if (!terminal) {
       if (this.byId.size >= TERMINAL_LIMIT) throw new GAHError('Too many terminals are open on this node. Close one first.', 'TERMINAL_LIMIT');
-      const module = loadPty();
-      if (!module) throw new GAHError('Terminals are unavailable on this node: node-pty is not installed.', 'TERMINAL_UNAVAILABLE');
+      const module = this.options.pty ?? loadPty();
+      if (!module) throw new GAHError(`Terminals are unavailable: ${ptyUnavailableReason()}.`, 'TERMINAL_UNAVAILABLE');
       const { file, args } = (this.options.shell ?? defaultShell)();
-      let process_: pty.IPty;
+      let process_: Pty;
       try {
         process_ = module.spawn(file, args, { name: 'xterm-256color', cols, rows, cwd, env: terminalEnv() });
       } catch {
@@ -151,7 +178,7 @@ export class TerminalManager {
       let resolveExit!: () => void;
       const created: Terminal = {
         id: randomUUID(), key, pty: process_, chunks: [], length: 0, clients: new Set(),
-        closing: false, paused: false, timers: {}, exited: new Promise((resolve) => { resolveExit = resolve; })
+        closing: false, timers: {}, exited: new Promise((resolve) => { resolveExit = resolve; })
       };
       terminal = created;
       this.byId.set(created.id, created);
@@ -172,6 +199,9 @@ export class TerminalManager {
     return { terminalId: terminal.id, scrollback: terminal.chunks.join('').slice(-SCROLLBACK_LIMIT) };
   }
 
+  /** The PTY is never paused (a paused node-pty stream drops what the shell
+   * wrote just before exiting). A socket that falls behind is detached
+   * instead: its queue stops growing and healthy viewers are unaffected. */
   private output(terminal: Terminal, data: string): void {
     // Whole chunks are dropped from the front; the replay is sliced to the limit.
     terminal.chunks.push(data);
@@ -179,21 +209,13 @@ export class TerminalManager {
     while (terminal.chunks.length > 1 && terminal.length - terminal.chunks[0].length >= SCROLLBACK_LIMIT) {
       terminal.length -= terminal.chunks.shift()!.length;
     }
-    for (const c of terminal.clients) c.send({ type: 'terminal.output', terminalId: terminal.id, data });
-    if (!terminal.paused && [...terminal.clients].some((c) => c.buffered() > BACKPRESSURE_HIGH)) {
-      // A slow socket must not grow server memory: stop reading the PTY until it drains.
-      terminal.paused = true;
-      terminal.pty.pause();
-      const drain = () => {
-        if (terminal.closing || [...terminal.clients].every((c) => c.buffered() < BACKPRESSURE_LOW)) {
-          terminal.paused = false;
-          if (!terminal.closing) terminal.pty.resume();
-          return;
-        }
-        terminal.timers.drain = setTimeout(drain, 50);
-        terminal.timers.drain.unref?.();
-      };
-      drain();
+    for (const c of terminal.clients) {
+      if (c.buffered() > SLOW_CLIENT_BYTES) {
+        this.unsubscribe(terminal, c);
+        c.send({ type: 'terminal.detached', terminalId: terminal.id, reason: 'slow' });
+      } else {
+        c.send({ type: 'terminal.output', terminalId: terminal.id, data });
+      }
     }
   }
 
@@ -216,33 +238,57 @@ export class TerminalManager {
     this.kill(this.attached(terminalId, client));
   }
 
-  /** A closed socket stops receiving output; the shell keeps running until
-   * it has had no client for idleMs. */
+  /** The panel was hidden: stop streaming to this socket; the shell stays. */
+  detachTerminal(terminalId: string, client: TerminalClient): void {
+    const terminal = this.byId.get(terminalId);
+    if (terminal) this.unsubscribe(terminal, client);
+  }
+
+  /** A closed socket stops receiving output from every shell. */
   detach(client: TerminalClient): void {
-    for (const terminal of this.byId.values()) {
-      if (!terminal.clients.delete(client) || terminal.clients.size > 0 || terminal.closing) continue;
-      terminal.timers.idle = setTimeout(() => this.kill(terminal), this.options.idleMs ?? 30 * 60_000);
-      terminal.timers.idle.unref?.();
-    }
+    for (const terminal of this.byId.values()) this.unsubscribe(terminal, client);
   }
 
-  /** Kill the shell for a workspace key (archive). */
-  closeKey(key: string): void {
+  /** The last client gone starts the idle clock. */
+  private unsubscribe(terminal: Terminal, client: TerminalClient): void {
+    if (!terminal.clients.delete(client) || terminal.clients.size > 0 || terminal.closing) return;
+    terminal.timers.idle = setTimeout(() => this.kill(terminal), this.options.idleMs ?? 30 * 60_000);
+    terminal.timers.idle.unref?.();
+  }
+
+  /** Archive: kill the workspace's shell and resolve once it has exited.
+   * Rejects if it outlives SIGKILL, so the archive can stop before
+   * removing a directory a live process still writes to. */
+  async closeKey(key: string): Promise<void> {
     const terminal = this.byKey.get(key);
-    if (terminal) this.kill(terminal);
+    if (!terminal) return;
+    this.kill(terminal);
+    if (!await this.exitedWithin(terminal)) throw new GAHError('The session terminal did not exit; archive stopped.', 'TERMINAL_STILL_RUNNING');
   }
 
-  /** Shutdown: refuse new shells and wait until every shell has exited. */
-  closeAll(): Promise<void> {
+  /** Shutdown: refuse new shells and wait, bounded, for every shell to exit. */
+  async closeAll(): Promise<void> {
     this.stopped = true;
     const all = [...this.byId.values()];
     for (const terminal of all) this.kill(terminal);
-    return Promise.all(all.map((terminal) => terminal.exited)).then(() => undefined);
+    const exited = await Promise.all(all.map((terminal) => this.exitedWithin(terminal)));
+    const stuck = all.filter((_, index) => !exited[index]).length;
+    if (stuck > 0) console.error(`[terminal] ${stuck} shell(s) did not report exit after SIGKILL; continuing shutdown`);
+  }
+
+  private exitedWithin(terminal: Terminal): Promise<boolean> {
+    const deadline = (this.options.killGraceMs ?? 3_000) + (this.options.exitDeadlineMs ?? 2_000);
+    return new Promise((resolve) => {
+      // Not unref'd: a caller awaiting this must see it settle.
+      const timer = setTimeout(() => resolve(false), deadline);
+      void terminal.exited.then(() => { clearTimeout(timer); resolve(true); });
+    });
   }
 
   private kill(terminal: Terminal): void {
     if (terminal.closing) return;
     terminal.closing = true;
+    clearTimeout(terminal.timers.idle);
     // The key is free for a new shell now; the slot is freed on exit.
     if (this.byKey.get(terminal.key) === terminal) this.byKey.delete(terminal.key);
     this.release(terminal, null);

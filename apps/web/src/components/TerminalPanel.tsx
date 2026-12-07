@@ -25,8 +25,9 @@ export function TerminalPanel({ profile, sessionId }: { profile: string; session
     term.open(host.current);
     fit.fit();
 
-    const requestId = `terminal-${randomRequestKey()}`;
+    let requestId = '';
     let terminalId: string | null = null;
+    let reattach: ReturnType<typeof setTimeout> | undefined;
     const send = (message: ClientMessage) => { if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message)); };
     endShell.current = () => { if (terminalId) send({ type: 'terminal.close', terminalId }); };
     setStatus('Connecting…');
@@ -44,10 +45,19 @@ export function TerminalPanel({ profile, sessionId }: { profile: string; session
       } else if (message.type === 'terminal.exited' && message.terminalId === terminalId) {
         terminalId = null;
         setStatus('Shell ended.');
+      } else if (message.type === 'terminal.detached' && message.terminalId === terminalId) {
+        // This tab fell behind the shell's output; catch up from the scrollback.
+        terminalId = null;
+        setStatus('Catching up…');
+        reattach = setTimeout(open, 1000);
       }
     };
+    const open = () => {
+      requestId = `terminal-${randomRequestKey()}`;
+      send({ type: 'terminal.open', requestId, profile, sessionId, cols: term.cols, rows: term.rows });
+    };
     socket.addEventListener('message', onMessage);
-    send({ type: 'terminal.open', requestId, profile, sessionId, cols: term.cols, rows: term.rows });
+    open();
 
     const input = term.onData((data) => { if (terminalId) send({ type: 'terminal.input', terminalId, data }); });
     const resize = term.onResize(({ cols, rows }) => { if (terminalId) send({ type: 'terminal.resize', terminalId, cols, rows }); });
@@ -55,13 +65,29 @@ export function TerminalPanel({ profile, sessionId }: { profile: string; session
     observer.observe(host.current);
 
     return () => {
-      // Unmount detaches; the shell keeps running until closed or archived.
+      // Hiding the panel detaches this socket from the shell, so output stops
+      // and the server's idle clock can run; the shell itself keeps running.
       observer.disconnect();
+      clearTimeout(reattach);
       endShell.current = null;
       input.dispose();
       resize.dispose();
       socket.removeEventListener('message', onMessage);
       term.dispose();
+      if (terminalId) {
+        send({ type: 'terminal.detach', terminalId });
+      } else {
+        // The open is still in flight: detach as soon as it is acknowledged.
+        const pending = requestId;
+        const late = (event: MessageEvent) => {
+          const message = JSON.parse(event.data) as ServerMessage;
+          if ((message.type === 'terminal.opened' || message.type === 'error') && message.requestId === pending) {
+            socket.removeEventListener('message', late);
+            if (message.type === 'terminal.opened') send({ type: 'terminal.detach', terminalId: message.terminalId });
+          }
+        };
+        socket.addEventListener('message', late);
+      }
     };
   }, [socket, profile, sessionId, generation]);
 

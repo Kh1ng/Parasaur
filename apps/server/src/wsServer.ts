@@ -284,7 +284,8 @@ export function createWebSocketHandler(
         }
         // A worker accepts only the coordinator token; it never hands out shells.
         if (deps.node?.role === 'worker' && message.type.startsWith('terminal.')) {
-          throw new GAHError('Terminals are only available on the central node.', 'WORKER_ROLE_RESTRICTION');
+          return terminalError(ws, 'requestId' in message && typeof message.requestId === 'string' ? message.requestId : generateRequestId(),
+            'Terminals are only available on the central node.', 'WORKER_ROLE_RESTRICTION');
         }
         if (requiresFleetAuthentication(ws, message.type)) {
           ws.send(JSON.stringify(createErrorResponse('requestId' in message ? message.requestId ?? generateRequestId() : generateRequestId(), new Error('A coordinator token is required for session operations. Trusted-LAN mode does not authorize fleet work.'))));
@@ -431,6 +432,7 @@ async function handleClientMessage(ws: WebSocket, message: ClientMessage) {
     case 'terminal.input':
     case 'terminal.resize':
     case 'terminal.close':
+    case 'terminal.detach':
       await handleTerminal(ws, message, requestId);
       break;
 
@@ -728,6 +730,7 @@ async function handleTerminal(ws: WebSocket, message: Extract<ClientMessage, { t
       }
       case 'terminal.input': terminals.input(message.terminalId, message.data, client); break;
       case 'terminal.resize': terminals.resize(message.terminalId, message.cols, message.rows, client); break;
+      case 'terminal.detach': terminals.detachTerminal(message.terminalId, client); break;
       case 'terminal.close':
         terminals.close(message.terminalId, client);
         console.log(`[terminal] close ${message.terminalId} by ${webSocketPrincipal(ws)}`);
