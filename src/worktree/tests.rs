@@ -133,6 +133,24 @@ fn git_timeout_kills_helpers_that_inherited_the_output_pipes() {
 
 #[cfg(unix)]
 #[test]
+fn deadline_timeout_diagnostic_does_not_report_zero_elapsed() {
+    let now = time::OffsetDateTime::from_unix_timestamp(2_000_000_000).unwrap();
+    let _clock = crate::clock::set_for_test(now);
+    let deadline = crate::clock::Deadline::at(now - time::Duration::seconds(1));
+    let mut cmd = StdCommand::new("sh");
+    cmd.args(["-c", "sleep 60"]);
+    let child = spawn_git(&mut cmd, "deadline fixture").unwrap();
+
+    let err = wait_with_deadline_for(child, "deadline fixture", deadline).unwrap_err();
+
+    assert!(
+        format!("{err:#}").contains("deadline fixture timed out at its deadline"),
+        "{err:#}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn git_exit_does_not_wait_forever_on_a_helper_holding_the_output_pipes() {
     let (result, elapsed, pid) = run_fake_git_with_sleeper(
         "sleep 60 & echo $! > 'PID_FILE'; echo out",

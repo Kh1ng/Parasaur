@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { summarizeChatUsage, type SessionUsageSummary } from '../lib/chatUsage.js';
 import ReactMarkdown from 'react-markdown';
-import { MoreHorizontal, Send, Square, MessageSquare, GitBranch, Plus, Archive, Wrench, ShieldAlert, MonitorPlay, X, ExternalLink, HardDrive, RefreshCw, Sparkles, GitPullRequest, AlertTriangle } from 'lucide-react';
+import { MoreHorizontal, Send, Square, MessageSquare, GitBranch, Plus, Archive, Wrench, ShieldAlert, MonitorPlay, X, ExternalLink, HardDrive, RefreshCw, Sparkles, GitPullRequest, AlertTriangle, FileText, Image as ImageIcon, Loader2 } from 'lucide-react';
 import { useWebSocket } from '../ws/WebSocketContext.js';
 import { ExternalAnchor } from '../components/ExternalAnchor';
+import { ChatAttachButton } from '../components/ChatAttachButton';
+import { pastedFiles } from '../lib/chatAttachments.js';
 import { useUiStore } from '../store/uiStore.js';
 import { ChatNodePicker } from '../components/ChatNodePicker.js';
 import { useChatNodes } from '../hooks/useChatNodes.js';
@@ -15,6 +17,7 @@ import { ProviderPicker, type ProviderSelection, type ProviderPickerProps } from
 import { ProjectRail } from '../components/ProjectRail.js';
 import { CommitPrDialog } from '../components/CommitPrDialog.js';
 import { ChatSessionDetailDrawer } from '../components/ChatSessionDetailDrawer.js';
+import { ChatRewindDialog } from '../components/ChatRewindDialog.js';
 import { OpenLocalCheckout } from '../components/OpenLocalCheckout.js';
 import { gahApi } from '../api/client.js';
 import { useAutoRefresh } from '../hooks/useAutoRefresh.js';
@@ -33,8 +36,10 @@ import type {
   SkillBindingSummary,
   ChatPrSummary,
   ChatIssueSummary,
-  ChatUsage
+  ChatUsage,
+  ChatAttachment
 } from '@git-agent-harness/contracts';
+import { CHAT_ATTACHMENT_BACKENDS, chatAttachmentsUnsupportedMessage } from '@git-agent-harness/contracts';
 
 interface ChatTurn {
   role: 'user' | 'assistant' | 'system' | 'error' | 'tool';
@@ -45,8 +50,13 @@ interface ChatTurn {
   nodeId?: string;
   nodeName?: string;
   usage?: ChatUsage | null;
+  /** The log turn a user prompt opened; a rewind returns to it. */
+  turn?: number;
   /** Optimistic mid-turn steer, removed again if the backend rejects it. */
   steeringRequestId?: string;
+  /** Present on user turns: files attached to the prompt (draft chips
+   * before send, chips again once the turn is in the transcript). */
+  attachments?: ChatAttachment[];
   /** Present on tool turns (slice 3): structured info for the activity card. */
   tool?: {
     toolCallId: string;
@@ -64,6 +74,23 @@ interface PendingRequest {
   profile: string;
   nodeId: string;
   nodeName?: string;
+}
+
+/** One file picked in the composer, from selection until the send that
+ * carries it: uploading -> ready (server-assigned descriptor) or failed.
+ * `file` is absent on chips restored after a failed send -- only the
+ * server's descriptor survives there. `origin` is the conversation the
+ * file was uploaded under: discards always target it, even after the
+ * composer has already switched to another conversation. */
+interface PendingAttachment {
+  key: string;
+  file?: File;
+  origin: { profile: string; sessionId: string };
+  /** Object URL for a local image thumbnail; null for other files. */
+  previewUrl: string | null;
+  status: 'uploading' | 'ready' | 'failed';
+  attachment?: ChatAttachment;
+  error?: string;
 }
 
 interface StreamingTurn {
@@ -100,7 +127,9 @@ function fromServerTurn(turn: ManagerChatTurn): ChatTurn {
     nodeId: turn.nodeId,
     nodeName: turn.nodeName,
     usage: turn.usage,
-    tool: turn.tool
+    tool: turn.tool,
+    turn: turn.turn,
+    attachments: turn.attachments
   };
 }
 
@@ -488,6 +517,18 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
 
   const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [draft, setDraft] = useState('');
+  const [rewindTurn, setRewindTurn] = useState<number | null>(null);
+  const [rewindNotice, setRewindNotice] = useState<string | null>(null);
+  /** Server-reported: survives reloads and dismissing the notice. */
+  const [undoAvailable, setUndoAvailable] = useState(false);
+  const [undoBusy, setUndoBusy] = useState(false);
+  /** Composer attachments: picked via the file picker, drag-and-drop, or
+   * paste; uploaded to the session's store right away; shown as removable
+   * chips until the send that carries their server-assigned ids. */
+  const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
+  const [attachmentDragOver, setAttachmentDragOver] = useState(false);
+  /** Shown after an attach attempt on a backend without attachments. */
+  const [attachNotice, setAttachNotice] = useState<string | null>(null);
   const [pendingRequest, setPendingRequest] = useState<PendingRequest | null>(null);
   const [remoteTurnBusy, setRemoteTurnBusy] = useState(false);
   /** Live assistant turn (#959): a tee of the session log's chunks. The log
@@ -578,6 +619,107 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
    * first turn after the panel reports a different page. */
   const deliveredContextRef = useRef<string | null>(null);
   useEffect(() => { deliveredContextRef.current = null; }, [profile, sessionId]);
+  // Uploads are scoped to the conversation they were attached to; a switch
+  // discards them server-side (they were never sent) instead of carrying
+  // them into another session's send.
+  useEffect(() => {
+    setPendingAttachments((current) => {
+      for (const pending of current) {
+        if (pending.previewUrl) URL.revokeObjectURL(pending.previewUrl);
+        if (pending.status === 'ready' && pending.attachment) {
+          // Discard against the upload's OWN conversation, not the one the
+          // composer just switched to.
+          void gahApi.deleteChatAttachment(pending.origin.profile, pending.origin.sessionId, pending.attachment.id).catch(() => undefined);
+        } else if (pending.status === 'uploading') {
+          // The upload may still land after the switch: mark it discarded
+          // so its result is deleted against its originating conversation
+          // the moment it arrives.
+          discardedUploadKeysRef.current.add(pending.key);
+        }
+      }
+      sentAttachmentsRef.current.clear();
+      return [];
+    });
+  }, [profile, sessionId]);
+  /** Chips removed while their upload was still in flight: the upload may
+   * still complete, so its result is discarded the moment it lands. */
+  const discardedUploadKeysRef = useRef(new Set<string>());
+  /** Attachments carried by sends still awaiting their reply: a failure
+   * before the prompt is logged restores them to the composer. */
+  const sentAttachmentsRef = useRef(new Map<string, ChatAttachment[]>());
+  const pendingAttachmentsRef = useRef<PendingAttachment[]>([]);
+  pendingAttachmentsRef.current = pendingAttachments;
+  // Revoke the last preview URLs when the page unmounts.
+  useEffect(() => () => {
+    for (const pending of pendingAttachmentsRef.current) {
+      if (pending.previewUrl) URL.revokeObjectURL(pending.previewUrl);
+    }
+  }, []);
+  /** Uploads each picked file and tracks it as a removable chip until the
+   * next send. Blocked while a turn runs and for worker-node chats (the
+   * hub stores the files; a worker chat would fail at send). A failed
+   * upload stays as a chip with its error so nothing disappears silently;
+   * remove it (or fix and re-attach) to send. A backend without an
+   * attachment channel uploads nothing and says so. */
+  const attachFiles = (files: Iterable<File>) => {
+    if (attachmentsUnsupported) {
+      setAttachNotice(attachmentsUnsupported);
+      return;
+    }
+    if (turnBusy || selectedNode?.role === 'worker') return;
+    const origin = { profile, sessionId: sessionId ?? 'default' };
+    const entries = [...files].map((file, index) => {
+      const key = `${Date.now().toString(36)}-${index}-${Math.random().toString(36).slice(2, 8)}`;
+      return {
+        key,
+        file,
+        origin,
+        previewUrl: file.type.startsWith('image/') ? URL.createObjectURL(file) : null,
+        status: 'uploading' as const
+      };
+    });
+    if (entries.length === 0) return;
+    setPendingAttachments((current) => [...current, ...entries]);
+    for (const entry of entries) {
+      gahApi.uploadChatAttachment(entry.origin.profile, entry.origin.sessionId, entry.file)
+        .then((attachment) => {
+          // The chip was removed (or its conversation switched away)
+          // before the upload finished: discard the now-orphaned upload
+          // against its originating conversation.
+          if (discardedUploadKeysRef.current.delete(entry.key)) {
+            void gahApi.deleteChatAttachment(entry.origin.profile, entry.origin.sessionId, attachment.id).catch(() => undefined);
+            if (entry.previewUrl) URL.revokeObjectURL(entry.previewUrl);
+            return;
+          }
+          setPendingAttachments((current) => current.map((pending) =>
+            pending.key === entry.key ? { ...pending, status: 'ready', attachment } : pending));
+        })
+        .catch((error) => {
+          discardedUploadKeysRef.current.delete(entry.key);
+          if (entry.previewUrl) URL.revokeObjectURL(entry.previewUrl);
+          setPendingAttachments((current) => current.map((pending) =>
+            pending.key === entry.key
+              ? { ...pending, status: 'failed', error: error instanceof Error ? error.message : String(error) }
+              : pending));
+        });
+    }
+  };
+  const removePendingAttachment = (key: string) => {
+    setPendingAttachments((current) => {
+      const removed = current.find((pending) => pending.key === key);
+      if (!removed) return current;
+      if (removed.previewUrl) URL.revokeObjectURL(removed.previewUrl);
+      if (removed.status === 'uploading') {
+        discardedUploadKeysRef.current.add(key);
+      } else if (removed.status === 'ready' && removed.attachment) {
+        // The unsent upload is discarded server-side too -- against the
+        // conversation it was uploaded to: an abandoned chip must not
+        // occupy that conversation's storage until expiry.
+        void gahApi.deleteChatAttachment(removed.origin.profile, removed.origin.sessionId, removed.attachment.id).catch(() => undefined);
+      }
+      return current.filter((pending) => pending.key !== key);
+    });
+  };
   const [storageOpen, setStorageOpen] = useState(false);
   const [storage, setStorage] = useState<ChatReclaimResult | null>(null);
   const [storageError, setStorageError] = useState<string | null>(null);
@@ -589,8 +731,15 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
     () => sessions.find((s) => s.id === sessionId) ?? null,
     [sessions, sessionId]
   );
-  useEffect(() => { setNodeChoice(null); }, [profile, sessionId]);
+  useEffect(() => {
+    setNodeChoice(null); setRewindTurn(null); setRewindNotice(null); setUndoAvailable(false);
+  }, [profile, sessionId]);
   const skillBackend = activeSession?.backend ?? activeBackendId;
+  /** The plain refusal when this chat's backend cannot take attachments. */
+  const attachmentsUnsupported = skillBackend && !CHAT_ATTACHMENT_BACKENDS.includes(skillBackend)
+    ? chatAttachmentsUnsupportedMessage(skillBackend)
+    : null;
+  useEffect(() => setAttachNotice(null), [profile, sessionId, skillBackend]);
   const skillSessionId = sessionId && sessionId !== 'default' ? sessionId : undefined;
   const nodeSnapshot = useChatNodes(profile, skillBackend, isConnected, nodesRefreshKey);
   const centralNodeId = nodeSnapshot.nodes.find(node => node.role === 'central')?.nodeId;
@@ -1008,6 +1157,18 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
         const restored = last.turns.map(fromServerTurn);
         setTurns(restored);
         setHistoryLoaded(true);
+        // Reconcile restored chips against the authoritative transcript:
+        // attachments the server shows on a logged user turn were really
+        // sent -- a restored draft copy of them comes back off the composer.
+        const loggedAttachmentIds = new Set(restored.flatMap((turn) => turn.attachments?.map((attachment) => attachment.id) ?? []));
+        if (loggedAttachmentIds.size > 0) {
+          setPendingAttachments((current) => current.filter((pending) => !(pending.attachment && loggedAttachmentIds.has(pending.attachment.id))));
+          for (const [requestId, attachments] of sentAttachmentsRef.current) {
+            if (attachments.every((attachment) => loggedAttachmentIds.has(attachment.id))) {
+              sentAttachmentsRef.current.delete(requestId);
+            }
+          }
+        }
         // #1002: reconcile live tool cards against what the log durably
         // persisted. Cards whose toolCallId is back in the restored turns are
         // dropped — the transcript now owns them; anything still live (e.g. a
@@ -1033,6 +1194,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
         lastAppliedSeqRef.current = Math.max(lastAppliedSeqRef.current, last.cursor);
         setStreaming(last.streaming?.partialText ? { turn: last.streaming.turn, text: last.streaming.partialText } : null);
         setRemoteTurnBusy(Boolean(last.streaming));
+        setUndoAvailable(last.rewind?.undo ?? false);
         setPermission(last.permission ? {
           permissionId: last.permission.permissionId,
           title: last.permission.title,
@@ -1132,6 +1294,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
       processedRequestIds.current.add(pendingRequest.id);
 
       if (last.type === 'manager.chat.reply') {
+        sentAttachmentsRef.current.delete(last.requestId);
         setStreaming(null);
         setPermission(null);
         // #1002: tool cards survive the turn boundary. Clearing them here
@@ -1157,12 +1320,42 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
         setRemoteTurnBusy(false);
         setPendingRequest(null);
         setTurns((prev) => [...prev, { role: 'error', text: last.error }]);
+        // A send that failed before the prompt was logged never consumed
+        // its attachments: put them back on the composer. If the failure
+        // came after logging, the history reconcile below removes them
+        // again as soon as the refetch shows the sent turn.
+        const undelivered = sentAttachmentsRef.current.get(last.requestId);
+        sentAttachmentsRef.current.delete(last.requestId);
+        if (undelivered && undelivered.length > 0) {
+          const attachmentIds = new Set(undelivered.map((attachment) => attachment.id));
+          setPendingAttachments((current) => [
+            ...current.filter((pending) => !(pending.attachment && attachmentIds.has(pending.attachment.id))),
+            ...undelivered.map((attachment) => ({
+              key: `restored-${attachment.id}`,
+              origin: { profile, sessionId: sessionId ?? 'default' },
+              previewUrl: null,
+              status: 'ready' as const,
+              attachment
+            }))
+          ]);
+        }
       }
     }
   }, [messages, pendingRequest, profile, sessionId]);
 
   const turnBusy = pendingRequest !== null || remoteTurnBusy || streaming !== null;
+  const canRewind = !!activeSession && activeSession.archivedAt === null && !activeSession.remoteWorkspace;
   const sendBlocked = !historyLoaded || (!turnBusy && !nodeReady);
+  const readyAttachments = pendingAttachments.filter(
+    (pending): pending is PendingAttachment & { attachment: ChatAttachment } => pending.status === 'ready' && !!pending.attachment
+  );
+  const attachmentsUploading = pendingAttachments.some((pending) => pending.status === 'uploading');
+  const attachmentsFailed = pendingAttachments.some((pending) => pending.status === 'failed');
+  // A send waits for every upload (ready or failed); a failed chip must be
+  // removed first. Steering has no attachment channel, so attachments also
+  // block sending into a running turn.
+  const attachmentSendBlocked = attachmentsUploading || attachmentsFailed || (turnBusy && readyAttachments.length > 0)
+    || (attachmentsUnsupported !== null && readyAttachments.length > 0);
 
   // The stashed first turn goes out only when the requested conversation is
   // the one on screen, its history has loaded, and no turn is in flight —
@@ -1342,7 +1535,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
 
   const handleSend = () => {
     const text = draft.trim();
-    if (!text || sendBlocked) return;
+    if ((!text && readyAttachments.length === 0) || sendBlocked || attachmentSendBlocked) return;
     // The embed view's ordinary chat carries the resolved GitLab page
     // context (#1593): the same project/kind/iid/ref/path the seeded
     // issue/MR chats carry, as the opening block of the first outgoing
@@ -1357,12 +1550,26 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
       }
     }
     const requestId = generateRequestId();
+    const sentAttachments = readyAttachments.map((pending) => pending.attachment);
+    if (sentAttachments.length > 0) {
+      // Remember them until the reply settles: a failure before the server
+      // logs the prompt restores the chips (and their uploads) to the draft.
+      sentAttachmentsRef.current.set(requestId, sentAttachments);
+    }
     setTurns((prev) => [...prev, {
       role: 'user',
       text: message,
+      ...(sentAttachments.length > 0 ? { attachments: sentAttachments } : {}),
       ...(turnBusy ? { steeringRequestId: requestId } : {})
     }]);
     setDraft('');
+    setRewindNotice(null);
+    // The uploaded files are now the turn's: drop the pending chips (and
+    // their local preview URLs) — the transcript carries the descriptors.
+    for (const pending of pendingAttachments) {
+      if (pending.previewUrl) URL.revokeObjectURL(pending.previewUrl);
+    }
+    setPendingAttachments([]);
     setPaletteOpen(false);
     if (turnBusy) {
       steeringRequestIds.current.add(requestId);
@@ -1382,7 +1589,8 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
       profile,
       nodeId: chosenNode,
       message,
-      ...(sessionId ? { sessionId } : {})
+      ...(sessionId ? { sessionId } : {}),
+      ...(sentAttachments.length > 0 ? { attachments: sentAttachments.map((attachment) => attachment.id) } : {})
     });
   };
 
@@ -2038,6 +2246,33 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
                   <MarkdownMessage text={turn.text} />
                 </div>
               )}
+              {turn.role === 'user' && turn.attachments && turn.attachments.length > 0 && (
+                <div className="mt-1 flex max-w-[85%] flex-wrap justify-end gap-1.5">
+                  {turn.attachments.map((attachment) => (
+                    <span
+                      key={attachment.id}
+                      className={`flex max-w-[16rem] items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] ${attachment.unavailable ? 'border-subtle bg-overlay/5 text-muted line-through' : 'border-subtle bg-overlay/5 text-secondary'}`}
+                      title={attachment.unavailable
+                        ? `${attachment.name} (no longer available; the uploaded file was reclaimed)`
+                        : `${attachment.name} (${formatBytes(attachment.size)})`}
+                    >
+                      {attachment.kind === 'image'
+                        ? <ImageIcon size={11} className="shrink-0" aria-hidden="true" />
+                        : <FileText size={11} className="shrink-0" aria-hidden="true" />}
+                      <span className="truncate">{attachment.name}</span>
+                      {attachment.unavailable
+                        ? <span className="shrink-0 text-[10px] text-muted">unavailable</span>
+                        : <span className="shrink-0 text-[10px] text-muted">{formatBytes(attachment.size)}</span>}
+                    </span>
+                  ))}
+                </div>
+              )}
+              {turn.role === 'user' && turn.turn !== undefined && canRewind && (
+                <button type="button" onClick={() => setRewindTurn(turn.turn!)} disabled={turnBusy}
+                  className="mt-1 text-[11px] text-muted hover:text-primary disabled:opacity-50">
+                  Rewind to here
+                </button>
+              )}
               {turn.role === 'assistant' && (turn.backend || turn.nodeId) && (
                 <span className="mt-1 text-[10px] text-muted">
                   {turn.backend}
@@ -2100,7 +2335,90 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
         </div>
         </div>
 
-        <div className="chat-composer relative mx-auto mt-2 w-full max-w-3xl shrink-0 rounded-xl border border-subtle bg-raised focus-within:border-accent/60">
+        {rewindTurn !== null && activeSession && (
+          <ChatRewindDialog profile={profile} sessionId={activeSession.id} turn={rewindTurn} onClose={() => setRewindTurn(null)}
+            laterMessages={Math.max(1, turns.length - turns.findIndex((turn) => turn.role === 'user' && turn.turn === rewindTurn))}
+            onRewound={(result) => {
+              setRewindTurn(null);
+              setDraft(result.text);
+              setRewindNotice(`Rewound the conversation. ${result.notice}`);
+              inputRef.current?.focus();
+            }} />
+        )}
+        {activeSession && canRewind && (rewindNotice || undoAvailable) && (
+          <div role="status" className="mx-auto mt-2 flex w-full max-w-3xl flex-wrap items-start gap-2 rounded-lg border border-subtle bg-raised px-3 py-2 text-xs text-secondary">
+            <p className="min-w-0 flex-1">{rewindNotice ?? 'The last rewind can be undone until you send a message.'}</p>
+            {undoAvailable && (
+              <button type="button" className="text-accent hover:underline disabled:opacity-50" disabled={turnBusy || undoBusy} onClick={() => {
+                setUndoBusy(true);
+                gahApi.undoChatRewind(profile, activeSession.id)
+                  .then(() => setRewindNotice(null), (cause) => setRewindNotice(`Undo failed: ${cause instanceof Error ? cause.message : String(cause)}`))
+                  .finally(() => setUndoBusy(false));
+              }}>Undo rewind</button>
+            )}
+            {rewindNotice && (
+              <button type="button" className="text-muted hover:text-primary" onClick={() => setRewindNotice(null)} aria-label="Dismiss rewind notice"><X size={12} aria-hidden="true" /></button>
+            )}
+          </div>
+        )}
+        <div
+          className={`chat-composer relative mx-auto mt-2 w-full max-w-3xl shrink-0 rounded-xl border bg-raised focus-within:border-accent/60 ${attachmentDragOver ? 'border-accent ring-1 ring-accent/30' : 'border-subtle'}`}
+          onDragOver={(e) => {
+            if (![...e.dataTransfer.types].includes('Files')) return;
+            e.preventDefault();
+            setAttachmentDragOver(true);
+          }}
+          onDragLeave={(e) => {
+            // Only leaving the composer itself clears the highlight; hopping
+            // across child elements must not flicker.
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setAttachmentDragOver(false);
+          }}
+          onDrop={(e) => {
+            if (e.dataTransfer.files.length === 0) return;
+            e.preventDefault();
+            setAttachmentDragOver(false);
+            attachFiles(e.dataTransfer.files);
+          }}
+        >
+          {(attachNotice ?? (pendingAttachments.length > 0 ? attachmentsUnsupported : null)) && (
+            <p role="status" className="px-3 pt-2 text-xs text-warning">
+              {attachNotice ?? attachmentsUnsupported}
+            </p>
+          )}
+          {pendingAttachments.length > 0 && (
+            <div className="flex flex-wrap gap-1.5 px-3 pt-2">
+              {pendingAttachments.map((pending) => {
+                const chipName = pending.attachment?.name ?? pending.file?.name ?? 'attachment';
+                const chipSize = pending.attachment?.size ?? pending.file?.size ?? 0;
+                return (
+                <div
+                  key={pending.key}
+                  className={`flex max-w-[16rem] items-center gap-1.5 rounded-full border px-2 py-1 text-xs ${
+                    pending.status === 'failed' ? 'border-critical/40 bg-critical/10 text-critical' : 'border-subtle bg-overlay/5 text-secondary'
+                  }`}
+                  title={pending.status === 'failed' ? `${chipName}: ${pending.error ?? 'upload failed'}` : chipName}
+                >
+                  {pending.previewUrl
+                    ? <img src={pending.previewUrl} alt="" className="h-5 w-5 shrink-0 rounded-sm object-cover" />
+                    : pending.attachment?.kind === 'image' || pending.file?.type.startsWith('image/')
+                      ? <ImageIcon size={12} className="shrink-0" aria-hidden="true" />
+                      : <FileText size={12} className="shrink-0" aria-hidden="true" />}
+                  <span className="truncate">{chipName}</span>
+                  <span className="shrink-0 text-[10px] text-muted">{formatBytes(chipSize)}</span>
+                  {pending.status === 'uploading' && <Loader2 size={11} className="shrink-0 animate-spin" aria-label="Uploading" />}
+                  <button
+                    type="button"
+                    onClick={() => removePendingAttachment(pending.key)}
+                    className="shrink-0 rounded-full p-0.5 hover:bg-overlay/10"
+                    aria-label={`Remove ${chipName}`}
+                  >
+                    <X size={11} aria-hidden="true" />
+                  </button>
+                </div>
+                );
+              })}
+            </div>
+          )}
           {paletteOpen && (
             <div className="absolute bottom-full left-0 mb-1 w-full max-w-sm bg-card border border-subtle rounded-md shadow-lg overflow-hidden z-10">
               {paletteMatches.map((cmd, i) => (
@@ -2122,6 +2440,12 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
             ref={inputRef}
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
+            onPaste={(e) => {
+              const files = pastedFiles(e.clipboardData);
+              if (files.length === 0) return;
+              e.preventDefault();
+              attachFiles(files);
+            }}
             onKeyDown={(e) => {
               if (paletteOpen) {
                 if (e.key === 'ArrowDown') {
@@ -2157,6 +2481,18 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
           <div className="flex items-end gap-1.5 px-2 pb-2">
             <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 min-[360px]:flex-nowrap">
 
+            <ChatAttachButton
+              disabled={!isConnected || turnBusy || selectedNode?.role === 'worker'}
+              unsupported={attachmentsUnsupported !== null}
+              onFiles={attachFiles}
+              onUnsupported={() => setAttachNotice(attachmentsUnsupported)}
+              title={attachmentsUnsupported
+                ?? (turnBusy
+                  ? 'Attachments can be sent once this turn finishes'
+                  : selectedNode?.role === 'worker'
+                    ? 'Attachments are not available for chats on another node'
+                    : 'Attach images (PNG, JPEG, GIF, WebP) or text files')}
+            />
             {composerPicker && <ProviderPicker {...composerPicker} />}
             <ChatNodePicker compact {...nodeSnapshot} value={chosenNode} disabled={turnBusy || !isConnected || backendChanging || modelChanging || reasoningEffortChanging || sessionSelectionChanging}
               onChange={nodeId => setNodeChoice({ profile, sessionId, nodeId })} />
@@ -2191,10 +2527,10 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
               )}
               <button
                 onClick={handleSend}
-                disabled={!isConnected || !draft.trim() || sendBlocked}
+                disabled={!isConnected || (!draft.trim() && readyAttachments.length === 0) || sendBlocked || attachmentSendBlocked}
                 className="btn-primary !px-2.5 max-sm:!min-h-11 max-sm:!min-w-11 disabled:opacity-40"
                 aria-label="Send"
-                title={turnBusy ? 'Steer this turn' : undefined}
+                title={attachmentsUnsupported && readyAttachments.length > 0 ? attachmentsUnsupported : attachmentsFailed ? 'Remove failed attachment uploads before sending' : attachmentsUploading ? 'Waiting for attachment uploads' : turnBusy ? 'Steer this turn' : undefined}
               >
                 <Send size={14} aria-hidden="true" />
               </button>

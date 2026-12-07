@@ -1,6 +1,7 @@
 use super::*;
 use crate::ledger::test_util::{profile, test_config};
 use crate::ledger::{append, LedgerEntry};
+use time::OffsetDateTime;
 
 #[test]
 fn project_and_work_groups_keep_scope_and_count_attempt_usage_once() {
@@ -1105,4 +1106,41 @@ fn control_rows_do_not_count_as_unknown_usage() {
             1
         )])
     );
+}
+
+/// The weekly window is measured when the scan ends, as it was when the
+/// summary read the whole ledger first: a run that turns seven days old
+/// while the reader waits for the ledger lock no longer counts (#1681).
+#[test]
+fn weekly_cutoff_is_taken_after_the_ledger_scan() {
+    use time::format_description::well_known::Rfc3339;
+    let (_tmp, cfg) = test_config();
+    let start = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+    let mut entry = LedgerEntry::new("test", &profile(), "codex", "fix", "task", None, None);
+    entry.timestamp = (start - time::Duration::days(7) + time::Duration::seconds(1))
+        .format(&Rfc3339)
+        .unwrap();
+    entry.usage.actual_cost_usd = Some(5.0);
+    append(&cfg, &entry).unwrap();
+
+    let full_reads = crate::ledger::full_read_count(&cfg);
+    let clock = crate::clock::set_for_test(start);
+    let writer = crate::ledger::locking::exclusive(&cfg.defaults.ledger_path()).unwrap();
+    let handle = clock.handle();
+    let reader = std::thread::spawn({
+        let cfg = cfg.clone();
+        move || {
+            let _clock = handle.install();
+            usage_summary_for_backend(&cfg, "codex", None, None).unwrap()
+        }
+    });
+    // Let the reader start and block on the lock before time moves on.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    clock.advance(time::Duration::seconds(2));
+    drop(writer);
+    let summary = reader.join().unwrap();
+    assert_eq!(summary.runs_this_week, 0);
+    assert_eq!(summary.actual_cost_this_week, 0.0);
+    // Every dispatch worker calls this; it must not copy the whole ledger.
+    assert_eq!(crate::ledger::full_read_count(&cfg), full_reads);
 }

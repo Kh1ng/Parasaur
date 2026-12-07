@@ -382,10 +382,7 @@ pub fn capture_usage_via_pty(
         "claude_usage_{}_{}_{}.log",
         std::process::id(),
         nonce,
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0),
+        crate::clock::now_utc().unix_timestamp_nanos(),
     ));
     let _ = std::fs::remove_file(&typescript);
 
