@@ -32,10 +32,11 @@ import {
   helperRouteFor,
   setModelOverrideForProfile,
   setReasoningEffortOverrideForProfile,
-  readSettings
+  readSettings,
+  chatModeFromSettings
 } from './settingsStore.js';
-import { autoApprovedOption } from './permissionPolicy.js';
-import { effectivePermissionMode, type ManagerChatPermissionMode } from '@git-agent-harness/contracts';
+import { autoApprovedOption, oneTimeAnswer, type PermissionActor } from './permissionPolicy.js';
+import { permissionModeRank, type ManagerChatPermissionMode } from '@git-agent-harness/contracts';
 import { effectiveContextPolicy, buildMemoryPrompt } from '../gatewaySettingsStore.js';
 import { appendEvents, createEventWriter, deriveModelHistory, foldSession, loadLog, nextSeqAndTurn, seedOpeningMessage, type SessionLogOptions } from './sessionLog.js';
 import {
@@ -130,6 +131,10 @@ let permissionPublisher: PermissionPublish | undefined;
 export interface ManagerChatTurnHooks {
   onPermission?: PermissionPublish;
   wakeRetry?: boolean;
+  /** Who started the turn, from the caller's own authentication. A turn
+   * without one, or started by a non-owner, runs supervised: nothing is
+   * auto-approved and backends start in their strictest native mode. */
+  initiator?: PermissionActor;
 }
 
 /** Durable live state changed; clients refetch the authoritative fold. */
@@ -203,13 +208,21 @@ interface ActiveTurn {
    * is blocked waiting on a human decision. */
   pendingPermission?: {
     permissionId: string;
+    options: { optionId: string; kind: string }[];
     resolve: (optionId: string) => void;
   };
+  profile: string;
+  sessionId?: string;
+  initiator: PermissionActor;
+  /** The mode this turn's backend started in, for the lowered-mode notice. */
+  nativeMode?: ManagerChatPermissionMode;
   /** Logs + pushes a permission request event (slice 3); set per-turn by
    * sendManagerChatMessage so the request lands in the session log and on
    * the WS before the promise resolves the adapter's block. */
   permissionSink?: (payload: {
     permissionId: string;
+    /** The request event is already in the journal (a rechecked auto-approval). */
+    journaled?: boolean;
     request: { title: string; options: { optionId: string; name: string; kind: string }[]; locations: string[] };
   }) => Promise<void>;
   /** In-flight previewProxy.set promises (WP3), awaited before the turn
@@ -349,22 +362,84 @@ export function updateChatSession(
 /** The mode a conversation runs in now: chat > project default > global,
  * capped by the project ceiling. The default conversation has no chat mode. */
 export function chatPermissionMode(profile: string, sessionId?: string): ManagerChatPermissionMode {
-  const settings = readSettings();
   const chat = sessionId && sessionId !== 'default' ? getSession(profile, sessionId, chatSessionStoreOptions)?.permissionMode : null;
-  return effectivePermissionMode(chat, settings.projectPermissions[profile], settings.permissionMode);
+  return chatModeFromSettings(readSettings(), profile, chat);
 }
 
-/** Stores a person's mode change and records it in the chat. Callers
- * authorize first (authorizeModeChange); nothing a backend or a message
- * says reaches this. */
-export function setChatPermissionMode(profile: string, sessionId: string, mode: ManagerChatPermissionMode | null, actor: 'owner' | 'device') {
-  const session = updateSession(profile, sessionId, { permissionMode: mode }, chatSessionStoreOptions);
-  const active = activeTurns.get(chatKey(profile, sessionId));
-  const logOpts = { ...logOptions, sessionId };
-  const { seq, turn } = active ? { seq: ++active.seq, turn: active.turnNo } : nextSeqAndTurn(loadLog(profile, logOpts, false));
-  appendEvents(profile, [{ type: 'permission/mode', seq, turn, mode, effective: chatPermissionMode(profile, sessionId), actor, timestamp: Date.now() }], logOpts);
-  updatedPublisher?.({ type: 'manager.chat.updated', requestId: active?.requestId ?? '', profile, sessionId });
-  return session;
+/** The mode a turn runs in: supervised when a non-owner started it or the
+ * policy cannot be read. */
+function turnPermissionMode(profile: string, sessionId: string | undefined, initiator: PermissionActor): ManagerChatPermissionMode {
+  if (initiator.kind !== 'owner') return 'supervised';
+  try { return chatPermissionMode(profile, sessionId); }
+  catch (error) {
+    console.error(`[managerChat] permission policy unavailable for ${profile}: ${errorMessage(error)}`);
+    return 'supervised';
+  }
+}
+
+/** Backends whose own permission setting is fixed for a whole turn from the
+ * mode it started in; Claude stays in its default mode and asks the server. */
+const TURN_FIXED_NATIVE = new Set(['codex', 'agy', 'vibe']);
+
+/** The backend that keeps a looser native setting until this turn ends,
+ * when `mode` lowers what it started with. */
+function nativeUntilNextTurn(active: ActiveTurn, mode: ManagerChatPermissionMode): string | undefined {
+  return active.nativeMode === 'full-access' && mode !== 'full-access' && TURN_FIXED_NATIVE.has(active.backend) ? active.backend : undefined;
+}
+
+function recordModeEvent(profile: string, sessionId: string | undefined, fields: { mode: ManagerChatPermissionMode | null; actor: PermissionActor; source: 'chat' | 'settings' }): string | undefined {
+  const key = chatKey(profile, sessionId);
+  const active = activeTurns.get(key);
+  const effective = chatPermissionMode(profile, sessionId);
+  const nativeBackend = active ? nativeUntilNextTurn(active, effective) : undefined;
+  const logOpts = sessionId && sessionId !== 'default' ? { ...logOptions, sessionId } : logOptions;
+  const event = (seq: number, turn: number): ChatSessionEvent => ({
+    type: 'permission/mode', seq, turn, mode: fields.mode, effective, actor: fields.actor.kind, source: fields.source,
+    ...(fields.actor.kind === 'device' ? { deviceId: fields.actor.id } : {}),
+    ...(nativeBackend ? { nativeUntilNextTurn: nativeBackend } : {}), timestamp: Date.now()
+  });
+  // A live turn's writer keeps the log in seq order.
+  if (active?.chunkWriter) active.chunkWriter.append(event(++active.seq, active.turnNo));
+  else {
+    const { seq, turn } = active ? { seq: ++active.seq, turn: active.turnNo } : nextSeqAndTurn(loadLog(profile, logOpts, false));
+    appendEvents(profile, [event(seq, turn)], logOpts);
+  }
+  updatedPublisher?.({ type: 'manager.chat.updated', requestId: active?.requestId ?? '', profile, ...(sessionId ? { sessionId } : {}) });
+  return nativeBackend;
+}
+
+/** Stores a person's mode change, with who made it and the previous value,
+ * and records it in the chat. Callers authorize first (authorizeModeChange);
+ * nothing a backend or a message says reaches this. */
+export function setChatPermissionMode(profile: string, sessionId: string, mode: ManagerChatPermissionMode | null, actor: PermissionActor) {
+  const previous = getSession(profile, sessionId, chatSessionStoreOptions)?.permissionMode ?? null;
+  const session = updateSession(profile, sessionId, {
+    permissionMode: mode,
+    permissionModeChange: { by: actor.kind, ...(actor.kind === 'device' ? { deviceId: actor.id } : {}), from: previous, at: Date.now() }
+  }, chatSessionStoreOptions);
+  const nativeBackend = recordModeEvent(profile, sessionId, { mode, actor, source: 'chat' });
+  return { session, ...(nativeBackend ? { notice: lowerNotice(nativeBackend) } : {}) };
+}
+
+/** Records an owner's change to the global default, a project default, or a
+ * ceiling in every live turn it lowers, so the chat says when a backend
+ * keeps its starting permissions until the turn ends. */
+export function notePolicyChange(actor: PermissionActor): void {
+  for (const active of activeTurns.values()) {
+    try {
+      if (nativeUntilNextTurn(active, chatPermissionMode(active.profile, active.sessionId))) {
+        const sessionId = active.sessionId && active.sessionId !== 'default' ? active.sessionId : undefined;
+        const mode = sessionId ? getSession(active.profile, sessionId, chatSessionStoreOptions)?.permissionMode ?? null : null;
+        recordModeEvent(active.profile, sessionId, { mode, actor, source: 'settings' });
+      }
+    } catch (error) {
+      console.error(`[managerChat] could not record a policy change in ${active.profile}: ${errorMessage(error)}`);
+    }
+  }
+}
+
+function lowerNotice(backend: string): string {
+  return `${backend} keeps the permissions it started this turn with until the turn ends; the new mode applies from the next turn. Stop the turn to apply it now.`;
 }
 
 /** Archives a chat session: dirty worktree patched first, branch survives (WP2). */
@@ -818,7 +893,7 @@ export async function runTurn(
           reasoningEffort,
           // Remote turns are judged by this server, which asks for every
           // request it relays, so their backends run in the strictest mode.
-          permissionMode: context.route?.remote ? 'supervised' : chatPermissionMode(profile, context.sessionId),
+          permissionMode: active.nativeMode = context.route?.remote ? 'supervised' : turnPermissionMode(profile, context.sessionId, active.initiator),
           onToolCall,
           requestPermission: (request) => new Promise<string>((resolve, reject) => {
             // One live permission at a time per turn: the backend blocks
@@ -836,62 +911,77 @@ export async function runTurn(
               return;
             }
             const writer = active.chunkWriter;
-            // The mode is read per request, so a change applies to the next one.
-            const autoOption = context.route?.remote || !writer
-              ? null
-              : autoApprovedOption(chatPermissionMode(profile, context.sessionId), request, context.worktree);
-            if (writer && autoOption) {
-              const decision = (optionId: string): ChatSessionEvent => ({
-                type: 'permission/decision', seq: ++active.seq, turn: active.turnNo, permissionId, optionId,
-                ...(optionId === 'cancelled' ? {} : { autoApproved: true }), timestamp: Date.now()
-              });
-              // A Stop closes the turn's writer, so its decision goes
-              // straight to the log, after the already-flushed request.
-              const cancelled = () => {
-                appendEvents(profile, [decision('cancelled')], context.sessionId && context.sessionId !== 'default' ? { ...logOptions, sessionId: context.sessionId } : logOptions);
-                return 'cancelled';
-              };
-              writer.append({ type: 'permission/request', seq: ++active.seq, turn: active.turnNo, permissionId, title: request.title, options: request.options, locations: request.locations, timestamp: Date.now() });
-              writer.flush()
-                .then(async () => {
-                  if (active.cancelled) return cancelled();
-                  writer.append(decision(autoOption));
-                  await writer.flush();
-                  return active.cancelled ? cancelled() : autoOption;
-                })
-                .then(resolve, reject);
-              return;
-            }
-            active.pendingPermission = {
-              permissionId,
-              resolve: (optionId) => {
-                clearTimeout(timeout);
-                active.pendingPermission = undefined;
-                resolve(optionId);
+            // Read per request, so a mode change applies to the next one. A
+            // policy that cannot be evaluated asks the human.
+            const decide = (): string | null => {
+              if (context.route?.remote || !writer) return null;
+              try {
+                return autoApprovedOption(turnPermissionMode(profile, context.sessionId, active.initiator), request, context.worktree);
+              } catch (error) {
+                console.error(`[managerChat] permission policy failed; asking instead: ${errorMessage(error)}`);
+                return null;
               }
             };
-            const timeout = setTimeout(() => {
-              if (active.pendingPermission?.permissionId === permissionId) {
-                console.warn(`[managerChat] permission ${permissionId} timed out unanswered -- cancelling`);
-                active.pendingPermission.resolve('cancelled');
-              }
-            }, PERMISSION_TIMEOUT_MS);
-            timeout.unref?.();
-            active.cancelSettled.then(() => {
-              if (active.pendingPermission?.permissionId === permissionId) {
-                active.pendingPermission.resolve('cancelled');
-              }
+            const ask = (journaled = false) => {
+              active.pendingPermission = {
+                permissionId,
+                options: request.options,
+                resolve: (optionId) => {
+                  clearTimeout(timeout);
+                  active.pendingPermission = undefined;
+                  resolve(optionId);
+                }
+              };
+              const timeout = setTimeout(() => {
+                if (active.pendingPermission?.permissionId === permissionId) {
+                  console.warn(`[managerChat] permission ${permissionId} timed out unanswered -- cancelling`);
+                  active.pendingPermission.resolve('cancelled');
+                }
+              }, PERMISSION_TIMEOUT_MS);
+              timeout.unref?.();
+              active.cancelSettled.then(() => {
+                if (active.pendingPermission?.permissionId === permissionId) {
+                  active.pendingPermission.resolve('cancelled');
+                }
+              });
+              // The decision event is logged by respondManagerChatPermission /
+              // the cancel path; the request event is logged by the caller's
+              // permission hook wrapper.
+              active.permissionSink?.({ permissionId, journaled, request }).catch((error) => {
+                clearTimeout(timeout);
+                if (active.pendingPermission?.permissionId === permissionId) {
+                  active.pendingPermission = undefined;
+                  reject(error);
+                }
+              });
+            };
+            const autoOption = decide();
+            if (!writer || !autoOption) {
+              ask();
+              return;
+            }
+            const decision = (optionId: string): ChatSessionEvent => ({
+              type: 'permission/decision', seq: ++active.seq, turn: active.turnNo, permissionId, optionId,
+              ...(optionId === 'cancelled' ? {} : { autoApproved: true }), timestamp: Date.now()
             });
-            // The decision event is logged by respondManagerChatPermission /
-            // the cancel path; the request event is logged by the caller's
-            // permission hook wrapper.
-            active.permissionSink?.({ permissionId, request }).catch((error) => {
-              clearTimeout(timeout);
-              if (active.pendingPermission?.permissionId === permissionId) {
-                active.pendingPermission = undefined;
-                reject(error);
-              }
-            });
+            // A Stop closes the turn's writer, so its decision goes
+            // straight to the log, after the already-flushed request.
+            const cancelled = () => {
+              appendEvents(profile, [decision('cancelled')], context.sessionId && context.sessionId !== 'default' ? { ...logOptions, sessionId: context.sessionId } : logOptions);
+              return 'cancelled';
+            };
+            writer.append({ type: 'permission/request', seq: ++active.seq, turn: active.turnNo, permissionId, title: request.title, options: request.options, locations: request.locations, timestamp: Date.now() });
+            writer.flush()
+              .then(async () => {
+                if (active.cancelled) return resolve(cancelled());
+                // Recheck immediately before dispatch: a mode lowered while
+                // the request was being journaled sends it to a person.
+                if (decide() !== autoOption) return ask(true);
+                writer.append(decision(autoOption));
+                await writer.flush();
+                resolve(active.cancelled ? cancelled() : autoOption);
+              })
+              .catch(reject);
           })
         });
         return r;
@@ -1009,10 +1099,18 @@ export async function respondManagerChatPermission(
   profile: string,
   sessionId: string | undefined,
   permissionId: string,
-  optionId: string
+  optionId: string,
+  responder: PermissionActor
 ): Promise<boolean> {
   const active = activeTurns.get(chatKey(profile, sessionId));
   if (!active || active.pendingPermission?.permissionId !== permissionId) return false;
+  // Only the owner may give an answer that outlives this request (an
+  // "always" grant, a backend mode switch); unknown options are refused.
+  const option = active.pendingPermission.options.find((candidate) => candidate.optionId === optionId);
+  if (optionId !== 'cancelled' && !option) return false;
+  if (option && responder.kind !== 'owner' && !oneTimeAnswer(option.kind)) {
+    throw new Error('Only the owner can give a permission that lasts beyond this request.');
+  }
   const logOpts = sessionId && sessionId !== 'default' ? { ...logOptions, sessionId } : logOptions;
   appendEvents(profile, [{
     type: 'permission/decision',
@@ -1036,7 +1134,8 @@ export function enqueueManagerWake(profile: string, backend: string, message: st
   resolveAdapter(backend);
   const requestId = `wake-${randomUUID()}`;
   void managerWakes.enqueue(JSON.stringify([profile, backend]), retryCount =>
-    sendManagerChatMessage(profile, message, requestId, undefined, backend, undefined, { wakeRetry: retryCount > 0 })
+    // A wake is the server's own configured work, not a remote request.
+    sendManagerChatMessage(profile, message, requestId, undefined, backend, undefined, { wakeRetry: retryCount > 0, initiator: { kind: 'owner' } })
       .finally(() => updatedPublisher?.({ type: 'manager.chat.updated', requestId, profile })));
 }
 
@@ -1172,6 +1271,9 @@ export function sendManagerChatMessage(
     let resolveCancel!: () => void;
     const active: ActiveTurn = {
       requestId: requestId ?? '',
+      profile,
+      sessionId,
+      initiator: hooks.initiator ?? { kind: 'device', id: 'unattributed' },
       backend: sessionContext.backend,
       turnNo,
       seq: existing.reduce((highest, event) => Math.max(highest, event.seq), 0),
@@ -1257,18 +1359,20 @@ export function sendManagerChatMessage(
       }
       active.chunkWriter = createEventWriter(profile, sessionOpts);
       // Slice 3: permission requests log + push before blocking the backend.
-      active.permissionSink = async ({ permissionId, request }) => {
-        active.chunkWriter?.append({
-          type: 'permission/request',
-          seq: ++active.seq,
-          turn: turnNo,
-          permissionId,
-          title: request.title,
-          options: request.options,
-          locations: request.locations,
-          timestamp: Date.now()
-        });
-        await active.chunkWriter?.flush();
+      active.permissionSink = async ({ permissionId, journaled, request }) => {
+        if (!journaled) {
+          active.chunkWriter?.append({
+            type: 'permission/request',
+            seq: ++active.seq,
+            turn: turnNo,
+            permissionId,
+            title: request.title,
+            options: request.options,
+            locations: request.locations,
+            timestamp: Date.now()
+          });
+          await active.chunkWriter?.flush();
+        }
         // Reconnect reads the journal; publish only after its request is
         // readable, and never revive a request cancelled during the write.
         if (active.pendingPermission?.permissionId !== permissionId) return;

@@ -20,3 +20,14 @@ test('the composer mode picker names backend limits and the project ceiling', as
   await expect(control).toHaveAccessibleDescription(/Agy cannot ask per tool/);
   await expect(control.locator('option[value="full-access"]')).toHaveAttribute('disabled', '');
 });
+
+test('a Codex chat labels every mode below full access as sandboxed, not asked', async ({ mount, page }) => {
+  await page.route('**/api/manager-chat/settings', (route) => route.fulfill({
+    json: { defaultBackend: 'codex', profileOverrides: {}, availableBackends: [], helperRoutes: [], permissionMode: 'supervised', projectPermissions: {} }
+  }));
+  const component = await mount(<PermissionModePicker profile="gah" session={{ ...session, backend: 'codex' }} remote={false} onChanged={() => undefined} />);
+  const control = component.getByRole('combobox', { name: 'Permission mode' });
+  await expect(control).toHaveAccessibleDescription(/Codex edits files and runs sandboxed commands inside the worktree without asking/);
+  await expect(control.locator('option[value="supervised"]')).toHaveText(/Codex: sandboxed, not asked/);
+  await expect(control.locator('option[value="full-access"]')).not.toHaveText(/Codex/);
+});

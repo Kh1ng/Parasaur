@@ -47,7 +47,7 @@ test('auto-accept edits runs in-worktree reads and edits and asks for commands',
 }));
 
 test('auto runs allow-listed commands inside the worktree', () => withWorktree((worktree) => {
-  for (const command of ['ls src/', 'cat src/main.ts', 'git status', 'git diff', 'git log --oneline', 'rg needle src', ['bash', '-lc', 'git status'], ['grep', '-n', 'x', 'src/main.ts']]) {
+  for (const command of ['ls src/', 'cat src/main.ts', 'git status', 'git log --oneline', 'rg needle src', ['bash', '-lc', 'git status'], ['grep', '-n', 'x', 'src/main.ts']]) {
     assert.equal(autoApprovedOption('auto', ask({ kind: 'execute', rawInput: { command } }), worktree), 'allow-once', String(command));
   }
 }));
@@ -139,14 +139,13 @@ test('a chat mode resolves chat > project > global, capped by the project ceilin
 test('only the owner raises a chat mode; anyone lowers; nobody passes the ceiling', () => {
   assert.equal(authorizeModeChange('owner', 'supervised', 'full-access', 'full-access'), 'ok');
   assert.equal(authorizeModeChange('device', 'supervised', 'auto-edits', 'full-access'), 'owner_required');
-  assert.equal(authorizeModeChange('other', 'auto', 'full-access', 'full-access'), 'owner_required');
+  assert.equal(authorizeModeChange('device', 'auto', 'full-access', 'full-access'), 'owner_required');
   assert.equal(authorizeModeChange('device', 'full-access', 'supervised', 'full-access'), 'ok');
-  assert.equal(authorizeModeChange('device', 'auto', 'auto', 'full-access'), 'ok');
   assert.equal(authorizeModeChange('owner', 'supervised', 'full-access', 'auto'), 'above_ceiling');
   assert.equal(authorizeModeChange('device', 'full-access', 'auto', 'auto-edits'), 'above_ceiling');
 });
 
-test('stored ask/bypass migrate to supervised/full-access and anything else reads as supervised', () => {
+test('stored ask/bypass migrate to supervised/auto and anything else reads as supervised', () => {
   const dir = mkdtempSync(join(tmpdir(), 'gah-permission-mode-'));
   const previous = process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH;
   process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH = join(dir, 'settings.json');
@@ -159,9 +158,10 @@ test('stored ask/bypass migrate to supervised/full-access and anything else read
     writeFileSync(process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH, JSON.stringify({ permissionMode: 'ask' }));
     assert.equal(readSettings().permissionMode, 'supervised');
     writeFileSync(process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH, JSON.stringify({ permissionMode: 'bypass' }));
-    assert.equal(readSettings().permissionMode, 'full-access');
+    assert.equal(readSettings().permissionMode, 'auto');
+    assert.equal(readSettings().legacyBypassNotice, true, 'the owner is told once that bypass is now Auto');
     writeFileSync(process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH, JSON.stringify({ permissionMode: 'auto', projectPermissions: { gah: { default: 'bypass', ceiling: 'future-mode' } } }));
-    assert.deepEqual(readSettings().projectPermissions, { gah: { default: 'full-access', ceiling: 'supervised' } }, 'an unknown ceiling fails closed');
+    assert.deepEqual(readSettings().projectPermissions, { gah: { default: 'auto', ceiling: 'supervised' } }, 'an unknown ceiling fails closed');
     assert.equal(parsePermissionMode('auto-edits'), 'auto-edits');
     assert.equal(parsePermissionMode('Auto'), null);
   } finally {
@@ -169,4 +169,64 @@ test('stored ask/bypass migrate to supervised/full-access and anything else read
     else process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH = previous;
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// PR #1759 review: routes by which Auto ran programs or reached outside the
+// worktree through its own allow-list. One case per route.
+test('auto refuses each reviewed route to running programs or reading outside', () => withWorktree((worktree) => {
+  const routes: [string, Partial<PermissionAsk>][] = [
+    ['git grep -O runs a pager program', { kind: 'execute', rawInput: { command: 'git grep -Osh MARK' } }],
+    ['git grep --open-files-in-pager', { kind: 'execute', rawInput: { command: 'git grep --open-files-in-pager=sh MARK' } }],
+    ['git add runs clean filters and writes the external git dir', { kind: 'execute', rawInput: { command: 'git add a.sh' } }],
+    ['git diff --ext-diff by unique prefix', { kind: 'execute', rawInput: { command: 'git diff --ext-d' } }],
+    ['git diff runs external diff and textconv drivers', { kind: 'execute', rawInput: { command: 'git diff' } }],
+    ['git show runs diff drivers', { kind: 'execute', rawInput: { command: 'git show HEAD' } }],
+    ['git log -p runs diff drivers', { kind: 'execute', rawInput: { command: 'git log -p' } }],
+    ['git pathspec magic', { kind: 'execute', rawInput: { command: 'git ls-files :(top)x' } }],
+    ['rg --hostname-bin runs a program', { kind: 'execute', rawInput: { command: 'rg --hostname-bin=./x needle' } }],
+    ['rg -z runs decompressors', { kind: 'execute', rawInput: { command: 'rg -z needle' } }],
+    ['grep -f with an attached outside path', { kind: 'execute', rawInput: { command: 'grep -f/etc/passwd -r .' } }],
+    ['rg -f with an attached outside path', { kind: 'execute', rawInput: { command: 'rg -f/etc/passwd x' } }],
+    ['tail -f never ends', { kind: 'execute', rawInput: { command: 'tail -f src/main.ts' } }],
+    ['an unknown long flag', { kind: 'execute', rawInput: { command: 'ls --some-new-flag' } }],
+    ['an oversized argument', { kind: 'execute', rawInput: { command: `cat ${'a'.repeat(5000)}` } }],
+    ['an edit to the worktree .git file', { kind: 'edit', locations: [join(worktree, '.git')] }],
+    ['an edit under .git, any case', { kind: 'edit', locations: [join(worktree, '.GIT', 'config')] }],
+    ['a read of .git/config by command', { kind: 'execute', rawInput: { command: 'cat .git/config' } }],
+    ['Claude project settings', { kind: 'edit', locations: [join(worktree, '.claude', 'settings.json')] }],
+    ['Codex project config', { kind: 'edit', locations: [join(worktree, '.codex', 'config.toml')] }],
+    ['Vibe project config', { kind: 'edit', locations: [join(worktree, '.vibe', 'config.toml')] }],
+    ['AGY project settings', { kind: 'edit', locations: [join(worktree, '.agents', 'settings.json')] }],
+    ['MCP server config', { kind: 'edit', locations: [join(worktree, '.mcp.json')] }],
+    ['a path field into .git', { kind: 'edit', locations: ['src/main.ts'], rawInput: { file_path: '.git/hooks/pre-commit' } }],
+    ['a delete inside the worktree', { kind: 'delete', locations: [join(worktree, 'src/main.ts')] }],
+    ['a move inside the worktree', { kind: 'move', locations: [join(worktree, 'src/main.ts')] }]
+  ];
+  for (const [route, fields] of routes) {
+    for (const mode of ['auto-edits', 'auto'] as const) assert.equal(autoApprovedOption(mode, ask(fields), worktree), null, `${mode}: ${route}`);
+  }
+}));
+
+test('auto keeps the plain read-only forms on its allow-list', () => withWorktree((worktree) => {
+  for (const command of ['ls -la src', 'cat -n src/main.ts', 'head -n 5 src/main.ts', 'head -n5 src/main.ts', 'tail -n 20 src/main.ts', 'wc -l src/main.ts',
+    'grep -rn needle src', 'rg -n needle src', 'git status --short', 'git log --oneline -n 5', 'git ls-files', 'git rev-parse --show-toplevel', 'diff -u src/main.ts src/main.ts']) {
+    assert.equal(autoApprovedOption('auto', ask({ kind: 'execute', rawInput: { command } }), worktree), 'allow-once', command);
+  }
+}));
+
+test('every mode below full access asks on Windows, where the path walker is POSIX only', () => withWorktree((worktree) => {
+  const edit = ask({ kind: 'edit', locations: [join(worktree, 'src/main.ts')] });
+  assert.equal(autoApprovedOption('auto', edit, worktree, 'win32'), null);
+  assert.equal(autoApprovedOption('auto-edits', edit, worktree, 'win32'), null);
+  assert.equal(autoApprovedOption('full-access', edit, worktree, 'win32'), 'allow-once');
+}));
+
+test('non-owners may only set a strictly lower mode', () => {
+  assert.equal(authorizeModeChange('device', 'full-access', 'full-access', 'full-access'), 'owner_required', 'pinning an inherited mode is not lowering');
+  assert.equal(authorizeModeChange('device', 'auto', 'auto-edits', 'full-access'), 'ok');
+  assert.equal(authorizeModeChange('owner', 'auto', 'auto', 'full-access'), 'ok');
+});
+
+test('stored bypass migrates to auto, never to full access', () => {
+  assert.equal(parsePermissionMode('bypass'), 'auto');
 });

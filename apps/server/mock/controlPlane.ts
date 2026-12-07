@@ -656,6 +656,7 @@ function createState(scenario: MockScenarioName, reset: number, previewOrigin?: 
       helperRoutes: [],
       permissionMode: 'supervised',
       projectPermissions: {},
+      policyRevision: 0,
       availableBackends: BACKENDS
     } satisfies ManagerChatSettingsSummary,
     profiles: structuredClone(MOCK_PROFILES),
@@ -2115,7 +2116,11 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
       ...(overrides && typeof overrides === 'object' ? { profileOverrides: overrides as Record<string, string> } : {}),
       ...(Array.isArray(helperRoutes) ? { helperRoutes } : {}),
       ...((PERMISSION_MODES as readonly unknown[]).includes(req.body?.permissionMode) ? { permissionMode: req.body.permissionMode } : {}),
-      ...(req.body?.projectPermissions && typeof req.body.projectPermissions === 'object' ? { projectPermissions: req.body.projectPermissions } : {})
+      ...(req.body?.projectPermission && typeof req.body.projectPermission === 'object' ? { projectPermissions: {
+        ...state.settings.projectPermissions,
+        [req.body.projectPermission.profile]: { ...state.settings.projectPermissions?.[req.body.projectPermission.profile], [req.body.projectPermission.field]: req.body.projectPermission.mode ?? undefined }
+      } } : {}),
+      policyRevision: (state.settings.policyRevision ?? 0) + (req.body?.permissionMode !== undefined || req.body?.projectPermission !== undefined ? 1 : 0)
     } satisfies ManagerChatSettingsSummary;
     res.json({ success: true });
   });

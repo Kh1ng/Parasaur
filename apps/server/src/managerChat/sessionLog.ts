@@ -430,7 +430,7 @@ export function foldSession(
       case 'permission/mode':
         turns.push({
           role: 'system',
-          text: `[permission mode] ${PERMISSION_MODE_LABELS[e.effective]}${e.mode === null ? ' (inherited)' : ''}, set by ${e.actor === 'owner' ? 'the owner' : 'a paired device'}`,
+          text: `[permission mode] ${PERMISSION_MODE_LABELS[e.effective]}${e.mode === null ? ' (inherited)' : ''}, ${e.source === 'settings' ? 'after a settings change by' : 'set by'} ${e.actor === 'owner' ? 'the owner' : `device ${e.deviceId ?? 'unknown'}`}${e.nativeUntilNextTurn ? `. ${e.nativeUntilNextTurn} keeps the permissions it started this turn with until the turn ends; the new mode applies from the next turn` : ''}`,
           timestamp: e.timestamp
         });
         break;

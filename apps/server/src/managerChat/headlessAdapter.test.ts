@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execPath } from 'node:process';
@@ -1577,5 +1577,32 @@ test('the Vibe spec scopes model serialization to its installation home (#1510 r
     assert.equal(vibeBackendSpec({ instance: 'vibe-work', stateRoot: '/state/root' }).modelSelectionScope?.(), join('/state/root', '.vibe'));
   } finally {
     if (saved.VIBE_HOME === undefined) delete process.env.VIBE_HOME; else process.env.VIBE_HOME = saved.VIBE_HOME;
+  }
+});
+
+// PR #1759 review: the read runs after the human answers, so a symlink
+// swapped after the path check must not lead it outside the worktree.
+test('a server-executed read checks containment again when it runs', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gah-headless-vibe-swap-'));
+  const workdir = mkdtempSync(join(tmpdir(), 'gah-headless-vibe-swap-wt-'));
+  const outside = mkdtempSync(join(tmpdir(), 'gah-headless-vibe-swap-out-'));
+  try {
+    writeFileSync(join(workdir, 'inside.md'), 'inside');
+    writeFileSync(join(outside, 'secret.md'), 'OUTSIDE-SECRET');
+    symlinkSync(join(workdir, 'inside.md'), join(workdir, 'target.md'));
+    const interpreter = fakeVibeInterpreter(dir, 'OUTSIDE-SECRET');
+    const backend = createHeadlessBackend(vibeBackendSpec({ resolveInterpreter: () => interpreter }));
+    const toolResults: string[] = [];
+    await assert.rejects(backend.runTurn({ key: 'p#vibe-swap', profile: 'p' }, {
+      prompt: 'review target.md', history: [], onChunk: () => {}, onToolResult: (_name, text) => toolResults.push(text), cwd: workdir,
+      requestPermission: async () => {
+        unlinkSync(join(workdir, 'target.md'));
+        symlinkSync(join(outside, 'secret.md'), join(workdir, 'target.md'));
+        return 'allow-once';
+      }
+    }), /outside this conversation's working directory/);
+    assert.deepEqual(toolResults, []);
+  } finally {
+    for (const path of [dir, workdir, outside]) rmSync(path, { recursive: true, force: true });
   }
 });

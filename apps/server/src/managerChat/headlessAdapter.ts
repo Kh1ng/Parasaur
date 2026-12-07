@@ -26,7 +26,7 @@
  */
 
 import { spawn, execFile as execFileCallback, execFileSync } from 'node:child_process';
-import { readFileSync, realpathSync } from 'node:fs';
+import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { ChatTranscriptTurn, ChatUsage, ManagerChatPermissionMode } from '@git-agent-harness/contracts';
@@ -866,12 +866,29 @@ function planHeadlessTool(displayName: string, name: string, args: Record<string
     kind: 'read',
     locations: [resolved],
     run: async () => {
+      // The human answered after the check above, so a symlink may have
+      // moved since. Check the physical path again, open it without
+      // following a final symlink, and confirm the opened file is still that
+      // path. ponytail: a directory swapped back and forth between these
+      // calls is not covered; reading through a directory fd would be.
+      const outside = new Error(`${displayName} requested to read "${requested}", which resolves outside this conversation's working directory (${cwd}).`);
       let content: Buffer;
+      let fd: number | undefined;
       try {
-        content = readFileSync(resolved);
+        const real = realpathSync(resolved);
+        if (!isInsideWorkingDirectory(real, cwd)) throw outside;
+        fd = openSync(real, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+        const opened = fstatSync(fd);
+        const current = statSync(real);
+        if (opened.dev !== current.dev || opened.ino !== current.ino || !isInsideWorkingDirectory(real, cwd)) throw outside;
+        content = Buffer.alloc(Math.min(opened.size, MAX_TOOL_OUTPUT_BYTES + 1));
+        content = content.subarray(0, readSync(fd, content, 0, content.length, 0));
       } catch (error) {
+        if (error === outside) throw error;
         const detail = error instanceof Error ? error.message : String(error);
         throw new Error(`${displayName} requested to read "${resolved}" but the read failed: ${detail}`);
+      } finally {
+        if (fd !== undefined) closeSync(fd);
       }
       return content.length > MAX_TOOL_OUTPUT_BYTES
         ? `${content.subarray(0, MAX_TOOL_OUTPUT_BYTES).toString('utf8')}\n[GAH truncated the read at ${MAX_TOOL_OUTPUT_BYTES} bytes]`

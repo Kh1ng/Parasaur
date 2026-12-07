@@ -1841,7 +1841,20 @@ export interface ManagerChatSettingsSummary {
   permissionMode: ManagerChatPermissionMode;
   /** Per-project default and ceiling, keyed by profile. Absent = none. */
   projectPermissions?: Record<string, ProjectPermissionPolicy>;
+  /** Echo it with a policy change; a stale value is refused (409). */
+  policyRevision?: number;
+  /** The stored policy could not be read: every chat asks for each action
+   * until the owner saves a policy change. */
+  policyUnavailable?: boolean;
+  /** The stored mode was the old 'bypass' setting, now Auto. */
+  legacyBypassNotice?: boolean;
 }
+
+/** One-time notice for owners whose stored setting was the old bypass. */
+export const LEGACY_BYPASS_NOTICE = 'Your saved setting "Skip prompts for ordinary actions in the chat\'s worktree" is now the Auto mode. Auto still asks before pushes, network commands, sudo, anything outside the chat\'s worktree, tools Parasaur cannot classify, and chats without their own worktree, and it now also asks before build, test, and git commands other than status, log, ls-files, and rev-parse. To never be asked, choose Full access here.';
+
+/** Codex cannot ask before each edit or command below Full access. */
+export const CODEX_MODE_NOTE = 'Codex edits files and runs sandboxed commands inside the worktree without asking. It asks only to leave the worktree sandbox or use the network.';
 
 /** Manager Chat permission modes, strictest first. Server enforced per tool
  * request for chats served on this machine:
@@ -1885,7 +1898,7 @@ export function effectivePermissionMode(
  * The server always falls back to the stricter behaviour. Null = honoured. */
 export function permissionModeLimitation(backend: string, mode: ManagerChatPermissionMode): string | null {
   if (mode === 'full-access') return null;
-  if (backend === 'codex') return 'Codex cannot ask before each edit or command. It runs them sandboxed to the worktree without network access and asks only to go beyond that.';
+  if (backend === 'codex') return CODEX_MODE_NOTE;
   if (backend === 'agy') return 'Agy cannot ask per tool, so its tools are denied in every mode except Full access.';
   if (backend === 'vibe') return 'Vibe cannot ask per tool in Parasaur, so tools that need approval are denied in every mode except Full access.';
   return null;
@@ -1993,10 +2006,14 @@ export interface ManagerChatSettingsUpdate {
   defaultBackend?: string;
   profileOverrides?: Record<string, string>;
   helperRoutes?: HelperRoutePreference[];
-  /** Legacy 'ask'/'bypass' are accepted and stored as supervised/full-access. */
+  /** Legacy 'ask'/'bypass' are accepted and stored as supervised/auto.
+   * Requires policyRevision. */
   permissionMode?: ManagerChatPermissionMode | 'ask' | 'bypass';
-  /** Replaces every project's policy. */
-  projectPermissions?: Record<string, ProjectPermissionPolicy>;
+  /** Sets or clears (mode: null) one field of one project's policy.
+   * Requires policyRevision. */
+  projectPermission?: { profile: string; field: 'default' | 'ceiling'; mode: ManagerChatPermissionMode | null };
+  policyRevision?: number;
+  dismissLegacyBypassNotice?: true;
 }
 
 /** A real slash command from the active backend's own command registry

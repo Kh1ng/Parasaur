@@ -12,6 +12,7 @@ import {
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import type { PermissionPublish } from './ManagerChatManager.js';
 import { respondManagerChatPermission, sendManagerChatMessage } from './ManagerChatManager.js';
+import type { PermissionActor } from './permissionPolicy.js';
 import { stateBase } from './chatSessions.js';
 import { redactTextSecrets } from './redactText.js';
 
@@ -98,11 +99,19 @@ export interface TelegramTransport {
   loadTextDocument(document: Required<Pick<TelegramDocument, 'file_id' | 'file_name' | 'file_size' | 'mime_type'>>): Promise<string>;
 }
 
+/** A Telegram owner-role operator acts as the owner; a chat-role operator
+ * does not. */
+function operatorActor(operator: BridgeOperator): PermissionActor {
+  return operator.role === 'owner' ? { kind: 'owner' } : { kind: 'device', id: `telegram:${operator.id}` };
+}
+
 type SendTurn = (input: {
   profile: string;
   text: string;
   requestId: string;
   onPermission: PermissionPublish;
+  /** The operator's authority, applied before any auto-approval. */
+  initiator: PermissionActor;
 }) => Promise<string>;
 
 export interface MessagingBridgeOptions {
@@ -206,8 +215,8 @@ export class MessagingBridge {
       throw new Error('PARASAUR_TELEGRAM_WEBHOOK_SECRET must contain 1–256 letters, digits, underscores, or hyphens.');
     }
     this.respondPermission = options.respondPermission ?? respondManagerChatPermission;
-    this.sendTurn = options.sendTurn ?? (async ({ profile, text, requestId, onPermission }) =>
-      (await sendManagerChatMessage(profile, text, requestId, undefined, undefined, undefined, { onPermission })).turn.text);
+    this.sendTurn = options.sendTurn ?? (async ({ profile, text, requestId, onPermission, initiator }) =>
+      (await sendManagerChatMessage(profile, text, requestId, undefined, undefined, undefined, { onPermission, initiator })).turn.text);
   }
 
   telegramAuthenticated(value: string | undefined): boolean {
@@ -292,7 +301,8 @@ export class MessagingBridge {
         profile,
         text: `[MessagingEvent ${eventId}; authenticated role=${operator.role}. Free text is not approval. Require a typed one-time permission before any mutation.]\n${prompt}`,
         requestId,
-        onPermission: (event) => this.publishPermission(operator, event)
+        onPermission: (event) => this.publishPermission(operator, event),
+        initiator: operatorActor(operator)
       })).slice(0, MAX_TEXT);
       await this.finishReceipt(claimed.receipt, reply || 'Manager turn completed without a text reply.');
       return { duplicate: false, eventId };
@@ -391,7 +401,7 @@ export class MessagingBridge {
   private async publishPermission(operator: BridgeOperator, event: Parameters<PermissionPublish>[0]): Promise<void> {
     const reject = event.options.find((option) => option.kind === 'reject_once');
     if (operator.role !== 'owner') {
-      await this.respondPermission(event.profile, event.sessionId, event.permissionId, reject?.optionId ?? 'cancelled');
+      await this.respondPermission(event.profile, event.sessionId, event.permissionId, reject?.optionId ?? 'cancelled', operatorActor(operator));
       await this.transport.send(operator.chatId, 'A manager action was denied. Remote approvals require an owner-paired identity.');
       return;
     }
@@ -429,7 +439,7 @@ export class MessagingBridge {
       throw new Error('Action expired or is outside this operator scope.');
     }
     renameSync(path, `${path}.used`);
-    const answered = await this.respondPermission(action.profile, action.sessionId, action.permissionId, action.optionId);
+    const answered = await this.respondPermission(action.profile, action.sessionId, action.permissionId, action.optionId, operatorActor(operator));
     if (!answered) throw new Error('The manager action is no longer pending.');
     this.audit('action.answered', operator.id, null, { profile: action.profile, permissionId: digest(action.permissionId), optionKind: action.optionKind });
     return 'Manager action recorded.';

@@ -391,3 +391,32 @@ test('createSession stores the pinned model; updateSession switches backend/mode
   assert.equal(storage.worktreeBytes, null);
   assert.equal(storage.projectedReclaimBytes, null);
 }));
+
+// PR #1759 review: only updateSession's permissionMode patch writes a chat's
+// mode. A stale snapshot (turn preparation, restore, archive) or a worker's
+// session summary must not overwrite or set it.
+test('a chat permission mode is written only by its own update', () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'gah-chat-mode-store-'));
+  const opts = { stateDir };
+  try {
+    const base = {
+      profile: 'p', worktreePath: null, branch: 'b', backend: 'codex', model: null, reasoningEffort: null, title: null,
+      createdAt: 1, lastActiveAt: 1, archivedAt: null, outcome: 'live' as const, settledAt: null, settledReason: null
+    };
+    storeSession({ ...base, id: 'worker', permissionMode: 'full-access' }, opts);
+    assert.equal(getSession('p', 'worker', opts)?.permissionMode, undefined, 'a worker summary cannot set the mode');
+
+    storeSession({ ...base, id: 'chat' }, opts);
+    updateSession('p', 'chat', { permissionMode: 'full-access' }, opts);
+    const stale = getSession('p', 'chat', opts)!;
+    updateSession('p', 'chat', { permissionMode: 'supervised' }, opts);
+    storeSession({ ...stale, title: 'renamed' }, opts);
+    const stored = getSession('p', 'chat', opts)!;
+    assert.equal(stored.title, 'renamed');
+    assert.equal(stored.permissionMode, 'supervised', 'a stale snapshot cannot undo a lowering');
+    updateSession('p', 'chat', { title: 'again' }, opts);
+    assert.equal(getSession('p', 'chat', opts)?.permissionMode, 'supervised');
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});

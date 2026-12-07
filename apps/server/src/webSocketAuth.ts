@@ -4,6 +4,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { coordinatorTokenMatches, isLocalAddress, isTrustedLocalRequest, sameOriginRequest } from './authMiddleware.js';
 import { deviceCookie, type DeviceAccess } from './deviceAccess.js';
 import { GITLAB_IDENTITY_HEADER, type GitLabIdentity, type GitLabSession } from './integrations/gitlab/identity.js';
+import type { PermissionActor } from './managerChat/permissionPolicy.js';
 
 const compatibilityClients = new WeakSet<WebSocket>();
 const compatibilityWarnings = new WeakSet<WebSocket>();
@@ -13,6 +14,15 @@ const gitLabClients = new WeakMap<WebSocket, GitLabSession>();
 /** Verified attribution for enterprise chat/dispatch consumers; never headers. */
 export function webSocketGitLabPrincipal(ws: WebSocket): GitLabSession | undefined {
   return webSocketAccessValid(ws) ? gitLabClients.get(ws) : undefined;
+}
+
+/** The authority of a socket's messages: a paired device, a GitLab
+ * identity, or a trusted-LAN compatibility browser is not the owner. */
+export function webSocketPrincipal(ws: WebSocket): PermissionActor {
+  const device = deviceClients.get(ws);
+  if (device) return { kind: 'device', id: device.id };
+  if (compatibilityClients.has(ws)) return { kind: 'device', id: 'trusted-lan' };
+  return { kind: 'owner' };
 }
 
 /** Approval alerts follow the same live delegation as HTTP review actions. */

@@ -10,7 +10,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { preserveCorruptFile, writeFileAtomic } from '../atomicFile.js';
 import { DEFAULT_BACKEND_ID } from './registry.js';
-import type { HelperRoutePreference, ChatSessionSummary, ManagerChatPermissionMode, ProjectPermissionPolicy } from '@git-agent-harness/contracts';
+import { effectivePermissionMode, type HelperRoutePreference, type ChatSessionSummary, type ManagerChatPermissionMode, type ProjectPermissionPolicy } from '@git-agent-harness/contracts';
 import { parsePermissionMode } from './permissionPolicy.js';
 
 export interface ManagerChatSettings {
@@ -26,51 +26,44 @@ export interface ManagerChatSettings {
   reasoningEffortOverrides: Record<string, string>;
   helperRoutes: HelperRoutePreference[];
   /** Global default chat mode. Legacy 'ask'/'bypass' (issue #1382) read as
-   * supervised/full-access; anything unrecognized reads as supervised. */
+   * supervised/auto; anything unrecognized reads as supervised. */
   permissionMode: ManagerChatPermissionMode;
-  /** Per-project default and ceiling. An unrecognized ceiling reads as
-   * supervised, never as no ceiling. */
+  /** Per-project default and ceiling. A malformed entry reads as a
+   * supervised ceiling, never as no ceiling. */
   projectPermissions: Record<string, ProjectPermissionPolicy>;
+  /** Set when the stored policy could not be read: every chat then runs
+   * supervised until the owner saves a policy change. Persisted, so moving
+   * a corrupt file aside does not quietly restore stored chat modes. */
+  policyUnavailable?: boolean;
+  /** The stored mode was the old 'bypass', now read as Auto. Cleared when
+   * the owner dismisses the notice or saves a mode. */
+  legacyBypassNotice?: boolean;
+  /** Increments on every policy change; writes must name the revision they
+   * read, so a stale Settings tab cannot undo a newer change. */
+  policyRevision: number;
+  /** Who changed the policy, from what, to what. Written atomically with
+   * the change; the newest POLICY_AUDIT_LIMIT records are kept. */
+  policyAudit: PolicyAuditRecord[];
   quotaRoutes?: Record<string, { backend: string; backendInstance: string | null; model: string | null; original: NonNullable<ChatSessionSummary['quotaHandoff']> }>;
 }
 
-/** A malformed policy must not silently drop a ceiling: treat the whole
- * file as corrupt, like unparseable JSON. */
-function invalid(field: string): never {
-  throw new SyntaxError(`${field} is malformed`);
+export interface PolicyAuditRecord {
+  at: string;
+  actor: 'owner' | 'device';
+  deviceId?: string;
+  /** 'permissionMode', or `project:<profile>:default|ceiling`. */
+  field: string;
+  from: ManagerChatPermissionMode | null;
+  to: ManagerChatPermissionMode | null;
 }
+
+export const POLICY_AUDIT_LIMIT = 200;
 
 function settingsPath(): string {
   return process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH || resolve(process.cwd(), 'config/manager-chat-settings.json');
 }
 
-export function readSettings(): ManagerChatSettings {
-  const path = settingsPath();
-  if (existsSync(path)) {
-    try {
-      const data = JSON.parse(readFileSync(path, 'utf8'));
-      return {
-        defaultBackend: typeof data.defaultBackend === 'string' ? data.defaultBackend : DEFAULT_BACKEND_ID,
-        profileOverrides: typeof data.profileOverrides === 'object' && data.profileOverrides ? data.profileOverrides : {},
-        modelOverrides: typeof data.modelOverrides === 'object' && data.modelOverrides ? data.modelOverrides : {},
-        reasoningEffortOverrides:
-          typeof data.reasoningEffortOverrides === 'object' && data.reasoningEffortOverrides
-            ? data.reasoningEffortOverrides
-            : {},
-        quotaRoutes: data.quotaRoutes ?? {},
-        helperRoutes: Array.isArray(data.helperRoutes) ? data.helperRoutes.filter(validHelperRoute) : [],
-        permissionMode: parsePermissionMode(data.permissionMode) ?? 'supervised',
-        projectPermissions: data.projectPermissions === undefined ? {} : parseProjectPermissions(data.projectPermissions) ?? invalid('projectPermissions')
-      };
-    } catch (error) {
-      // Every default below is the conservative choice (permissionMode 'supervised'),
-      // so an unreadable file falls back to them rather than blocking manager
-      // chat. Corrupt contents are moved aside once so the operator can
-      // recover the lost preferences; a failed read leaves the file alone.
-      const preserved = (error as NodeJS.ErrnoException).code ? null : preserveCorruptFile(path);
-      console.error(`error: manager chat settings ${path} are unreadable; using defaults${preserved ? ` and moved the file to ${preserved}` : ''}.`);
-    }
-  }
+function defaults(): ManagerChatSettings {
   return {
     defaultBackend: DEFAULT_BACKEND_ID,
     profileOverrides: {},
@@ -78,22 +71,84 @@ export function readSettings(): ManagerChatSettings {
     reasoningEffortOverrides: {},
     helperRoutes: [],
     permissionMode: 'supervised',
-    projectPermissions: {}
+    projectPermissions: {},
+    policyRevision: 0,
+    policyAudit: []
   };
 }
 
-/** Validates stored or requested project policies. Null when `value` is not
- * an object of profile -> policy; a present but unknown mode fails closed
- * to supervised. */
+export function readSettings(): ManagerChatSettings {
+  const path = settingsPath();
+  if (!existsSync(path)) return defaults();
+  try {
+    const data = JSON.parse(readFileSync(path, 'utf8'));
+    const projectPermissions = data.projectPermissions === undefined ? {} : parseProjectPermissions(data.projectPermissions);
+    return {
+      defaultBackend: typeof data.defaultBackend === 'string' ? data.defaultBackend : DEFAULT_BACKEND_ID,
+      profileOverrides: typeof data.profileOverrides === 'object' && data.profileOverrides ? data.profileOverrides : {},
+      modelOverrides: typeof data.modelOverrides === 'object' && data.modelOverrides ? data.modelOverrides : {},
+      reasoningEffortOverrides:
+        typeof data.reasoningEffortOverrides === 'object' && data.reasoningEffortOverrides
+          ? data.reasoningEffortOverrides
+          : {},
+      quotaRoutes: data.quotaRoutes ?? {},
+      helperRoutes: Array.isArray(data.helperRoutes) ? data.helperRoutes.filter(validHelperRoute) : [],
+      permissionMode: parsePermissionMode(data.permissionMode) ?? 'supervised',
+      projectPermissions: projectPermissions ?? {},
+      ...(data.policyUnavailable === true || !projectPermissions ? { policyUnavailable: true } : {}),
+      ...(data.permissionMode === 'bypass' || data.legacyBypassNotice === true ? { legacyBypassNotice: true } : {}),
+      policyRevision: Number.isSafeInteger(data.policyRevision) && data.policyRevision >= 0 ? data.policyRevision : 0,
+      policyAudit: Array.isArray(data.policyAudit) ? data.policyAudit.slice(-POLICY_AUDIT_LIMIT) : []
+    };
+  } catch (error) {
+    // Every default is the conservative choice, so manager chat keeps
+    // working, and policyUnavailable holds every chat at supervised. Corrupt
+    // contents are moved aside once for recovery and replaced by defaults
+    // that keep the flag; a failed read leaves the file alone and fails
+    // closed again on the next read.
+    const unavailable = { ...defaults(), policyUnavailable: true };
+    const preserved = (error as NodeJS.ErrnoException).code ? null : preserveCorruptFile(path);
+    if (preserved) writeSettings(unavailable);
+    console.error(`error: manager chat settings ${path} are unreadable; every chat asks for each action until the owner saves the permission policy${preserved ? `; moved the file to ${preserved}` : ''}.`);
+    return unavailable;
+  }
+}
+
+/** One project's policy, ignoring inherited object keys ('constructor'). */
+export function projectPolicy(settings: ManagerChatSettings, profile: string): ProjectPermissionPolicy | undefined {
+  return Object.hasOwn(settings.projectPermissions, profile) ? settings.projectPermissions[profile] : undefined;
+}
+
+/** A chat's mode under these settings: supervised while the policy is
+ * unavailable, else chat > project default > global, capped by the ceiling. */
+export function chatModeFromSettings(settings: ManagerChatSettings, profile: string, chat: ManagerChatPermissionMode | null | undefined): ManagerChatPermissionMode {
+  return settings.policyUnavailable ? 'supervised' : effectivePermissionMode(chat, projectPolicy(settings, profile), settings.permissionMode);
+}
+
+/** A project key that is safe as an own property name. */
+export function validProjectKey(value: unknown): value is string {
+  return boundedText(value, 128) && value !== '__proto__' && value !== 'constructor' && value !== 'prototype';
+}
+
+/** Validates stored project policies. Null when `value` is not an object
+ * keyed by valid project names: the policy is then unavailable. A malformed
+ * entry, or an unknown mode in it, fails closed to a supervised ceiling. */
 export function parseProjectPermissions(value: unknown): Record<string, ProjectPermissionPolicy> | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const policies: Record<string, ProjectPermissionPolicy> = {};
   for (const [profile, raw] of Object.entries(value)) {
-    if (!boundedText(profile, 128) || !raw || typeof raw !== 'object') return null;
+    if (!validProjectKey(profile)) return null;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      policies[profile] = { ceiling: 'supervised' };
+      continue;
+    }
     const policy: ProjectPermissionPolicy = {};
     for (const key of ['default', 'ceiling'] as const) {
       const stored = (raw as Record<string, unknown>)[key];
-      if (stored !== undefined && stored !== null) policy[key] = parsePermissionMode(stored) ?? 'supervised';
+      if (stored === undefined || stored === null) continue;
+      const mode = parsePermissionMode(stored);
+      if (mode) policy[key] = mode;
+      else policy.ceiling = 'supervised';
     }
     policies[profile] = policy;
   }

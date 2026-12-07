@@ -197,6 +197,14 @@ export interface ChatPermissionModeChange {
   /** The mode in force after the change (defaults and ceiling applied). */
   effective: ManagerChatPermissionMode;
   actor: 'owner' | 'device';
+  /** The paired device or other non-owner principal, when not the owner. */
+  deviceId?: string;
+  /** 'settings' when an owner's change to a default or ceiling lowered a
+   * live turn; absent (chat) on older logs. */
+  source?: 'chat' | 'settings';
+  /** A backend whose own permissions stay as they were at turn start until
+   * this turn ends. */
+  nativeUntilNextTurn?: string;
   timestamp: number;
 }
 
@@ -380,6 +388,8 @@ export interface ChatSessionSummary {
   /** Explicit permission mode for this chat; null/absent inherits the
    * project default, then the global default. */
   permissionMode?: ManagerChatPermissionMode | null;
+  /** Who last set permissionMode, and what it was before. */
+  permissionModeChange?: { by: 'owner' | 'device'; deviceId?: string; from: ManagerChatPermissionMode | null; at: number };
   title: string | null;
   /** Present only while the automatic title remains unedited. */
   titleSuggestion?: { backend: string; backendInstance: string | null; effectiveModel: string; actualModel: string | null };

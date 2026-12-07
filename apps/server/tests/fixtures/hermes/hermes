@@ -170,6 +170,8 @@ class MockHermes {
         },
         options: [
           { optionId: 'allow-once', name: 'Allow', kind: 'allow_once' },
+          // "always": true also offers a persistent grant, as real bridges do.
+          ...(call.always ? [{ optionId: 'allow-always', name: 'Always allow', kind: 'allow_always' }] : []),
           { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' }
         ]
       });

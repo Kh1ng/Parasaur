@@ -94,12 +94,31 @@ function readIndex(profile: string, opts?: ChatSessionStoreOptions): ChatSession
     }));
 }
 
-function writeIndex(profile: string, sessions: ChatSessionSummary[], opts?: ChatSessionStoreOptions): void {
+/** Writes the index. A chat's permissionMode always comes from the index on
+ * disk, read here with no await before the write, except for the one session
+ * whose mode `modeFor` names: callers often write snapshots taken before
+ * awaited work, and a worker's summary must never set a mode. */
+function writeIndex(profile: string, sessions: ChatSessionSummary[], opts?: ChatSessionStoreOptions, modeFor?: string): void {
   const path = indexPath(profile, opts);
+  const stored = new Map(readIndex(profile, opts).map((session) => [session.id, session]));
+  const merged = sessions.map((session) => {
+    if (session.id === modeFor) return session;
+    const { permissionMode: _mode, permissionModeChange: _change, ...rest } = session;
+    const { permissionMode, permissionModeChange } = stored.get(session.id) ?? {};
+    return { ...rest, ...(permissionMode == null ? {} : { permissionMode }), ...(permissionModeChange ? { permissionModeChange } : {}) };
+  });
   mkdirSync(dirname(path), { recursive: true });
   const temporaryPath = `${path}.${process.pid}.tmp`;
-  writeFileSync(temporaryPath, `${JSON.stringify({ sessions }, null, 2)}\n`);
+  writeFileSync(temporaryPath, `${JSON.stringify({ sessions: merged }, null, 2)}\n`);
   renameSync(temporaryPath, path);
+  // Callers keep using their objects: give them the stored mode too.
+  merged.forEach((session, index) => {
+    if (session === sessions[index]) return;
+    const { permissionMode, permissionModeChange } = session;
+    delete sessions[index].permissionMode;
+    delete sessions[index].permissionModeChange;
+    Object.assign(sessions[index], permissionMode == null ? {} : { permissionMode }, permissionModeChange ? { permissionModeChange } : {});
+  });
 }
 
 /** Persist coordinator metadata without touching a worker's checkout paths. */
@@ -330,7 +349,7 @@ export function getSession(profile: string, sessionId: string, opts?: ChatSessio
 export function updateSession(
   profile: string,
   sessionId: string,
-  patch: { backend?: string; backendInstance?: string | null; model?: string | null; reasoningEffort?: string | null; title?: string; titleSuggestion?: ChatSessionSummary['titleSuggestion']; quotaHandoff?: ChatSessionSummary['quotaHandoff']; permissionMode?: ChatSessionSummary['permissionMode'] },
+  patch: { backend?: string; backendInstance?: string | null; model?: string | null; reasoningEffort?: string | null; title?: string; titleSuggestion?: ChatSessionSummary['titleSuggestion']; quotaHandoff?: ChatSessionSummary['quotaHandoff']; permissionMode?: ChatSessionSummary['permissionMode']; permissionModeChange?: ChatSessionSummary['permissionModeChange'] },
   opts?: ChatSessionStoreOptions
 ): ChatSessionSummary {
   const sessions = readIndex(profile, opts);
@@ -342,12 +361,16 @@ export function updateSession(
   if (patch.backendInstance !== undefined) session.backendInstance = patch.backendInstance;
   if (patch.model !== undefined) session.model = patch.model;
   if (patch.reasoningEffort !== undefined) session.reasoningEffort = patch.reasoningEffort;
-  if (patch.permissionMode !== undefined) session.permissionMode = patch.permissionMode;
+  if (patch.permissionMode !== undefined) {
+    if (patch.permissionMode === null) delete session.permissionMode;
+    else session.permissionMode = patch.permissionMode;
+    session.permissionModeChange = patch.permissionModeChange;
+  }
   if (patch.title !== undefined) {
     session.title = patch.title;
     session.titleSuggestion = patch.titleSuggestion;
   }
-  writeIndex(profile, sessions, opts);
+  writeIndex(profile, sessions, opts, patch.permissionMode !== undefined ? sessionId : undefined);
   return session;
 }
 
