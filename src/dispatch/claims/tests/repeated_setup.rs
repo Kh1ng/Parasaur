@@ -113,6 +113,7 @@ fn controls_are_ignored_reset_clears_and_existing_gate_wins() {
         "paid_route_approval_revoke",
         "review_hold",
         "review_hold_release",
+        "route_gate_release",
         "fix",
     ] {
         let mut control = e.clone();

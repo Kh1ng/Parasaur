@@ -151,6 +151,17 @@ fn effective_human_gate_for_scope<'a>(
                 }
                 continue;
             }
+            "route_gate_release" => {
+                if gate.as_ref().is_some_and(|gate: &EffectiveHumanGate| {
+                    matches!(
+                        gate.reason_code.as_deref(),
+                        Some("native_route_unavailable" | "native_handoff_unconfirmed")
+                    )
+                }) {
+                    gate = None;
+                }
+                continue;
+            }
             "claim"
             | "external_approval_request"
             | "external_approval_consume"

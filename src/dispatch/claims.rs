@@ -86,6 +86,7 @@ fn is_control_record(mode: &str) -> bool {
             | "external_approval_revoke"
             | "external_approval_expire"
             | "external_approval_deny"
+            | "route_gate_release"
             | "review_hold"
             | "review_hold_release"
     )

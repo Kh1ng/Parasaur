@@ -54,6 +54,11 @@ fn review_hold_and_release_keep_claim_active() {
 }
 
 #[test]
+fn route_gate_release_keeps_claim_and_does_not_count_as_an_attempt() {
+    assert_claim_after_records(&["route_gate_release"], true);
+}
+
+#[test]
 fn clear_attempts_resolves_claim() {
     assert_claim_after_records(&["clear_attempts"], false);
 }
@@ -69,6 +74,7 @@ fn control_record_modes_are_complete() {
         "external_approval_revoke",
         "external_approval_expire",
         "external_approval_deny",
+        "route_gate_release",
         "review_hold",
         "review_hold_release",
     ] {

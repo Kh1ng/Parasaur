@@ -652,6 +652,7 @@ fn blocked_review_keeps_other_work_eligible_without_reselecting_the_hold() {
     let mut suppressed = false;
     assert!(!super::update_parallel_refill_budget(
         outcome,
+        super::RefillDisposition::Ordinary,
         8,
         &mut remaining,
         &mut suppressed

@@ -206,9 +206,18 @@ export interface NativeSkippedRoute {
 export type NativeRouteRefusal=
   | {kind:'no_eligible_backend';preferred_backend:string;preferred_model:string|null;skipped:NativeSkippedRoute[];earliest_reset:string|null}
   | {kind:'approval_required';backend:string;backend_instance:string|null;model:string|null;skipped:NativeSkippedRoute[]};
+function describeNativeRouteRefusal(routeError:NativeRouteRefusal):string {
+  const skipped=routeError.skipped.map(route=>
+    `${route.backend}${route.model?`/${route.model}`:''}: ${route.reason}${route.unavailable_until?` until ${route.unavailable_until}`:''}`
+  ).join(', ');
+  if(routeError.kind==='approval_required') {
+    return `operator approval required before using paid route ${routeError.backend}${routeError.model?`/${routeError.model}`:''}${skipped?`; skipped: ${skipped}`:''}`;
+  }
+  return `no eligible backend available for preferred ${routeError.preferred_backend}${routeError.preferred_model?`/${routeError.preferred_model}`:''}${skipped?`; skipped: ${skipped}`:''}${routeError.earliest_reset?`; earliest reset: ${routeError.earliest_reset}`:''}`;
+}
 export class NativeRouteRefusalError extends Error {
   constructor(readonly routeError:NativeRouteRefusal) {
-    super(`Native route refusal: ${routeError.kind}`);
+    super(describeNativeRouteRefusal(routeError));
   }
 }
 export async function runPlanNativeJob(request:NativeJobRequest,catalog:import('@git-agent-harness/contracts').NativeWorkerCatalog,config?:string):Promise<NativeJobRequest> {

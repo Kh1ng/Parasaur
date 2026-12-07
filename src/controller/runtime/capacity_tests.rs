@@ -112,6 +112,17 @@ fn available_ticket(work_id: &str) -> AvailableTicket {
     }
 }
 
+fn native_args(work_id: &str) -> crate::dispatch::DispatchArgs {
+    serde_json::from_value(serde_json::json!({
+        "profile":"real","mode":"fix","backend":"auto","target":"docs/ticket.md",
+        "current_branch":false,"dry_run":false,"retries":2,"allow_draft_fail":false,
+        "prod":false,"issue_intake_override":false,"allow_unknown_red_baseline":false,
+        "escalate":false,"skip_validation_gate":false,"dispatch_reason":"initial",
+        "work_id":work_id,"run_id":uuid::Uuid::new_v4().to_string()
+    }))
+    .unwrap()
+}
+
 fn needs_fix_mr(work_id: &str) -> crate::sync::SyncMrJson {
     crate::sync::SyncMrJson {
         profile: None,
@@ -215,14 +226,7 @@ fn permanent_native_route_refusal_gates_only_that_work_item() {
     let mut profile = crate::ledger::test_util::profile();
     profile.artifact_root = tmp.path().display().to_string();
     cfg.profiles.insert("real".into(), profile);
-    let args: crate::dispatch::DispatchArgs = serde_json::from_value(serde_json::json!({
-        "profile":"real","mode":"fix","backend":"auto","target":"docs/ticket.md",
-        "current_branch":false,"dry_run":false,"retries":2,"allow_draft_fail":false,
-        "prod":false,"issue_intake_override":false,"allow_unknown_red_baseline":false,
-        "escalate":false,"skip_validation_gate":false,"dispatch_reason":"initial",
-        "work_id":"#155","run_id":uuid::Uuid::new_v4().to_string()
-    }))
-    .unwrap();
+    let args = native_args("#155");
     let refusal = crate::routing::RouteError::NoEligibleBackend {
         preferred_backend: "codex".into(),
         preferred_model: Some("fixture-model".into()),
@@ -277,7 +281,9 @@ fn permanent_native_route_refusal_gates_only_that_work_item() {
 
     let mut snapshot = empty_snapshot();
     let mut refused = available_ticket("#155");
-    refused.human_required = true;
+    refused.human_required =
+        crate::ledger::effective_human_gate_from_entries(&entries, "real", "repo", "#155")
+            .is_some();
     snapshot.available_tickets = vec![refused, available_ticket("#200")];
     assert_eq!(super::decide_next_action(&snapshot).work_id(), Some("#200"));
 }
@@ -289,14 +295,7 @@ fn transient_native_route_refusal_retries_after_bounded_backoff() {
     let mut profile = crate::ledger::test_util::profile();
     profile.artifact_root = tmp.path().display().to_string();
     cfg.profiles.insert("real".into(), profile);
-    let args: crate::dispatch::DispatchArgs = serde_json::from_value(serde_json::json!({
-        "profile":"real","mode":"fix","backend":"auto","target":"docs/ticket.md",
-        "current_branch":false,"dry_run":false,"retries":2,"allow_draft_fail":false,
-        "prod":false,"issue_intake_override":false,"allow_unknown_red_baseline":false,
-        "escalate":false,"skip_validation_gate":false,"dispatch_reason":"initial",
-        "work_id":"#155","run_id":uuid::Uuid::new_v4().to_string()
-    }))
-    .unwrap();
+    let args = native_args("#155");
     let error = anyhow::Error::new(crate::routing::RouteError::NoEligibleBackend {
         preferred_backend: "codex".into(),
         preferred_model: Some("fixture-model".into()),
@@ -337,6 +336,240 @@ fn transient_native_route_refusal_retries_after_bounded_backoff() {
         !after_backoff.contains("#155"),
         "transient route refusal is eligible again after the five-minute bound"
     );
+}
+
+#[test]
+fn route_gate_release_does_not_reset_retry_backoff() {
+    let now = time::OffsetDateTime::parse(
+        "2026-07-17T08:10:00Z",
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+    let deferred = crate::events::ControllerEvent {
+        timestamp: "2026-07-17T08:09:00Z".into(),
+        event_type: crate::events::EventType::DispatchFinished
+            .as_str()
+            .to_string(),
+        details: "fix_existing: deferred_capacity: claude/sonnet busy".into(),
+        profile: Some("sportsball".into()),
+        work_id: Some("#155".into()),
+        run_id: Some("deferred-run".into()),
+        review_contract_version: Some(crate::ledger::CURRENT_REVIEW_CONTRACT_VERSION),
+        reason_code: None,
+        remediation_plan: None,
+        skipped: Vec::new(),
+        central_claim: None,
+    };
+    let mut profile = crate::ledger::test_util::profile();
+    profile.repo_id = "sportsball".into();
+    let mut release =
+        crate::ledger::LedgerEntry::new_route_gate_release("sportsball", &profile, "#155");
+    release.timestamp = "2026-07-17T08:09:30Z".into();
+
+    assert!(super::recently_capacity_deferred_work_ids(
+        &[deferred],
+        &[release],
+        "sportsball",
+        "sportsball",
+        now,
+        None,
+    )
+    .contains("#155"));
+}
+
+#[test]
+fn shared_native_dispatch_boundary_routes_permanent_temporary_and_unknown_refusals() {
+    let (tmp, mut cfg) = crate::ledger::test_util::test_config();
+    cfg.defaults.artifact_root = tmp.path().display().to_string();
+    cfg.defaults.node_role = crate::node_role::NodeRole::Central;
+    cfg.defaults.registry_central_url = Some("http://central".into());
+    let mut profile = crate::ledger::test_util::profile();
+    profile.artifact_root = tmp.path().display().to_string();
+    cfg.profiles.insert("real".into(), profile);
+    let mut args = native_args("#155");
+    args.route_admission = Some(crate::controller::RouteNodeAdmission::single_worker(
+        crate::controller::NextAction::Retry {
+            work_id: "#155".into(),
+            ticket_path: "155".into(),
+            reason: "test".into(),
+        },
+        Default::default(),
+    ));
+
+    let permanent = crate::routing::RouteError::NoEligibleBackend {
+        preferred_backend: "codex".into(),
+        preferred_model: Some("fixture-model".into()),
+        skipped: vec![crate::routing::SkippedBackend {
+            backend: "codex".into(),
+            backend_instance: Some("work".into()),
+            model: Some("fixture-model".into()),
+            reason: "already_attempted_after_capability_failure".into(),
+            unavailable_until: None,
+        }],
+        earliest_reset: None,
+    };
+    let outcome = super::run_dispatch_and_record_with_submit(
+        &cfg,
+        "dispatch_ticket",
+        Some("#155"),
+        &args,
+        |_, _| Err(anyhow::Error::new(permanent)),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(outcome.starts_with("Blocked "));
+    assert!(crate::ledger::effective_human_gate_from_entries(
+        &crate::ledger::read_entries(&cfg).unwrap(),
+        "real",
+        "repo",
+        "#155"
+    )
+    .is_some());
+
+    let fleet_unavailable = crate::routing::RouteError::NoEligibleBackend {
+        preferred_backend: "codex".into(),
+        preferred_model: Some("fixture-model".into()),
+        skipped: vec![crate::routing::SkippedBackend {
+            backend: "codex".into(),
+            backend_instance: Some("work".into()),
+            model: Some("fixture-model".into()),
+            reason: "authentication_error".into(),
+            unavailable_until: None,
+        }],
+        earliest_reset: None,
+    };
+    let outcome = super::native_dispatch::record_outcome(
+        &cfg,
+        "dispatch_ticket",
+        Some("#200"),
+        &native_args("#200"),
+        Err(anyhow::Error::new(fleet_unavailable)),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(outcome.starts_with("Deferred item "));
+    assert!(crate::ledger::effective_human_gate_from_entries(
+        &crate::ledger::read_entries(&cfg).unwrap(),
+        "real",
+        "repo",
+        "#200"
+    )
+    .is_none());
+
+    let outcome = super::native_dispatch::record_outcome(
+        &cfg,
+        "dispatch_ticket",
+        None,
+        &native_args("#300"),
+        Err(anyhow::anyhow!(
+            "Central native service credential unavailable"
+        )),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(outcome.starts_with("Deferred item "));
+    assert!(!outcome.starts_with("Error:"));
+}
+
+#[test]
+fn unconfirmed_native_handoff_escalates_after_three_without_resetting_stuck_loop() {
+    let (tmp, mut cfg) = crate::ledger::test_util::test_config();
+    cfg.defaults.artifact_root = tmp.path().display().to_string();
+    let mut profile = crate::ledger::test_util::profile();
+    profile.artifact_root = tmp.path().display().to_string();
+    cfg.profiles.insert("real".into(), profile);
+    let args = native_args("#155");
+    let mut outcomes = Vec::new();
+    for _ in 0..3 {
+        outcomes.push(
+            super::native_dispatch::record_outcome(
+                &cfg,
+                "dispatch_ticket",
+                Some("#155"),
+                &args,
+                Err(anyhow::anyhow!(
+                    "No registered worker declares profile 'real'"
+                )),
+            )
+            .unwrap()
+            .unwrap(),
+        );
+    }
+
+    assert!(outcomes[0].starts_with("Deferred item "));
+    assert!(outcomes[1].starts_with("Deferred item "));
+    assert!(outcomes[2].starts_with("Blocked "));
+    let entries = crate::ledger::read_entries(&cfg).unwrap();
+    assert_eq!(
+        crate::ledger::effective_human_gate_from_entries(&entries, "real", "repo", "#155")
+            .unwrap()
+            .reason_code
+            .as_deref(),
+        Some("native_handoff_unconfirmed")
+    );
+    assert_eq!(
+        crate::events::read_events(&cfg)
+            .unwrap()
+            .iter()
+            .filter(|event| event.event_type == crate::events::EventType::HumanRequired.as_str())
+            .count(),
+        1
+    );
+    assert!(crate::events::read_events(&cfg)
+        .unwrap()
+        .iter()
+        .any(|event| {
+            event.details.contains("native_handoff_unconfirmed:")
+                && event.event_type == crate::events::EventType::DispatchFinished.as_str()
+        }));
+}
+
+#[test]
+fn confirmed_native_cancellation_is_suppressed_until_bounded_retry() {
+    let (tmp, mut cfg) = crate::ledger::test_util::test_config();
+    cfg.defaults.artifact_root = tmp.path().display().to_string();
+    let mut profile = crate::ledger::test_util::profile();
+    profile.artifact_root = tmp.path().display().to_string();
+    cfg.profiles.insert("real".into(), profile);
+    let args = native_args("#155");
+    let outcome = super::native_dispatch::record_outcome(
+        &cfg,
+        "dispatch_ticket",
+        Some("#155"),
+        &args,
+        Ok(super::native_dispatch::Offered {
+            run_id: args.run_id.clone().unwrap(),
+            detail: "native run cancelled".into(),
+            phase: "cancelled".into(),
+        }),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(outcome.starts_with("Deferred item "));
+    let events = crate::events::read_events(&cfg).unwrap();
+    let deferred_at = time::OffsetDateTime::parse(
+        &events[0].timestamp,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+    assert!(super::recently_capacity_deferred_work_ids(
+        &events,
+        &[],
+        "real",
+        "repo",
+        deferred_at + time::Duration::minutes(1),
+        None,
+    )
+    .contains("#155"));
+    assert!(super::recently_capacity_deferred_work_ids(
+        &events,
+        &[],
+        "real",
+        "repo",
+        deferred_at + time::Duration::minutes(6),
+        None,
+    )
+    .is_empty());
 }
 
 #[test]
@@ -457,6 +690,7 @@ fn successful_sibling_reopens_refill_after_capacity_deferral() {
 
     assert!(!update_parallel_refill_budget(
         "Deferred escalate because configured route capacity is busy; no backend launched",
+        super::RefillDisposition::SharedDeferred,
         2,
         &mut remaining,
         &mut suppressed,
@@ -468,6 +702,7 @@ fn successful_sibling_reopens_refill_after_capacity_deferral() {
     // disable discovery for the rest of the batch.
     assert!(!update_parallel_refill_budget(
         "Dispatched review for branch 'gah/example'",
+        super::RefillDisposition::Ordinary,
         2,
         &mut remaining,
         &mut suppressed,
@@ -477,11 +712,29 @@ fn successful_sibling_reopens_refill_after_capacity_deferral() {
 }
 
 #[test]
+fn item_scoped_deferral_keeps_parallel_refill_available() {
+    let mut remaining = 0;
+    let mut suppressed = false;
+
+    assert!(!update_parallel_refill_budget(
+        "Deferred item dispatch_ticket: native handoff unconfirmed",
+        super::RefillDisposition::ItemDeferred,
+        3,
+        &mut remaining,
+        &mut suppressed,
+    ));
+
+    assert_eq!(remaining, 3);
+    assert!(!suppressed);
+}
+
+#[test]
 fn failed_parallel_result_is_distinct_from_successful_refill() {
     let mut remaining = 0;
     let mut suppressed = false;
     assert!(!update_parallel_refill_budget(
         "Dispatched ticket #1",
+        super::RefillDisposition::Ordinary,
         2,
         &mut remaining,
         &mut suppressed,
@@ -490,6 +743,7 @@ fn failed_parallel_result_is_distinct_from_successful_refill() {
 
     assert!(update_parallel_refill_budget(
         "Error: repair preflight failed",
+        super::RefillDisposition::Ordinary,
         2,
         &mut remaining,
         &mut suppressed,
@@ -504,6 +758,7 @@ fn operator_shutdown_suppresses_refill_without_becoming_a_worker_failure() {
     let mut suppressed = false;
     assert!(!update_parallel_refill_budget(
         "Error: shutdown requested while codex was running",
+        super::RefillDisposition::Ordinary,
         2,
         &mut remaining,
         &mut suppressed,

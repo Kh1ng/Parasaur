@@ -1,7 +1,5 @@
-//! Abandoned-run reconciliation, stuck-loop detection, and stale
-//! claim/slot recovery decisions. Independently testable from the daemon
-//! loop -- see `controller::runtime` for what actually drives these from
-//! `run_once`/`run_parallel_once`.
+//! Abandoned-run reconciliation, stuck-loop detection, and stale claim/slot recovery.
+//! See `controller::runtime` for what drives this from `run_once` and `run_parallel_once`.
 
 use super::{
     decide_next_action, plan_remediation, HumanRequiredReason, NextAction, RemediationContext,
@@ -13,10 +11,8 @@ use std::path::Path;
 mod history;
 pub(super) use history::{read_recovery_reports, read_stuck_loop};
 
-/// A route-only capacity refusal launched no backend and cannot become
-/// actionable while the observed routing state is unchanged. Suppress that
-/// work item for a bounded interval so one unroutable repair cannot monopolize
-/// a profile or make the parallel refill loop create sessions indefinitely.
+/// A route-only capacity refusal cannot become actionable while routing state is unchanged.
+/// Suppress it briefly so one unroutable repair cannot monopolize the parallel refill loop.
 const CAPACITY_DEFERRAL_BACKOFF: time::Duration = time::Duration::minutes(5);
 
 fn capacity_deferral_retry_at(
@@ -100,7 +96,11 @@ pub(super) fn recently_capacity_deferred_work_ids(
         if event.reason_code.as_deref() == Some("node_capacity_deferred") {
             continue;
         }
-        if !event.details.contains(": deferred_capacity:") {
+        if !event.details.contains(": deferred_capacity:")
+            && !event.details.contains(": native_route_unavailable:")
+            && !event.details.contains(": native_handoff_unconfirmed:")
+            && !event.details.contains(": native_handoff_cancelled:")
+        {
             continue;
         }
         let recorded_route_state = event

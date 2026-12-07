@@ -27,6 +27,7 @@ struct RunView {
 pub(super) struct Offered {
     pub run_id: String,
     pub detail: String,
+    pub phase: String,
 }
 
 #[cfg(target_os = "linux")]
@@ -142,6 +143,7 @@ pub(super) fn submit(cfg: &GahConfig, args: &DispatchArgs) -> Result<Offered> {
     }
     Ok(Offered {
         run_id: binding.run_id.clone(),
+        phase: phase.clone(),
         detail: format!(
             "native run {} on worker {}: {phase}",
             binding.run_id, binding.node_id
@@ -152,6 +154,81 @@ pub(super) fn submit(cfg: &GahConfig, args: &DispatchArgs) -> Result<Offered> {
 #[cfg(not(target_os = "linux"))]
 pub(super) fn submit(_cfg: &GahConfig, _args: &DispatchArgs) -> Result<Offered> {
     anyhow::bail!("Central native controller execution requires Linux/WSL")
+}
+
+pub(super) fn record_outcome(
+    cfg: &GahConfig,
+    label: &str,
+    work_id: Option<&str>,
+    args: &DispatchArgs,
+    offered: Result<Offered>,
+) -> Result<Option<String>> {
+    match offered {
+        Ok(offered) => {
+            if offered.phase == "cancelled" {
+                return defer_confirmed_cancellation(cfg, args, label, work_id, &offered.detail);
+            }
+            let detail = format!("Deferred {label}: {}", offered.detail);
+            crate::events::record_with_run_id_and_reason_code(
+                cfg,
+                crate::events::EventType::WorkDeferred,
+                Some(&args.profile),
+                work_id,
+                Some(&offered.run_id),
+                detail.clone(),
+                Some("native_handoff"),
+            )?;
+            Ok(Some(detail))
+        }
+        Err(error) => match error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<crate::routing::RouteError>())
+        {
+            Some(route_error) if route_error.is_capacity_deferral() => {
+                super::record_capacity_deferral(cfg, args, label, work_id, &error).map(|outcome| {
+                    outcome.map(|detail| detail.replacen("Deferred ", "Deferred item ", 1))
+                })
+            }
+            Some(route_error) if route_error.is_item_scoped() => {
+                super::native_refusal::record_terminal_refusal(
+                    cfg,
+                    args,
+                    label,
+                    work_id,
+                    route_error,
+                )
+            }
+            Some(route_error) => {
+                super::native_refusal::defer_route_refusal(cfg, args, label, work_id, route_error)
+            }
+            None => super::native_refusal::defer_unconfirmed(cfg, args, label, work_id, &error),
+        },
+    }
+}
+
+fn defer_confirmed_cancellation(
+    cfg: &GahConfig,
+    args: &DispatchArgs,
+    label: &str,
+    work_id: Option<&str>,
+    detail: &str,
+) -> Result<Option<String>> {
+    let route_state = super::route_state_fingerprint(cfg, &args.profile, crate::clock::now_utc())
+        .ok()
+        .map(|fingerprint| format!(" route_state={fingerprint}"))
+        .unwrap_or_default();
+    crate::events::record_with_run_id_and_reason_code(
+        cfg,
+        crate::events::EventType::DispatchFinished,
+        Some(&args.profile),
+        work_id,
+        args.run_id.as_deref(),
+        format!("{label}: native_handoff_cancelled: {detail}{route_state}"),
+        Some("native_handoff_retry"),
+    )?;
+    Ok(Some(format!(
+        "Deferred item {label}: native start was confirmed cancelled; retry uses bounded backoff"
+    )))
 }
 
 pub(super) fn apply_holds(

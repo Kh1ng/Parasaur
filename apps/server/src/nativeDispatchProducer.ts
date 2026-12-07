@@ -15,15 +15,17 @@ import { NativeRouteRefusalError,runPlanNativeJob,runPrepareNativeJob,type Nativ
 interface Preparation {version:1;profile:string;work_id:string;run_id:string;node_id:string;phase:'preparing'|'prepared'}
 function mergeRouteRefusals(errors:NativeRouteRefusal[]):NativeRouteRefusal|undefined {
   const first=errors[0];
-  if(!first || errors.some(error=>error.kind!==first.kind)) return;
+  if(!first) return;
   const skipped=errors.flatMap(error=>error.skipped);
-  if(first.kind==='no_eligible_backend') {
-    const resets=errors.flatMap(error=>error.kind==='no_eligible_backend'&&error.earliest_reset?[error.earliest_reset]:[]);
-    const times=resets.map(Date.parse).filter(Number.isFinite);
-    const earliest=times.length?new Date(Math.min(...times)).toISOString():resets[0]??null;
-    return {...first,skipped,earliest_reset:earliest};
-  }
-  return {...first,skipped};
+  const capacity=errors.find(error=>error.kind==='no_eligible_backend'
+    && (error.earliest_reset!==null || error.skipped.some(route=>route.reason==='max_concurrent_reached')));
+  const approval=errors.find(error=>error.kind==='approval_required');
+  const selected=capacity??approval??first;
+  if(selected.kind==='approval_required') return {...selected,skipped};
+  const resets=errors.flatMap(error=>error.kind==='no_eligible_backend'&&error.earliest_reset?[error.earliest_reset]:[]);
+  const times=resets.map(Date.parse).filter(Number.isFinite);
+  const earliest=times.length?new Date(Math.min(...times)).toISOString():resets[0]??null;
+  return {...selected,skipped,earliest_reset:earliest};
 }
 const read=<T>(path:string):T=>{const fd=openNativeFile(path);try{return JSON.parse(readFileSync(fd).toString()) as T;}finally{closeSync(fd);}};
 function directory(path:string):void {

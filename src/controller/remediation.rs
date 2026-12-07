@@ -201,6 +201,22 @@ fn retry_budget_actions(profile_name: &str, work_id: Option<&str>) -> Vec<Remedi
     ]
 }
 
+fn route_gate_actions(profile_name: &str, work_id: Option<&str>) -> Vec<RemediationAction> {
+    vec![
+        RemediationAction::command(
+            "Release this routing gate without resetting prior attempts or budgets",
+            format!(
+                "gah ledger release-route-gate --profile {profile_name} {}",
+                work_label(work_id)
+            ),
+        ),
+        RemediationAction::inspect(
+            "Inspect the blocked work item and route provenance",
+            format!("gah ledger work {}", work_label(work_id)),
+        ),
+    ]
+}
+
 fn review_handoff_actions(profile_name: &str, work_id: Option<&str>) -> Vec<RemediationAction> {
     vec![
         RemediationAction::command(
@@ -471,8 +487,17 @@ pub fn plan_remediation(context: RemediationContext<'_>) -> RemediationPlan {
             reference,
             reason_code,
             RemediationAuthority::Operator,
-            "The central found no eligible worker route with a known recovery time; correct worker routing, then clear attempts to release the gate",
-            retry_budget_actions(profile_name, work_id),
+            "The central found no eligible worker route tied to this work item's routing history; correct worker routing, then release the route gate without resetting attempts",
+            route_gate_actions(profile_name, work_id),
+        ),
+        HumanRequiredReason::NativeHandoffUnconfirmed => no_auto(
+            profile_name,
+            work_id,
+            reference,
+            reason_code,
+            RemediationAuthority::Operator,
+            "The central native handoff remained unconfirmed after repeated retries; inspect the central/worker connection, then release the route gate without resetting attempts",
+            route_gate_actions(profile_name, work_id),
         ),
         HumanRequiredReason::Unknown => no_auto(
             profile_name,
@@ -651,6 +676,30 @@ mod tests {
         assert!(safe_actions
             .iter()
             .any(|action| action.command.as_deref() == Some("gah ledger work '#243'")));
+    }
+
+    #[test]
+    fn native_route_gate_release_preserves_attempt_history() {
+        let plan = plan_remediation(RemediationContext {
+            profile_name: "gah",
+            profile: &profile("github", MergePolicy::Auto, true),
+            work_id: Some("#1723"),
+            reference: None,
+            reason_code: HumanRequiredReason::NativeRouteUnavailable,
+            blocker_kind: Some("human_required"),
+            backend: None,
+            model: None,
+        });
+        let RemediationPlan::NoAutomaticRemediation { safe_actions, .. } = plan else {
+            panic!("expected operator-gated remediation");
+        };
+        assert!(safe_actions.iter().any(|action| {
+            action.command.as_deref() == Some("gah ledger release-route-gate --profile gah '#1723'")
+        }));
+        assert!(safe_actions.iter().all(|action| action
+            .command
+            .as_deref()
+            .is_none_or(|command| !command.contains("clear-attempts"))));
     }
 
     #[test]

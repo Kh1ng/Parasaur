@@ -10,12 +10,14 @@ import { NativeDispatchBroker,type NativeDispatchBinding,type NativeStartGrant }
 import { ClaimsService } from './claimsService.js';
 import type { NativeWorkerHttpTransport } from './nativeWorkerTransport.js';
 import { NativeRouteRefusalError } from './gahCli.js';
+import type { HumanRequiredReasonCode } from '@git-agent-harness/contracts';
 
 function fixture() {
   const root=mkdtempSync(join(tmpdir(),'gah-native-producer-'));chmodSync(root,0o700);
   const claimsPath=join(root,'claims.json');let claims=new ClaimsService(claimsPath);
   const request={args:{profile:'test',work_id:'#1',run_id:randomUUID(),mode:'fix',backend:'auto',retries:2,dispatch_reason:'initial'}};
-  let plans=0,preparations=0,stages=0,starts=0,failPreparation=false,loseReply=false,refuseRoute=false;
+  let plans=0,preparations=0,stages=0,starts=0,failPreparation=false,loseReply=false;
+  let routeRefusal:'same'|'mixed'|'capacity_and_approval'|undefined;
   const workers=[{node_id:'worker-a',profiles:['test']},{node_id:'worker-b',profiles:['test']}] as RegisteredNode[];
   const transport={async catalog(scope:{node_id:string;profile:string;repo_id:string;repo:string}):Promise<NativeWorkerCatalog>{
     return {protocol:1,...scope,instances:[{backend_instance:'codex',logical_backend:'codex',enabled:true,executable_ready:true,auth_ready:null,supported_models:['fixture-model']}]};
@@ -34,11 +36,17 @@ function fixture() {
     profiles:async()=>[{name:'test',repo_id:'repo',repo:'owner/repo'}] as ProfileSummary[],transport,
     plan:async request=>{
       plans++;
-      if(refuseRoute) throw new NativeRouteRefusalError({
-        kind:'no_eligible_backend',preferred_backend:'codex',preferred_model:'fixture-model',
-        skipped:[{backend:'codex',backend_instance:'work',model:'fixture-model',reason:'already_attempted_after_capability_failure',unavailable_until:null}],
-        earliest_reset:null
-      });
+      if(routeRefusal) {
+        const approval=routeRefusal==='mixed'&&plans===2;
+        const capacity=routeRefusal==='capacity_and_approval'&&plans===1;
+        throw new NativeRouteRefusalError(approval
+          ? {kind:'approval_required',backend:'codex',backend_instance:'work',model:'fixture-model',
+            skipped:[{backend:'codex',backend_instance:'work',model:'fixture-model',reason:'paid_route_approval_required',unavailable_until:null}]}
+          : {kind:'no_eligible_backend',preferred_backend:'codex',preferred_model:'fixture-model',
+            skipped:[{backend:'codex',backend_instance:'work',model:'fixture-model',
+              reason:capacity?'max_concurrent_reached':'already_attempted_after_capability_failure',unavailable_until:null}],
+            earliest_reset:null});
+      }
       return {args:{...request.args,backend:'codex',model:'fixture-model'}};
     },
     prepare:async options=>{
@@ -59,7 +67,7 @@ function fixture() {
   return {root,request,workers,get producer(){return current;},get broker(){return broker;},get claims(){return claims;},
     get plans(){return plans;},get preparations(){return preparations;},get stages(){return stages;},get starts(){return starts;},
     failPreparation(){failPreparation=true;},loseReply(){loseReply=true;},
-    refuseRoute(){refuseRoute=true;},
+    refuseRoute(mode:'same'|'mixed'|'capacity_and_approval'='same'){routeRefusal=mode;},
     reload(){claims=new ClaimsService(claimsPath);broker=new NativeDispatchBroker(deps());current=producer();return current;}};
 }
 test('producer reserves ownership without staging until explicit controller activation',async()=>{
@@ -98,7 +106,36 @@ test('all worker route refusals retain structured diagnostics instead of an opaq
     assert.equal(error.routeError.kind,'no_eligible_backend');
     assert.equal(error.routeError.skipped.length,2);
     assert.ok(error.routeError.skipped.every(route=>route.reason==='already_attempted_after_capability_failure'));
+    assert.match(error.message,/already_attempted_after_capability_failure/);
     return true;
   });
   assert.equal(f.plans,2);assert.equal(f.preparations,0);assert.equal(f.stages,0);
+});
+
+test('mixed worker route refusals prefer operator approval over no-route',async()=>{
+  const f=fixture();f.refuseRoute('mixed');
+  await assert.rejects(f.producer.reserve(f.request),error=>{
+    assert.ok(error instanceof NativeRouteRefusalError);
+    assert.equal(error.routeError.kind,'approval_required');
+    assert.equal(error.routeError.skipped.length,2);
+    return true;
+  });
+});
+
+test('capacity from any worker takes precedence over other route refusals',async()=>{
+  const f=fixture();f.refuseRoute('capacity_and_approval');
+  await assert.rejects(f.producer.reserve(f.request),error=>{
+    assert.ok(error instanceof NativeRouteRefusalError);
+    assert.equal(error.routeError.kind,'no_eligible_backend');
+    assert.ok(error.routeError.skipped.some(route=>route.reason==='max_concurrent_reached'));
+    return true;
+  });
+});
+
+test('native route reason is part of the serialized remediation contract',()=>{
+  const reasonCode:HumanRequiredReasonCode='native_route_unavailable';
+  const plan={reason_code:reasonCode,required_authority:'operator'};
+  assert.deepEqual(JSON.parse(JSON.stringify(plan)),{
+    reason_code:'native_route_unavailable',required_authority:'operator'
+  });
 });

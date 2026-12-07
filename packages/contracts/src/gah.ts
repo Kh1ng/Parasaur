@@ -1479,6 +1479,8 @@ export type HumanRequiredReasonCode =
   | 'stuck_loop_gate'
   | 'terminal_harness_failure'
   | 'external_api_approval_required'
+  | 'native_route_unavailable'
+  | 'native_handoff_unconfirmed'
   | 'unknown';
 
 export type ControllerActivityStatus = 'running' | 'finished' | 'failed';

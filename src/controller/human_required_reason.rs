@@ -86,6 +86,9 @@ pub enum HumanRequiredReason {
     /// recovery time. Inspect the skipped routes and explicitly release the
     /// work-item gate after correcting routing.
     NativeRouteUnavailable,
+    /// Repeated native handoff responses were unconfirmed and the work item
+    /// now requires an operator to inspect the central/worker connection.
+    NativeHandoffUnconfirmed,
     /// Unknown reason - for historical records without a code or genuinely
     /// unclassifiable cases. Missing data is never inferred as a different reason.
     #[default]
@@ -113,6 +116,7 @@ impl HumanRequiredReason {
             Self::TerminalHarnessFailure => "terminal_harness_failure",
             Self::ExternalApiApprovalRequired => "external_api_approval_required",
             Self::NativeRouteUnavailable => "native_route_unavailable",
+            Self::NativeHandoffUnconfirmed => "native_handoff_unconfirmed",
             Self::Unknown => "unknown",
         }
     }
@@ -139,6 +143,7 @@ impl HumanRequiredReason {
             "terminal_harness_failure" => Self::TerminalHarnessFailure,
             "external_api_approval_required" => Self::ExternalApiApprovalRequired,
             "native_route_unavailable" => Self::NativeRouteUnavailable,
+            "native_handoff_unconfirmed" => Self::NativeHandoffUnconfirmed,
             _ => Self::Unknown,
         }
     }
@@ -164,6 +169,7 @@ impl HumanRequiredReason {
             Self::TerminalHarnessFailure,
             Self::ExternalApiApprovalRequired,
             Self::NativeRouteUnavailable,
+            Self::NativeHandoffUnconfirmed,
             Self::Unknown,
         ]
     }

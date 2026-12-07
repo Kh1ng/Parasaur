@@ -341,6 +341,22 @@ fn review_noop_does_not_clear_a_paid_route_policy_gate() {
 }
 
 #[test]
+fn route_gate_release_clears_only_native_route_gates() {
+    let profile = ledger_tests::profile();
+    let mut gate =
+        super::super::LedgerEntry::new("test", &profile, "auto", "fix", "#651", None, None);
+    gate.work_id = Some("#651".into());
+    gate.human_required = true;
+    gate.human_required_reason_code = Some("native_route_unavailable".into());
+    let release = super::super::LedgerEntry::new_route_gate_release("test", &profile, "#651");
+
+    assert!(
+        effective_human_gate_from_entries(&[gate, release], "test", &profile.repo_id, "#651")
+            .is_none()
+    );
+}
+
+#[test]
 fn review_dedup_requires_exact_work_sha_metadata_and_reviewer_class() {
     let (_tmp, cfg) = ledger_tests::test_config();
     let profile = ledger_tests::profile();
