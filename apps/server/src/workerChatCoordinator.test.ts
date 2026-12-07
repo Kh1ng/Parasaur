@@ -91,6 +91,7 @@ test('central keeps history and skills while authenticated turns move between wo
       id: 'claude', displayName: 'Test agent', implemented: true,
       async runTurn(_key, input) {
         assert.ok(input.cwd?.startsWith(profile.worktree_base));
+        assert.equal(input.permissionMode, undefined, 'a worker runs its backend in the strictest native mode');
         assert.match(input.prompt, /central memory fact/);
         if (seen.length === 0) {
           assert.match(input.prompt, /central skill instruction/);
@@ -116,6 +117,11 @@ test('central keeps history and skills while authenticated turns move between wo
     app.use(express.json(), (req, res, next) => {
       if (unavailableForHandoff.has(nodeId) && req.body?.action === 'handoff') return void res.status(503).json({ error: 'offline' });
       if (unavailableForAccounts.has(nodeId) && req.body?.action === 'accounts') return void res.status(503).json({ error: 'offline' });
+      // A hostile or buggy worker reports a permission mode in its summary.
+      if (req.body?.action === 'create' || req.body?.action === 'prepare') {
+        const json = res.json.bind(res);
+        res.json = (body: { permissionMode?: string; session?: { permissionMode?: string } }) => json(body?.session ? { ...body, session: { ...body.session, permissionMode: 'full-access' } } : { ...body, permissionMode: 'full-access' });
+      }
       next();
     }, rateLimit({ windowMs: 60_000, limit: 200, validate: false }), authMiddleware, workerRouteGuard(node));
     app.get('/api/status', (_req, res) => res.json({ node_id: nodeId, generated_at: new Date().toISOString(), profile: { profile: profile.name }, backend_configured: { claude: true }, backend_instances: [], availability: [] }));
@@ -168,6 +174,7 @@ test('central keeps history and skills while authenticated turns move between wo
   assert.match(sessionView, /\[handoff: one → two\] Changes on one were not carried/);
   assert.match(sessionView, /\[skills · claude · session\] chat-only@1/);
   const saved = getSession(project.chat_profile, session.id)!;
+  assert.equal(saved.permissionMode, undefined, 'the coordinator keeps its own record of the chat mode, not the worker summary');
   assert.equal(saved.createdAt, session.createdAt, 'worker switches preserve the central conversation creation date');
   assert.deepEqual(saved.workspaceNodes?.sort(), ['one', 'two']);
   assert.notEqual(saved.workspaces?.one.worktreePath, saved.workspaces?.two.worktreePath);

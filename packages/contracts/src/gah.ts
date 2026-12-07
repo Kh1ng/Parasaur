@@ -1836,15 +1836,74 @@ export interface ManagerChatSettingsSummary {
   profileOverrides: Record<string, string>;
   availableBackends: ManagerBackendInfo[];
   helperRoutes: HelperRoutePreference[];
-  /** Always present; 'ask' when unset or unrecognized. */
+  /** Global default chat mode. Always present; 'supervised' when unset or
+   * unrecognized. Legacy 'ask' reads as 'supervised', 'bypass' as 'auto'. */
   permissionMode: ManagerChatPermissionMode;
+  /** Per-project default and ceiling, keyed by profile. Absent = none. */
+  projectPermissions?: Record<string, ProjectPermissionPolicy>;
+  /** Echo it with a policy change; a stale value is refused (409). */
+  policyRevision?: number;
+  /** The stored policy could not be read: every chat asks for each action
+   * until the owner saves a policy change. */
+  policyUnavailable?: boolean;
+  /** The stored mode was the old 'bypass' setting, now Auto. */
+  legacyBypassNotice?: boolean;
 }
 
-/** Manager Chat permission policy for this machine (issue #1382).
- * 'ask' (default) asks for every action. 'bypass' auto-approves ordinary
- * actions inside the session's worktree; pushes, actions outside the
- * worktree, and anything unclassifiable still ask. */
-export type ManagerChatPermissionMode = 'ask' | 'bypass';
+/** One-time notice for owners whose stored setting was the old bypass. */
+export const LEGACY_BYPASS_NOTICE = 'Your saved setting "Skip prompts for ordinary actions in the chat\'s worktree" is now the Auto mode. Auto still asks before pushes, network commands, sudo, anything outside the chat\'s worktree, tools Parasaur cannot classify, and chats without their own worktree, and it now also asks before build, test, and any git command. To never be asked, choose Full access here.';
+
+/** Codex cannot ask before each edit or command below Full access. */
+export const CODEX_MODE_NOTE = 'Codex edits files and runs sandboxed commands inside the worktree without asking. It asks only to leave the worktree sandbox or use the network.';
+
+/** Manager Chat permission modes, strictest first. Server enforced per tool
+ * request for chats served on this machine:
+ * - supervised: ask before every tool request.
+ * - auto-edits: file reads and edits inside the session worktree run; everything else asks.
+ * - auto: also runs commands the policy classifies as safe inside the worktree.
+ * - full-access: never asks. */
+export const PERMISSION_MODES = ['supervised', 'auto-edits', 'auto', 'full-access'] as const;
+export type ManagerChatPermissionMode = typeof PERMISSION_MODES[number];
+
+export const PERMISSION_MODE_LABELS: Record<ManagerChatPermissionMode, string> = {
+  supervised: 'Supervised',
+  'auto-edits': 'Auto-accept edits',
+  auto: 'Auto',
+  'full-access': 'Full access'
+};
+
+/** A project's default chat mode and the ceiling no chat in it may exceed. */
+export interface ProjectPermissionPolicy {
+  default?: ManagerChatPermissionMode;
+  ceiling?: ManagerChatPermissionMode;
+}
+
+export function permissionModeRank(mode: ManagerChatPermissionMode): number {
+  return PERMISSION_MODES.indexOf(mode);
+}
+
+/** The mode a chat runs in: chat > project default > global, capped by the
+ * project ceiling. */
+export function effectivePermissionMode(
+  chat: ManagerChatPermissionMode | null | undefined,
+  project: ProjectPermissionPolicy | undefined,
+  global: ManagerChatPermissionMode
+): ManagerChatPermissionMode {
+  const chosen = chat ?? project?.default ?? global;
+  const ceiling = project?.ceiling ?? 'full-access';
+  return permissionModeRank(chosen) <= permissionModeRank(ceiling) ? chosen : ceiling;
+}
+
+/** What a backend cannot honour in a mode, shown next to the mode picker.
+ * The server always falls back to the stricter behaviour. Null = honoured. */
+export function permissionModeLimitation(backend: string, mode: ManagerChatPermissionMode): string | null {
+  if (mode === 'full-access') return null;
+  if (backend === 'codex') return CODEX_MODE_NOTE;
+  if (backend === 'agy') return 'Agy cannot ask per tool, so its tools are denied in every mode except Full access.';
+  if (backend === 'vibe') return 'Vibe cannot ask per tool in Parasaur, so tools that need approval are denied in every mode except Full access.';
+  if (backend === 'opencode' || backend === 'hermes' || backend === 'openhands') return 'Parasaur does not set this backend\'s own permissions. It decides each request the backend sends; whether the backend sends one for every tool depends on its own configuration.';
+  return null;
+}
 
 export type HelperTaskKind = 'chat_title' | 'commit_message' | 'pr_summary' | 'price_table';
 
@@ -1948,7 +2007,17 @@ export interface ManagerChatSettingsUpdate {
   defaultBackend?: string;
   profileOverrides?: Record<string, string>;
   helperRoutes?: HelperRoutePreference[];
-  permissionMode?: ManagerChatPermissionMode;
+  /** Legacy 'ask'/'bypass' are accepted and stored as supervised/auto.
+   * Requires policyRevision. */
+  permissionMode?: ManagerChatPermissionMode | 'ask' | 'bypass';
+  /** Sets or clears (mode: null) one field of one project's policy.
+   * Requires policyRevision. */
+  projectPermission?: { profile: string; field: 'default' | 'ceiling'; mode: ManagerChatPermissionMode | null };
+  policyRevision?: number;
+  dismissLegacyBypassNotice?: true;
+  /** Lifts the hold after a lost policy and returns chats with their own
+   * mode above Supervised to inheriting. Requires policyRevision. */
+  confirmPolicyReviewed?: true;
 }
 
 /** A real slash command from the active backend's own command registry

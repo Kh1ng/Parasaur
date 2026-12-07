@@ -1131,34 +1131,129 @@ Each backend authenticates through its own CLI, not through Parasaur:
   `agy-second` is isolated by `agy_second_home` as a distinct account.
 - **vibe**, **opencode**, **openhands** — their own respective CLI auth.
 
-### Manager Chat permission prompts
+### Manager Chat permission modes
 
-By default, Manager Chat asks before each action an agent requests. The owner
-can select **Settings → Chat → Permission prompts → Skip prompts for ordinary
-actions in the chat's worktree**, or run `gah setup --chat-permissions
-ask|bypass`. Interactive `gah setup` asks on central and standalone machines.
-An unattended run without the flag keeps the stored value. The value is
-`permissionMode` in `config/manager-chat-settings.json` (or
-`PARASAUR_MANAGER_CHAT_SETTINGS_PATH`). A missing or unknown value means `ask`. The
-setting applies only to chats that this machine runs.
+Each chat runs in one of four permission modes. Parasaur enforces the mode on
+the server for each tool request that a backend sends:
 
-With bypass on, Parasaur still asks for these requests:
+| Mode | Runs without asking |
+| --- | --- |
+| Supervised | Nothing. Parasaur asks before each request. |
+| Auto-accept edits | File reads and edits inside the chat's session worktree. |
+| Auto | The same, plus commands on a short allow-list inside the worktree. |
+| Full access | Everything. Parasaur never asks. |
 
-- a push or other publish (`git push`, `gh`, `npm publish`, `docker push`, and
-  similar commands), and any git subcommand that is not on the local list;
+A chat uses its own mode if it has one. If not, it uses the project default,
+then the global default. No chat in a project can go above the project
+ceiling. The owner sets the global default and each project's default and
+ceiling in **Settings → Chat**. Each change writes one field and must name the
+policy revision that the page read, so an old browser tab cannot undo a newer
+change; the page reloads the policy every few seconds. Parasaur records each
+change (who, where from, old value, new value) in
+`config/manager-chat-settings.json` in the same write. `gah setup
+--chat-permissions` writes the same audited, revisioned record.
+
+Change a chat's mode with the shield control in the composer. The next tool
+request uses the new mode, and the transcript records the change and the
+device that made it. Only the owner can raise a chat's mode or keep it at its
+current level. A paired device can only set a lower mode.
+
+A turn started by anyone other than the owner (a paired device, a GitLab
+identity, a trusted-LAN browser, or a Telegram chat-role operator) runs
+Supervised, whatever the chat's mode. A wake requested by a non-owner runs
+Supervised too. A non-owner can steer a turn only while it runs Supervised;
+anyone can stop a turn.
+
+Permission prompts offer only one-time answers ("allow once", "reject once"),
+to everyone, including the owner. A backend's "always allow" or mode-switch
+answer would stay in its own session rules or settings and cover later turns
+that a non-owner starts, so Parasaur does not pass those options on. A request
+that offers no one-time answer is declined.
+
+The stored values are `permissionMode` (global) and `projectPermissions` in
+`config/manager-chat-settings.json` (or `PARASAUR_MANAGER_CHAT_SETTINGS_PATH`),
+and `permissionMode` on each session. The older values still work: `ask`
+means Supervised and `bypass` means Auto, also for `gah setup
+--chat-permissions ask|bypass`. After an upgrade from `bypass`, Settings shows
+a one-time notice. Full access is only set when the owner chooses it.
+
+If the settings file cannot be read, is not a JSON object, is malformed, or is
+missing after it existed once (Parasaur keeps a `.present` marker next to
+it), every chat runs Supervised. A corrupt file is moved aside. The hold stays
+until the owner sets the policy again and selects **I have reviewed the
+permission policy** in Settings; saving single fields does not lift it.
+Confirming also returns every chat whose own mode was above Supervised to its
+project's default, so a mode set under a ceiling that was lost cannot come
+back above it. A project entry with an unrecognised value gives only that
+project a Supervised default and ceiling.
+
+In Auto-accept edits and Auto, Parasaur still asks for these requests:
+
 - a location, path field, or command word that physically resolves outside
   the chat session's worktree (symbolic links are followed before `..`);
-- a command with shell chaining, pipes, redirection, substitution, or globbing,
-  or a command that runs another command (`env`, `xargs`, `sudo`, `npx`);
+- any path with a `.git`, `.claude`, `.codex`, `.vibe`, `.gemini`, `.agy`,
+  `.agent`, `.agents`, `_agent`, `_agents`, `.antigravity`, or `.opencode`
+  component, or `.mcp.json`, `opencode.json`, or `opencode.jsonc`, compared
+  without case and with invisible (default-ignorable) characters removed:
+  these hold git metadata and agent settings that can carry hooks, allow
+  rules, or programs to run. AGY's binary names `.agents`, `_agents`,
+  `.agent`, `_agent`, and `.gemini/` as workspace locations;
+- a delete or a move;
+- a command that is not on the allow-list. The list is: `ls`, `cat`, `head`,
+  `tail`, `wc`, `pwd`, `echo`, `grep`, `rg`, and `diff`, each with a fixed set
+  of flags. Any other flag asks, so `rg --pre`, `rg --hostname-bin`,
+  `grep -f`, and `tail -f` ask. **Auto does not approve any git command.** Git
+  finds a repository the agent can write (a subdirectory that looks like a
+  bare repository) and runs programs its config names, such as
+  `core.fsmonitor`;
+- a command that runs anywhere but the worktree root (a `cwd` in a
+  subdirectory);
+- a command given as a path (`./ls`), or a command with shell chaining, pipes,
+  redirection, substitution, or globbing, whether it is given as a string or
+  as separate words;
 - a tool kind that Parasaur cannot classify, a request without an "allow once"
   option, a chat without its own session worktree (the default conversation,
   or a session that runs in the shared checkout), or a request that arrives
   after Stop.
 
-Parasaur records each automatic approval in the transcript as
-`[permission auto-approved: <option>]`. The check reads the request's tool
-kind, locations, and command. It does not inspect what a build or test script
-does after it starts.
+On Windows, every mode except Full access asks for each request, because the
+path check follows POSIX rules only.
+
+Parasaur checks a path before the request runs. A backend that runs the tool
+itself (all of them except Vibe's `read_file`, which Parasaur runs) can
+follow a symbolic link that was changed between the check and the run. For
+Vibe's `read_file`, Parasaur checks the path again when it opens the file.
+
+Some backends cannot ask for each tool. Parasaur then uses the stricter
+behaviour, and the composer and Settings show a note:
+
+- **Claude** always runs in its own `default` mode, so it sends each edit and
+  command to Parasaur, except what your own Claude settings already allow.
+- **Codex** cannot ask before each edit or command. Below Full access it runs
+  in its strictest preset (`read-only`, "Ask for approval"). Codex edits files
+  and runs sandboxed commands inside the worktree without asking, and asks
+  only to leave the worktree sandbox or use the network. Full access selects
+  `agent-full-access`.
+- **Agy** and **Vibe** deny tools that need approval in every mode except
+  Full access.
+- **OpenCode**, **Hermes**, and **OpenHands**: Parasaur does not set their own
+  permissions. It decides each request they send; whether they send one for
+  every tool depends on their own configuration.
+
+The Codex note also shows for Supervised turns that a remote chat, a
+non-owner, or an unavailable policy forces, because Codex still edits and runs
+sandboxed commands without asking in those turns.
+
+Codex, Agy, and Vibe choose their own permissions when a turn starts. If the
+mode goes down during a turn, they keep the permissions they started with
+until the turn ends. The transcript and the composer say so; stop the turn to
+apply the new mode at once. Parasaur's own decisions use the new mode from
+the next request.
+
+Chats that run on another machine always ask, whatever their mode, and the
+worker starts their backend in its strictest mode. Agy and Vibe chats on
+another machine therefore have no tools. Parasaur records each automatic
+approval in the transcript as `[permission auto-approved: <option>]`.
 
 ### Runner permissions
 

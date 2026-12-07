@@ -20,7 +20,7 @@ import path from 'node:path';
 import { Writable, Readable } from 'node:stream';
 import * as acp from '@agentclientprotocol/sdk';
 import type { Writable as NodeWritable, Readable as NodeReadable } from 'node:stream';
-import type { ChatTranscriptTurn, ChatUsage } from '@git-agent-harness/contracts';
+import type { ChatTranscriptTurn, ChatUsage, ManagerChatPermissionMode } from '@git-agent-harness/contracts';
 import type { PermissionAsk } from './permissionPolicy.js';
 import { agentChildEnv } from './childEnv.js';
 import { terminateProcessTree } from '../gahCli.js';
@@ -453,6 +453,20 @@ export function codexSpawnSpec(runtime?: { executable: string; state_root: strin
   };
 }
 
+/** Codex's bridge cannot ask before each edit or sandboxed command; its
+ * strictest preset ('read-only', "Ask for approval") confines them to the
+ * workspace without network. Full access is its own unsandboxed preset. */
+export function codexNativeMode(mode: ManagerChatPermissionMode): string {
+  return mode === 'full-access' ? 'agent-full-access' : 'read-only';
+}
+
+/** Claude's 'default' mode surfaces every edit and command, so the server
+ * decides each one for every chat mode, overriding a looser defaultMode in
+ * the user's Claude settings. */
+export function claudeNativeMode(): string {
+  return 'default';
+}
+
 export function claudeSpawnSpec(runtime?: { executable: string; state_root: string | null }): SpawnSpec {
   return {
     command: 'node',
@@ -503,6 +517,10 @@ export function createAcpBackend(
   options: {
     consecutiveFailureReconnectThreshold?: number;
     environment?: (conversation: ManagerConversation, signal?: AbortSignal) => Promise<Record<string, string>>;
+    /** The backend's own permission mode for a chat mode, applied before
+     * each turn. The bridge must advertise it, or the turn fails rather
+     * than run in a looser native mode. */
+    nativeMode?: (mode: ManagerChatPermissionMode) => string;
   } = {}
 ) {
   const connections = new Map<string, ProfileConnection>();
@@ -537,6 +555,14 @@ export function createAcpBackend(
   async function selectReasoningEffort(state: ProfileConnection, effortId: string): Promise<void> {
     if (!state.reasoningConfigId) throw new Error(`${label} does not advertise reasoning-effort selection.`);
     await selectConfigOption(state, state.reasoningConfigId, effortId);
+  }
+
+  async function selectNativeMode(state: ProfileConnection, modeId: string): Promise<void> {
+    const mode = state.client.configOptions.find((option) => option.id === 'mode');
+    if (mode?.type === 'select' && mode.currentValue === modeId) return;
+    const offered = mode?.type === 'select' && mode.options.some((option) => ('options' in option ? option.options : [option]).some((choice) => choice.value === modeId));
+    if (!offered) throw new Error(`${label} does not offer its "${modeId}" permission mode, so Parasaur cannot enforce this chat's permission mode. Update the ${label} bridge.`);
+    await selectConfigOption(state, 'mode', modeId);
   }
 
   async function startSession(state: ProfileConnection, preserveConfig = false): Promise<void> {
@@ -708,6 +734,8 @@ export function createAcpBackend(
        * Applied like model: only when the backend advertises the
        * thought_level control and the value differs from current. */
       reasoningEffort?: string | null;
+      /** The chat's mode; undefined = supervised. */
+      permissionMode?: ManagerChatPermissionMode;
       /** Files attached to this turn (never alongside a slash command):
        * delivered as ACP image / embedded resource content blocks. */
       attachments?: ManagerAttachment[];
@@ -735,6 +763,8 @@ export function createAcpBackend(
       state.knownHistory = [];
       missingHistory = input.history;
     }
+    const nativeMode = options.nativeMode?.(input.permissionMode ?? 'supervised');
+    if (nativeMode) await selectNativeMode(state, nativeMode);
     const slashCommand = commandName(input.prompt) !== null;
     const command = commandName(input.prompt);
     // ponytail: ACP cannot inject roleful history ahead of a native command;

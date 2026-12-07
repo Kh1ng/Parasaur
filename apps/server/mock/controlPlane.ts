@@ -20,7 +20,7 @@ import cors from 'cors';
 import express, { type Response } from 'express';
 import { cancellationTarget, matchingCancellableWorkers } from '../src/factoryCancellation.js';
 import { WebSocket, WebSocketServer } from 'ws';
-import { DEFAULT_ACTIVITY_NOTIFICATION_PREFERENCES } from '@git-agent-harness/contracts';
+import { DEFAULT_ACTIVITY_NOTIFICATION_PREFERENCES, PERMISSION_MODES } from '@git-agent-harness/contracts';
 import type {
   RunningWorker,
   ActivityNotificationPreferences,
@@ -657,7 +657,9 @@ function createState(scenario: MockScenarioName, reset: number, previewOrigin?: 
       defaultBackend: defaultBackendFor(scenario),
       profileOverrides: {},
       helperRoutes: [],
-      permissionMode: 'ask',
+      permissionMode: 'supervised',
+      projectPermissions: {},
+      policyRevision: 0,
       availableBackends: BACKENDS
     } satisfies ManagerChatSettingsSummary,
     profiles: structuredClone(MOCK_PROFILES),
@@ -2117,7 +2119,12 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
       ...(defaultBackend ? { defaultBackend } : {}),
       ...(overrides && typeof overrides === 'object' ? { profileOverrides: overrides as Record<string, string> } : {}),
       ...(Array.isArray(helperRoutes) ? { helperRoutes } : {}),
-      ...(req.body?.permissionMode === 'ask' || req.body?.permissionMode === 'bypass' ? { permissionMode: req.body.permissionMode } : {})
+      ...((PERMISSION_MODES as readonly unknown[]).includes(req.body?.permissionMode) ? { permissionMode: req.body.permissionMode } : {}),
+      ...(req.body?.projectPermission && typeof req.body.projectPermission === 'object' ? { projectPermissions: {
+        ...state.settings.projectPermissions,
+        [req.body.projectPermission.profile]: { ...state.settings.projectPermissions?.[req.body.projectPermission.profile], [req.body.projectPermission.field]: req.body.projectPermission.mode ?? undefined }
+      } } : {}),
+      policyRevision: (state.settings.policyRevision ?? 0) + (req.body?.permissionMode !== undefined || req.body?.projectPermission !== undefined ? 1 : 0)
     } satisfies ManagerChatSettingsSummary;
     res.json({ success: true });
   });

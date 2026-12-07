@@ -8,6 +8,7 @@ import { ChatAttachButton } from '../components/ChatAttachButton';
 import { pastedFiles } from '../lib/chatAttachments.js';
 import { useUiStore } from '../store/uiStore.js';
 import { ChatNodePicker } from '../components/ChatNodePicker.js';
+import { usePermissionModePicker } from '../components/PermissionModePicker.js';
 import { useChatNodes } from '../hooks/useChatNodes.js';
 import { NewChatPanel, type ChatProfile } from '../components/NewChatPanel.js';
 import { toChatProfile } from '../hooks/useChatProfiles.js';
@@ -761,6 +762,10 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
     return () => { cancelled = true; clearTimeout(timer); controller.abort(); };
   }, [profile, skillBackend, chosenNode, nodeReady, accountLabelScope, activeSession?.backendInstance, reconnectSeq]);
   const remoteSession = !!activeSession && (!!currentProfileInfo?.remote || (!!activeSession.nodeId && activeSession.nodeId !== centralNodeId));
+  const permissionMode = usePermissionModePicker({
+    profile, session: activeSession ?? undefined, remote: remoteSession, disabled: !isConnected,
+    onChanged: updated => setSessions(current => current.map(item => item.id === updated.id ? updated : item))
+  });
   const [skillBinding, setSkillBinding] = useState<SkillBindingSummary | null>(null);
   const [skillBindingChanging, setSkillBindingChanging] = useState(false);
 
@@ -2031,7 +2036,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
         />
       )}
 
-      <div className={`relative grid min-h-0 min-w-0 flex-1 gap-4 narrow:overflow-y-auto ${previewOpen && activeSession && !remoteSession ? 'wide:grid-cols-[15rem_minmax(0,1fr)_minmax(0,26rem)]' : 'wide:grid-cols-[15rem_minmax(0,1fr)]'}`}>
+      <div className={`relative grid min-h-0 min-w-0 flex-1 grid-rows-[minmax(0,1fr)] gap-4 narrow:overflow-y-auto ${previewOpen && activeSession && !remoteSession ? 'wide:grid-cols-[15rem_minmax(0,1fr)_minmax(0,26rem)]' : 'wide:grid-cols-[15rem_minmax(0,1fr)]'}`}>
         {/* Below xl the rail floats over the conversation so opening it never reflows the chat. */}
         <div id="chat-navigation" className={`narrow:[&_button]:!min-h-11 narrow:[&_summary]:min-h-11 min-h-0 ${navigationOpen ? 'narrow:absolute narrow:inset-x-0 narrow:top-0 narrow:z-20 narrow:max-h-full narrow:flex narrow:flex-col narrow:shadow-2xl' : 'narrow:hidden'}`}>
           {navigationOpen && (
@@ -2449,6 +2454,8 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
             {composerPicker && <ProviderPicker {...composerPicker} />}
             <ChatNodePicker compact {...nodeSnapshot} value={chosenNode} disabled={turnBusy || !isConnected || backendChanging || modelChanging || reasoningEffortChanging || sessionSelectionChanging}
               onChange={nodeId => setNodeChoice({ profile, sessionId, nodeId })} />
+            {/* Changeable mid-turn: the next tool request uses the new mode. */}
+            {permissionMode.control}
             {skillBackend && (
               <SkillPicker
                 binding={skillBinding}
@@ -2489,6 +2496,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
               </button>
             </div>
           </div>
+          {permissionMode.note}
         </div>
       </div>
       </div>

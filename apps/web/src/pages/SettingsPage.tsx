@@ -16,10 +16,11 @@ import { ThemePicker } from '../components/ThemePicker.js';
 import { oldestFetchedAt, formatAge, formatReleaseBuild, isStale } from '../lib/format.js';
 import { gahApi, backendInstancesApi, diagnosticsApi, GahApiError } from '../api/client.js';
 import type { ConfigSetData, NotificationSettingsSummary, NodeCapacitySettings, NodeResources } from '@git-agent-harness/contracts';
-import { NODE_CAPACITY_MIN_MIB, NODE_CAPACITY_DEFAULTS, NODE_CAPACITY_CPU_LIMITS } from '@git-agent-harness/contracts';
+import { NODE_CAPACITY_MIN_MIB, NODE_CAPACITY_DEFAULTS, NODE_CAPACITY_CPU_LIMITS, CODEX_MODE_NOTE, LEGACY_BYPASS_NOTICE, PERMISSION_MODES, PERMISSION_MODE_LABELS, type ManagerChatPermissionMode } from '@git-agent-harness/contracts';
 import type { ManagerChatSettingsSummary, ManagerChatSettingsUpdate, ProfileSummary, GatewaySettingsSummary, MemoryContextPolicy, AdminUpdatePendingInfo, AdminUpdateState, ReleaseChannelStatus, BackendInstanceSummary, HelperRoutePreference, ManagerModelInfo } from '@git-agent-harness/contracts';
 
 const SETTINGS_REFRESH_MS = 60 * 1000;
+const POLICY_REFRESH_MS = 5 * 1000;
 const SETTINGS_SECTIONS_KEY = 'gah.settings.openSections';
 type SettingsSectionId = 'general' | 'skills' | 'memory';
 const SETTINGS_SECTION_IDS: SettingsSectionId[] = ['general', 'skills', 'memory'];
@@ -758,8 +759,11 @@ export function ManagerChatSettingsSection({ configuredProfiles }: { configuredP
     gahApi
       .getManagerChatSettings()
       .then((data) => {
-        // An older server omits permissionMode; anything but 'bypass' is 'ask'.
-        setSettings({ ...data, helperRoutes: data.helperRoutes ?? [], permissionMode: data.permissionMode === 'bypass' ? 'bypass' : 'ask' });
+        // An older server sends 'ask'/'bypass' or omits the mode; read them
+        // as their successors, and anything unknown as supervised.
+        const legacy: unknown = data.permissionMode;
+        const permissionMode = legacy === 'bypass' ? 'auto' : (PERMISSION_MODES as readonly unknown[]).includes(legacy) ? data.permissionMode : 'supervised';
+        setSettings({ ...data, helperRoutes: data.helperRoutes ?? [], permissionMode, projectPermissions: data.projectPermissions ?? {} });
         setError(null);
       })
       .catch((err) => setError(err instanceof Error ? err.message : String(err)));
@@ -770,15 +774,20 @@ export function ManagerChatSettingsSection({ configuredProfiles }: { configuredP
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   useWsReconnectRefresh(load);
+  // Another tab, device, or `gah setup` may change the permission policy;
+  // this page must not keep showing (and resubmitting against) an old one.
+  useAutoRefresh(load, POLICY_REFRESH_MS);
 
   const save = async (update: ManagerChatSettingsUpdate) => {
     setLoading(true);
     try {
       await gahApi.setManagerChatSettings(update);
-      load();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      // Reload either way: a stale policy revision is refused, and the
+      // owner then sees the newer policy before choosing again.
+      load();
       setLoading(false);
     }
   };
@@ -807,6 +816,9 @@ export function ManagerChatSettingsSection({ configuredProfiles }: { configuredP
   }
 
   const backendOptions = settings.availableBackends;
+  const policyRevision = settings.policyRevision ?? 0;
+  const codexLimitedProject = Object.values(settings.projectPermissions ?? {}).some((policy) =>
+    (policy.default && policy.default !== 'full-access') || (policy.ceiling && policy.ceiling !== 'full-access'));
   const overrideEntries = Object.entries(settings.profileOverrides);
   const profilesWithoutOverride = configuredProfiles.filter((p) => !(p.name in settings.profileOverrides));
 
@@ -834,22 +846,77 @@ export function ManagerChatSettingsSection({ configuredProfiles }: { configuredP
         ))}
       </select>
 
-      <label htmlFor={permissionModeId} className="block text-xs font-medium text-secondary mb-1">Permission prompts</label>
+      {settings.policyUnavailable && (
+        <p role="alert" className="text-xs text-critical mb-2">
+          The saved permission policy could not be read, so every chat asks before each action. Set the default mode and
+          each project's default and ceiling below, then confirm. Confirming also returns every chat that had its own mode
+          above Supervised to its project's default.
+          {' '}<button type="button" className="underline hover:text-primary" disabled={loading} onClick={() => save({ confirmPolicyReviewed: true, policyRevision })}>I have reviewed the permission policy</button>
+        </p>
+      )}
+      {settings.legacyBypassNotice && (
+        <div role="status" className="text-xs text-warning mb-2">
+          <p>{LEGACY_BYPASS_NOTICE}</p>
+          <button type="button" className="underline hover:text-primary" disabled={loading} onClick={() => save({ dismissLegacyBypassNotice: true })}>Dismiss</button>
+        </div>
+      )}
+      <label htmlFor={permissionModeId} className="block text-xs font-medium text-secondary mb-1">Default permission mode</label>
       <select
         id={permissionModeId}
         aria-describedby={`${permissionModeId}-help`}
         value={settings.permissionMode}
-        onChange={(e) => save({ permissionMode: e.target.value === 'bypass' ? 'bypass' : 'ask' })}
+        onChange={(e) => save({ permissionMode: e.target.value as ManagerChatPermissionMode, policyRevision })}
         disabled={loading}
         className="w-full bg-raised border border-subtle rounded-md px-3 py-1.5 text-sm text-primary mb-1"
       >
-        <option value="ask">Ask for every action</option>
-        <option value="bypass">Skip prompts for ordinary actions in the chat's worktree</option>
+        {PERMISSION_MODES.map((mode) => <option key={mode} value={mode}>{PERMISSION_MODE_LABELS[mode]}</option>)}
       </select>
-      <p id={`${permissionModeId}-help`} className="text-xs text-muted mb-4">
-        Applies to chats on this machine. Pushes, actions outside the chat's worktree, and anything Parasaur
-        cannot classify still ask. Each skipped prompt is recorded in the chat transcript. Owner only.
+      <p id={`${permissionModeId}-help`} className="text-xs text-muted mb-3">
+        Supervised asks before every edit, command, and network request. Auto-accept edits runs file edits inside the
+        chat's worktree. Auto also runs read-only commands such as ls, cat, and grep there. Full access never
+        asks. A chat can choose its own mode in the composer; only the owner can raise it. Chats on another machine, and
+        turns started from a paired device or a Telegram chat operator, run Supervised. Owner only. For Codex chats
+        below Full access, including those Supervised turns: {CODEX_MODE_NOTE}
       </p>
+
+      {configuredProfiles.length > 0 && (
+        <table className="w-full text-xs mb-1">
+          <caption className="text-left font-medium text-secondary mb-1">Per-project permission modes</caption>
+          <thead>
+            <tr className="text-muted">
+              <th scope="col" className="text-left font-normal">Project</th>
+              <th scope="col" className="text-left font-normal">Default</th>
+              <th scope="col" className="text-left font-normal">Ceiling</th>
+            </tr>
+          </thead>
+          <tbody>
+            {configuredProfiles.map((p) => {
+              const policy = (settings.projectPermissions && Object.hasOwn(settings.projectPermissions, p.name) ? settings.projectPermissions[p.name] : undefined) ?? {};
+              return (
+                <tr key={p.name}>
+                  <th scope="row" className="text-left font-mono font-normal text-secondary pr-2 py-1">{p.name}</th>
+                  {(['default', 'ceiling'] as const).map((field) => (
+                    <td key={field} className="py-1 pr-1">
+                      <select
+                        aria-label={`${p.name} ${field === 'default' ? 'default mode' : 'mode ceiling'}`}
+                        value={policy[field] ?? ''}
+                        // One field per write, with the revision it was read at.
+                        onChange={(e) => save({ projectPermission: { profile: p.name, field, mode: (e.target.value || null) as ManagerChatPermissionMode | null }, policyRevision })}
+                        disabled={loading}
+                        className="w-full bg-raised border border-subtle rounded-md px-1 py-1 text-xs text-primary"
+                      >
+                        <option value="">{field === 'default' ? 'Global default' : 'No ceiling'}</option>
+                        {PERMISSION_MODES.map((mode) => <option key={mode} value={mode}>{PERMISSION_MODE_LABELS[mode]}</option>)}
+                      </select>
+                    </td>
+                  ))}
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      )}
+      {codexLimitedProject && <p className="text-xs text-warning mb-4">For Codex chats in a project whose default or ceiling is below Full access: {CODEX_MODE_NOTE}</p>}
 
       <p className="text-xs font-medium text-secondary mb-1">Per-profile overrides</p>
       {overrideEntries.length === 0 ? (

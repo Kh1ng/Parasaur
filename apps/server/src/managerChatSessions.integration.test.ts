@@ -14,6 +14,7 @@ import { createWebSocketHandler } from './wsServer.js';
 import { previewProxy } from './managerChat/previewProxy.js';
 import { createServer } from './server.js';
 import { delayPermissionWrite } from './permissionWriteHold.js';
+import { respondManagerChatPermission, sendManagerChatMessage, setChatPermissionMode } from './managerChat/ManagerChatManager.js';
 
 const fixtures = resolve(dirname(fileURLToPath(import.meta.url)), '../tests/fixtures');
 
@@ -551,10 +552,10 @@ test('tool calls stream as structured events and permissions round-trip through 
     assert.match(historyText, /allow-once/);
     assert.doesNotMatch(historyText, /auto-approved/, 'the unset default asks for every action');
 
-    // Issue #1382: with bypass on, an ordinary in-worktree action runs
+    // Issue #1382: in auto mode an ordinary in-worktree action runs
     // without a prompt and is journaled; a push, an outside path, and an
     // unclassifiable request still ask.
-    writeFileSync(process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH!, JSON.stringify({ permissionMode: 'bypass' }));
+    writeFileSync(process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH!, JSON.stringify({ permissionMode: 'auto' }));
     const prompts: Extract<ServerMessage, { type: 'manager.chat.permission' }>[] = [];
     client.on('message', (raw) => {
       const message = JSON.parse(raw.toString()) as ServerMessage;
@@ -582,7 +583,7 @@ test('tool calls stream as structured events and permissions round-trip through 
     assert.ok(audit.some((text) => /\[permission requested\] .*README\.md/.test(text)), 'the auto-approved action is named in the transcript');
 
     // PR #1493 review: a named session without its own worktree runs in the
-    // shared checkout; an absolute cwd alone must never enable bypass.
+    // shared checkout; an absolute cwd alone must never enable auto approval.
     const shared = await connect(wsUrl, sharedProfile);
     const sharedSession = (await request(shared, 'manager.chat.sessionCreated', 'create-shared', {
       type: 'manager.chat.sessionCreate', requestId: 'create-shared', profile: sharedProfile
@@ -603,9 +604,69 @@ test('tool calls stream as structured events and permissions round-trip through 
       message: 'ask permission {"kind":"edit","path":"README.md"}'
     } satisfies ClientMessage);
     assert.equal(sharedReply.reply, 'permission reject-once');
-    assert.deepEqual(sharedPrompts, ['README.md'], 'a worktree-less session asks even with bypass on');
+    assert.deepEqual(sharedPrompts, ['README.md'], 'a worktree-less session asks even in auto mode');
     shared.close();
     await once(shared, 'close');
+
+    // PR #1759 review: lowering the mode while an auto-approval is being
+    // journaled sends the request to a person instead of approving it.
+    const lowering = delayPermissionWrite(t);
+    const loweredReply = request(client, 'manager.chat.reply', 'turn-lowered', {
+      type: 'manager.chat.send', requestId: 'turn-lowered', profile, sessionId,
+      message: 'ask permission {"kind":"edit","path":"README.md"}'
+    } satisfies ClientMessage);
+    await lowering;
+    const lowered = setChatPermissionMode(profile, sessionId, 'supervised', { kind: 'owner' });
+    assert.equal(lowered.session.permissionMode, 'supervised');
+    assert.equal((await loweredReply).reply, 'permission reject-once', 'the pending auto-approval was rechecked and asked');
+
+    // PR #1759 re-check: the same while the auto-approval's decision is
+    // being journaled, the last write before the answer is sent.
+    setChatPermissionMode(profile, sessionId, null, { kind: 'owner' });
+    const decisionHeld = delayPermissionWrite(t, undefined, 'permission/decision');
+    const lateReply = request(client, 'manager.chat.reply', 'turn-lowered-late', {
+      type: 'manager.chat.send', requestId: 'turn-lowered-late', profile, sessionId,
+      message: 'ask permission {"kind":"edit","path":"README.md"}'
+    } satisfies ClientMessage);
+    await decisionHeld;
+    setChatPermissionMode(profile, sessionId, 'supervised', { kind: 'owner' });
+    assert.equal((await lateReply).reply, 'permission reject-once', 'the approval was rechecked after its journal write');
+
+    // A chat-level mode applies under the global default and stays under the
+    // project ceiling, end to end.
+    writeFileSync(process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH!, JSON.stringify({ permissionMode: 'supervised', projectPermissions: { [profile]: { ceiling: 'auto-edits' } } }));
+    setChatPermissionMode(profile, sessionId, 'auto-edits', { kind: 'owner' });
+    const asked = prompts.length;
+    assert.equal(await send('turn-chat-mode', 'ask permission {"kind":"edit","path":"README.md"}'), 'permission allow-once', 'the chat mode beats the global default');
+    assert.equal(await send('turn-chat-exec', 'ask permission {"kind":"execute","command":"ls"}'), 'permission reject-once', 'auto-accept edits asks for commands');
+    writeFileSync(process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH!, JSON.stringify({ permissionMode: 'supervised', projectPermissions: { [profile]: { ceiling: 'supervised' } } }));
+    assert.equal(await send('turn-under-ceiling', 'ask permission {"kind":"edit","path":"README.md"}'), 'permission reject-once', 'a lowered ceiling caps the chat mode');
+    assert.equal(prompts.length, asked + 2);
+
+    // A turn started by a non-owner (a paired device or a Telegram chat
+    // operator) never auto-approves, and a non-owner cannot answer with a
+    // grant that outlives the request. The owner can.
+    writeFileSync(process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH!, JSON.stringify({ permissionMode: 'full-access' }));
+    setChatPermissionMode(profile, sessionId, null, { kind: 'owner' });
+    const device = { kind: 'device' as const, id: 'phone' };
+    const offered: string[][] = [];
+    let alwaysAnswered: boolean | undefined;
+    const deviceTurn = await sendManagerChatMessage(profile, 'ask permission {"kind":"edit","path":"README.md","always":true}', 'turn-device', sessionId, undefined, undefined, {
+      initiator: device,
+      onPermission: async (event) => {
+        offered.push(event.options.map((option) => option.optionId));
+        alwaysAnswered = await respondManagerChatPermission(profile, sessionId, event.permissionId, 'allow-always', { kind: 'owner' });
+        await respondManagerChatPermission(profile, sessionId, event.permissionId, 'reject-once', device);
+      }
+    });
+    assert.equal(deviceTurn.turn.text, 'permission reject-once', 'a non-owner turn is asked even under full access');
+    // An "always" grant would carry into later turns any principal starts,
+    // through the backend's own session rules or settings: never offered.
+    assert.deepEqual(offered, [['allow-once', 'reject-once']]);
+    assert.equal(alwaysAnswered, false, 'not even the owner can answer with an option that was not offered');
+    const ownerTurn = await sendManagerChatMessage(profile, 'ask permission {"kind":"edit","path":"/etc/hosts","always":true}', 'turn-owner', sessionId, undefined, undefined, { initiator: { kind: 'owner' } });
+    assert.equal(ownerTurn.turn.text, 'permission allow-once', 'an owner turn under full access approves once, never always');
+    writeFileSync(process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH!, JSON.stringify({ permissionMode: 'auto' }));
 
     // PR #1493 review: Stop while the auto-approval is being journaled
     // must cancel the request, not grant it once the write settles.

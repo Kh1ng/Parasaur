@@ -13,6 +13,7 @@ import { createAuthorizedWebSocketServer, webSocketAccessValid } from './webSock
 import { COORDINATOR_SCHEMA_DIGEST, resetCachedCoordinatorIdentity } from './coordinatorIdentity.js';
 import { RegistryService } from './registryService.js';
 import { FIXTURE_GAH_BINARY } from './fixtureGahHarness.js';
+import { createSession, getSession, setChatSessionStoreOptions } from './managerChat/chatSessions.js';
 import type { WebPushNotifications } from './webPush.js';
 import type { ApnsNotifications } from './apns.js';
 
@@ -168,17 +169,39 @@ test('real HTTP/WS pairing confirms access, rejects CSRF and owner exports, and 
     });
     assert.equal(bindSkills.status, 200, 'Paired devices can change project skill bindings');
     assert.equal(JSON.parse(readFileSync(process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH, 'utf8')).profileOverrides['paired-test'], 'codex');
-    assert.notEqual(JSON.parse(readFileSync(process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH, 'utf8')).permissionMode, 'bypass', 'Paired requests cannot turn off chat permission prompts');
+    assert.notEqual(JSON.parse(readFileSync(process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH, 'utf8')).permissionMode, 'full-access', 'Paired requests cannot turn off chat permission prompts');
+    const raise = await post('/api/manager-chat/sessions/update', { profile: 'paired-test', sessionId: 'any-chat', permissionMode: 'full-access' }, paired);
+    assert.equal(raise.status, 403, 'Paired devices cannot raise a chat permission mode');
+    assert.equal((await raise.json() as { error: string }).error, 'owner_required');
     assert.equal(adminUpdates, 0, 'Denied admin requests never start an update');
     assert.equal((await post('/api/admin/update', {}, owner)).status, 202);
     assert.equal(adminUpdates, 1, 'Explicit owner credentials retain administration access');
     const chatSettings = () => JSON.parse(readFileSync(process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH!, 'utf8'));
-    assert.equal((await post('/api/manager-chat/settings', { permissionMode: 'always' }, owner)).status, 400, 'An unknown permission mode is rejected');
-    assert.equal(chatSettings().permissionMode, 'ask');
-    assert.equal((await post('/api/manager-chat/settings', { permissionMode: 'bypass' }, owner)).status, 200);
-    assert.equal(chatSettings().permissionMode, 'bypass', 'The owner can opt in to bypass');
+    assert.equal((await post('/api/manager-chat/settings', { permissionMode: 'always', policyRevision: 0 }, owner)).status, 400, 'An unknown permission mode is rejected');
+    assert.equal(chatSettings().permissionMode, 'supervised');
+    assert.equal((await post('/api/manager-chat/settings', { permissionMode: 'bypass', policyRevision: 0 }, owner)).status, 200);
+    assert.equal(chatSettings().permissionMode, 'auto', 'A legacy bypass request stores Auto, never Full access');
+    assert.equal((await post('/api/manager-chat/settings', { permissionMode: 'full-access', policyRevision: 0 }, owner)).status, 409, 'A stale settings tab cannot overwrite a newer policy');
+    assert.equal((await post('/api/manager-chat/settings', { permissionMode: 'full-access', policyRevision: 1 }, owner)).status, 200);
+    assert.equal(chatSettings().permissionMode, 'full-access', 'Full access is an explicit owner choice');
+    assert.deepEqual(chatSettings().policyAudit.map((record: { field: string; from: string; to: string }) => [record.field, record.from, record.to]),
+      [['permissionMode', 'supervised', 'auto'], ['permissionMode', 'auto', 'full-access']], 'each policy change is audited with the change');
+    assert.ok(chatSettings().policyAudit.every((record: { origin?: string }) => /^settings page from /.test(record.origin ?? '')), 'each record names where the change came from');
     assert.equal((await post('/api/manager-chat/backend', { profile: 'paired-test', backendId: 'claude' }, paired)).status, 200);
-    assert.equal(chatSettings().permissionMode, 'bypass', 'Unrelated chat-setting writes keep the mode');
+    assert.equal(chatSettings().permissionMode, 'full-access', 'Unrelated chat-setting writes keep the mode');
+
+    // A paired device on a real session may only lower its mode.
+    setChatSessionStoreOptions({ stateDir: join(directory, 'chat') });
+    const chat = await createSession({ profile: 'paired-test', profileInfo: { repo_id: 'repo', local_path: directory, worktree_base: join(directory, 'worktrees') }, backend: 'codex', worktree: false });
+    const setMode = (permissionMode: string | null, as: Record<string, string>) => post('/api/manager-chat/sessions/update', { profile: 'paired-test', sessionId: chat.id, permissionMode }, as);
+    assert.equal((await setMode('auto', owner)).status, 200);
+    assert.equal((await setMode('auto', paired)).status, 403, 'a device cannot pin the current mode');
+    assert.equal((await setMode('full-access', paired)).status, 403, 'a device cannot raise');
+    assert.equal((await setMode(null, paired)).status, 403, 'a device cannot return to a higher inherited mode');
+    const lowered = await setMode('auto-edits', paired);
+    assert.equal(lowered.status, 200, 'a device can lower');
+    assert.deepEqual((await lowered.json() as { permissionModeChange: unknown }).permissionModeChange, { by: 'device', deviceId: result.device.id, from: 'auto', at: (getSession('paired-test', chat.id)!.permissionModeChange!).at });
+    setChatSessionStoreOptions({ stateDir: undefined });
     assert.equal((await fetch(base + '/api/info', { headers: { ...paired, Cookie: `${cookie}; ${cookie}` } })).status, 401);
     assert.equal(await connect(cookie, 'http://attacker.test'), 403);
     assert.equal(await connect(cookie, null), 401, 'Referer alone cannot authorize a WebSocket upgrade');

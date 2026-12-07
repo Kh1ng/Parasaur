@@ -250,3 +250,18 @@ test('HTTP bridge requires the Telegram secret and owner mutation receipts for p
     rmSync(directory, { recursive: true });
   }
 });
+
+// PR #1759 review: the bridge's owner rule must hold before any
+// auto-approval, so the operator's authority travels with the turn.
+test('a chat-role operator starts turns as a non-owner and an owner as the owner', async () => {
+  const initiators: unknown[] = [];
+  const { bridge, directory } = pairedBridge({ sendTurn: async ({ initiator }) => { initiators.push(initiator); return 'ok'; } });
+  try {
+    await bridge.handleTelegram(message(30, '/chat gah hello'));
+    bridge.pair({ externalUserId: '42', chatId: '-77', role: 'chat', profiles: ['gah'] });
+    await bridge.handleTelegram(message(31, '/chat gah hello again'));
+    assert.deepEqual(initiators.map((initiator) => (initiator as { kind: string }).kind), ['owner', 'device']);
+  } finally {
+    rmSync(directory, { recursive: true });
+  }
+});
