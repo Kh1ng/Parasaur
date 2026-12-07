@@ -357,8 +357,10 @@ export async function archiveChatSession(
   if (activeProfiles.has(chatKey(profile, sessionId))) throw new Error('Stop this turn before archiving its workspaces.');
   const key = chatKey(profile, sessionId);
   activeProfiles.add(key);
+  archivingSessions.add(key);
   try {
-  // The shell's cwd is about to be removed with the worktree.
+  // The shell's cwd is about to be removed with the worktree. Opens are
+  // refused from here on (archivingSessions), so none can slip in after.
   terminals.closeKey(terminalKey(profile, sessionId));
   const stored = getSession(profile, sessionId, chatSessionStoreOptions);
   await flushSession(profile);
@@ -386,20 +388,30 @@ export async function archiveChatSession(
     // The worktree goes away; its preview can't be valid anymore.
     await previewProxy.clear(profile, sessionId);
   }
-  } finally { activeProfiles.delete(key); }
+  } finally { activeProfiles.delete(key); archivingSessions.delete(key); }
 }
 
-/** Directory a terminal opens in: the live session's workspace, or the
- * project checkout without a session. Terminals run only where this server
- * holds the workspace; a session served by another node fails closed. */
-export async function resolveTerminalCwd(profile: string, sessionId?: string): Promise<string> {
-  const stored = sessionId ? getSession(profile, sessionId, chatSessionStoreOptions) : null;
-  if (sessionId && (!stored || stored.archivedAt !== null)) throw new GAHError('Chat session is unavailable or archived.', 'TERMINAL_SESSION_UNAVAILABLE');
-  const route = await chatRoute(profile, stored?.nodeId, stored?.backend, false);
+/** Sessions whose archive is in progress; no terminal may open in them. */
+const archivingSessions = new Set<string>();
+
+/** Synchronous gate checked again right before a shell spawns, after the
+ * async workspace resolution, so an archive that started meanwhile wins. */
+export function terminalSessionOpenable(profile: string, sessionId: string): boolean {
+  if (archivingSessions.has(chatKey(profile, sessionId))) return false;
+  const stored = getSession(profile, sessionId, chatSessionStoreOptions);
+  return !!stored && stored.archivedAt === null;
+}
+
+/** Directory a terminal opens in: the live session's workspace. Terminals
+ * run only where this server holds the workspace; a session served by
+ * another node fails closed. */
+export async function resolveTerminalCwd(profile: string, sessionId: string): Promise<string> {
+  const stored = getSession(profile, sessionId, chatSessionStoreOptions);
+  if (!stored || !terminalSessionOpenable(profile, sessionId)) throw new GAHError('Chat session is unavailable or archived.', 'TERMINAL_SESSION_UNAVAILABLE');
+  const route = await chatRoute(profile, stored.nodeId, stored.backend, false);
   if (route.remote) throw new GAHError('This workspace is on another node. Terminals run only on the node that serves this dashboard.', 'TERMINAL_REMOTE_WORKSPACE');
   const profileInfo = await findProfileInfo(route.profileName);
   if (!profileInfo) throw new GAHError(`Profile '${profile}' not found`, 'TERMINAL_PROFILE_NOT_FOUND');
-  if (!sessionId) return profileInfo.local_path;
   const resolved = await resolveSessionCwd(profile, sessionId, profileInfo, chatSessionStoreOptions);
   if (!resolved) throw new GAHError('Chat session is unavailable or archived.', 'TERMINAL_SESSION_UNAVAILABLE');
   return resolved.cwd;

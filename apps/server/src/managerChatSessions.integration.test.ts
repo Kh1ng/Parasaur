@@ -11,6 +11,7 @@ import { test } from 'node:test';
 import { WebSocket, WebSocketServer } from 'ws';
 import type { ClientMessage, ServerMessage } from '@git-agent-harness/contracts';
 import { createWebSocketHandler } from './wsServer.js';
+import { terminals } from './terminals.js';
 import { previewProxy } from './managerChat/previewProxy.js';
 import { createServer } from './server.js';
 import { delayPermissionWrite } from './permissionWriteHold.js';
@@ -185,6 +186,20 @@ test('a chat session runs its turn inside its worktree and archives safely', { t
     ws.send(JSON.stringify({ type: 'terminal.input', terminalId: terminal.terminalId, data: 'cat uncommitted.txt\n' } satisfies ClientMessage));
     for (const deadline = Date.now() + 10_000; !terminalOutput.includes('in flight') && Date.now() < deadline;) await new Promise((r) => setTimeout(r, 20));
     assert.match(terminalOutput, /in flight/, 'the shell runs in the session worktree');
+
+    // A second socket reattaches to the same shell and gets its scrollback;
+    // closing that socket detaches it from the shell.
+    const other = await connect(wsUrl, profile);
+    const reattached = await request(other, 'terminal.opened', 'shell2', {
+      type: 'terminal.open', requestId: 'shell2', profile, sessionId: session.id, cols: 80, rows: 24
+    } satisfies ClientMessage);
+    assert.equal(reattached.terminalId, terminal.terminalId);
+    assert.match(reattached.scrollback, /in flight/);
+    assert.equal(terminals.clientCount(terminal.terminalId), 2);
+    other.close();
+    await once(other, 'close');
+    for (const deadline = Date.now() + 5_000; terminals.clientCount(terminal.terminalId) !== 1 && Date.now() < deadline;) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(terminals.clientCount(terminal.terminalId), 1, 'a closed socket is detached from the shell');
 
     // Uncommitted work is preserved as a patch on archive; branch survives.
     // Archive also kills the session's shell.

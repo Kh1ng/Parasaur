@@ -229,6 +229,9 @@ export type ServerMessage =
       serverVersion: string;
       /** Explicit unauthenticated browser compatibility is enabled on this central server. */
       trustedLanMode?: boolean;
+      /** This socket may open terminals: owner credential, central node, and
+       * the PTY addon is installed. Absent (older servers) means no. */
+      terminalAvailable?: boolean;
       serverProviderCatalog: ServerProviderCatalog;
       sessions: Session[];
       providers: Record<ProviderInstanceId, ProviderStatus>;
@@ -292,6 +295,8 @@ export type ServerMessage =
       type: "error";
       error: string;
       requestId: string;
+      /** Stable machine-readable reason, where the handler provides one. */
+      code?: string;
     }
   | {
       /** Live structured tool-call activity (slice 3): the ACP tool_call
@@ -595,13 +600,13 @@ export type ClientMessage =
       sessionId: string;
     }
   | {
-      /** Open (or reattach to) the shell for a chat session's workspace, or
-       * for the project checkout when sessionId is omitted. One shell per
-       * workspace; it outlives the socket until closed or archived. */
+      /** Open (or reattach to) the shell for a chat session's workspace.
+       * Owner sockets only. One shell per session; it outlives the socket
+       * until closed, archived, or idle with no client. */
       type: "terminal.open";
       requestId: string;
       profile: string;
-      sessionId?: string;
+      sessionId: string;
       cols: number;
       rows: number;
     }

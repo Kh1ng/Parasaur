@@ -4,12 +4,13 @@ import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import type { ClientMessage, ServerMessage } from '@git-agent-harness/contracts';
 import { useWebSocket } from '../ws/WebSocketContext.js';
+import { randomRequestKey } from '../api/client.js';
 
 /** A shell in the chat session's workspace on the node serving this page.
  * Output bypasses the shared inbox: this panel reads its own socket events.
  * Each (re)connect reattaches to the same server-side shell and redraws its
  * retained scrollback. */
-export function TerminalPanel({ profile, sessionId }: { profile: string; sessionId?: string }) {
+export function TerminalPanel({ profile, sessionId }: { profile: string; sessionId: string }) {
   const { socket } = useWebSocket();
   const host = useRef<HTMLDivElement>(null);
   const [status, setStatus] = useState<string | null>('Connecting…');
@@ -24,7 +25,7 @@ export function TerminalPanel({ profile, sessionId }: { profile: string; session
     term.open(host.current);
     fit.fit();
 
-    const requestId = `terminal-${crypto.randomUUID()}`;
+    const requestId = `terminal-${randomRequestKey()}`;
     let terminalId: string | null = null;
     const send = (message: ClientMessage) => { if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message)); };
     endShell.current = () => { if (terminalId) send({ type: 'terminal.close', terminalId }); };

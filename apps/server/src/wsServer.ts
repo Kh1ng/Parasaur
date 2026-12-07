@@ -6,7 +6,7 @@ import { parseDispatchExecutionOptions } from './dispatchExecutionOptions.js';
  */
 
 import { WebSocket, WebSocketServer } from 'ws';
-import { requiresFleetAuthentication, trustedLanWebSocketMode, webSocketAccessValid, webSocketCanApprovePairing } from './webSocketAuth.js';
+import { requiresFleetAuthentication, trustedLanWebSocketMode, webSocketAccessValid, webSocketCanApprovePairing, webSocketPrincipal, webSocketTerminalOwner } from './webSocketAuth.js';
 import { SERVER_VERSION } from './server.js';
 import { createServerPushBus } from './serverPushBus.js';
 import type { AuthHealthMonitor } from './authHealth.js';
@@ -21,8 +21,8 @@ import { getCoordinatorIdentity } from './coordinatorIdentity.js';
 import { assertIssueNotManaged } from './managedIssues.js';
 import * as gahCli from './gahCli.js';
 import { defaultProfile } from './defaultProfile.js';
-import { sendManagerChatMessage, steerManagerChatTurn, cancelManagerChatTurn, getSessionView as getManagerChatSessionView, setChunkPublisher, setChatEventPublishers, setPreviewPublisher, listChatSessions, createChatSession, archiveChatSession, updateChatSession, respondManagerChatPermission, resolveTerminalCwd } from './managerChat/ManagerChatManager.js';
-import { terminalKey, terminals, type TerminalClient } from './terminals.js';
+import { sendManagerChatMessage, steerManagerChatTurn, cancelManagerChatTurn, getSessionView as getManagerChatSessionView, setChunkPublisher, setChatEventPublishers, setPreviewPublisher, listChatSessions, createChatSession, archiveChatSession, updateChatSession, respondManagerChatPermission, resolveTerminalCwd, terminalSessionOpenable } from './managerChat/ManagerChatManager.js';
+import { invalidTerminalMessage, loadPty, terminalKey, terminals, type TerminalClient } from './terminals.js';
 import { generateRequestId, GAHError, createErrorResponse } from '@git-agent-harness/shared';
 import type {
   ServerMessage,
@@ -120,6 +120,7 @@ export function createWebSocketHandler(
     backgroundIntervalMs?: number;
   } = {}
 ) {
+  terminalsOnThisNode = deps.node?.role !== 'worker';
   const registryService = deps.registryService ?? new RegistryService(deps.node?.role === 'worker' ? null : undefined);
   const activityFeed = deps.activityFeed ?? new ActivityFeed();
   const loadEvents = deps.runEvents ?? gahCli.runEvents;
@@ -675,33 +676,66 @@ async function handleManagerChatSessionArchive(ws: WebSocket, message: Extract<C
   }
 }
 
+/** Workers never hand out shells; set from the node role at startup. */
+let terminalsOnThisNode = true;
+
+/** Whether this socket may open a terminal; also sent in the welcome. */
+function terminalAllowed(ws: WebSocket): boolean {
+  return terminalsOnThisNode && webSocketTerminalOwner(ws) !== null && loadPty() !== null;
+}
+
 /** One terminal client per socket, so detach on close finds every attachment. */
 const terminalClients = new WeakMap<WebSocket, TerminalClient>();
 function terminalClient(ws: WebSocket): TerminalClient {
   let client = terminalClients.get(ws);
   if (!client) {
-    client = { send: (message) => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message)); } };
+    client = {
+      send: (message) => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message)); },
+      buffered: () => ws.bufferedAmount
+    };
     terminalClients.set(ws, client);
   }
   return client;
 }
 
+function terminalError(ws: WebSocket, requestId: string, error: string, code: string) {
+  if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'error', requestId, error, code } satisfies ServerMessage));
+}
+
 async function handleTerminal(ws: WebSocket, message: Extract<ClientMessage, { type: `terminal.${string}` }>, requestId: string) {
+  // Owner-only, checked for every terminal message: the shell runs as the
+  // server's OS user with no chat permission step in between.
+  if (!webSocketTerminalOwner(ws)) {
+    return terminalError(ws, requestId, 'Terminals are available only to the owner (coordinator token or this machine).', 'TERMINAL_OWNER_ONLY');
+  }
+  const invalid = invalidTerminalMessage(message as unknown as Record<string, unknown>);
+  if (invalid) return terminalError(ws, requestId, invalid, 'INVALID_TERMINAL_MESSAGE');
   const client = terminalClient(ws);
   try {
     switch (message.type) {
       case 'terminal.open': {
         const cwd = await resolveTerminalCwd(message.profile, message.sessionId);
+        // Resolution awaited: the socket may have closed, lost access, or the
+        // session may have started archiving. Recheck before spawning.
+        if (ws.readyState !== WebSocket.OPEN || !webSocketTerminalOwner(ws)) return;
+        if (!terminalSessionOpenable(message.profile, message.sessionId)) {
+          return terminalError(ws, requestId, 'Chat session is unavailable or archived.', 'TERMINAL_SESSION_UNAVAILABLE');
+        }
         const opened = terminals.open(terminalKey(message.profile, message.sessionId), cwd, message.cols, message.rows, client);
+        console.log(`[terminal] open ${opened.terminalId} by ${webSocketPrincipal(ws)} in ${message.profile}/${message.sessionId}`);
         ws.send(JSON.stringify({ type: 'terminal.opened', requestId, ...opened } satisfies ServerMessage));
         break;
       }
       case 'terminal.input': terminals.input(message.terminalId, message.data, client); break;
       case 'terminal.resize': terminals.resize(message.terminalId, message.cols, message.rows, client); break;
-      case 'terminal.close': terminals.close(message.terminalId, client); break;
+      case 'terminal.close':
+        terminals.close(message.terminalId, client);
+        console.log(`[terminal] close ${message.terminalId} by ${webSocketPrincipal(ws)}`);
+        break;
     }
   } catch (error) {
-    ws.send(JSON.stringify(createErrorResponse(requestId, error instanceof Error ? error : new Error(String(error)))));
+    if (error instanceof GAHError) terminalError(ws, requestId, error.message, error.code);
+    else terminalError(ws, requestId, 'Terminal request failed.', 'TERMINAL_FAILED');
   }
 }
 
@@ -763,6 +797,7 @@ async function sendWelcomeMessage(ws: WebSocket) {
       type: 'server.welcome',
       serverVersion: SERVER_VERSION,
       trustedLanMode: trustedLanWebSocketMode(ws),
+      terminalAvailable: terminalAllowed(ws),
       serverProviderCatalog,
       sessions,
       providers,

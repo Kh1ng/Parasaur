@@ -474,7 +474,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   * conversation's outgoing turns, the same resolved context the embed view's
   * seeded issue/MR chats carry. Absent outside the embed surfaces. */
   gitlabContext?: EmbedContext | null }) {
-  const { sendMessage, messages, isConnected, reconnectSeq, trustedLanMode } = useWebSocket();
+  const { sendMessage, messages, isConnected, reconnectSeq, terminalAvailable } = useWebSocket();
   const wsProfile = useWebSocket().profile;
   const profileOverride = useUiStore((s) => s.profileOverride);
   const setProfileOverride = useUiStore((s) => s.setProfileOverride);
@@ -1688,13 +1688,13 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
                 <button
                   type="button"
                   onClick={() => { setTerminalOpen((v) => !v); closeTools(); }}
-                  disabled={remoteSession || trustedLanMode}
+                  disabled={remoteSession || !terminalAvailable}
                   className="chat-menu-item"
                   aria-expanded={terminalOpen}
                   title={remoteSession
                     ? 'The terminal is unavailable for a chat running on another node.'
-                    : trustedLanMode
-                      ? 'The terminal requires a signed-in or paired device.'
+                    : !terminalAvailable
+                      ? 'Terminals are available only to the owner, on a node with the terminal addon installed.'
                       : 'Open a shell in this session’s workspace'}
                 >
                   <TerminalSquare size={14} aria-hidden="true" /> Terminal

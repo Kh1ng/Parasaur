@@ -301,11 +301,12 @@ async function main() {
     stopWorkerAutoUpdate?.();
     stopNativeReconciliation?.();
     authHealthProber.stop();
-    terminals.closeAll();
+    const terminalsClosed = terminals.closeAll();
     server.close();
     stopRouterQuotaRefresh?.();
     stopRouterModelRefresh?.();
     await stopQuotaRefresh?.();
+    await terminalsClosed;
     process.exit(0);
   };
   process.on('SIGINT', shutdown);
