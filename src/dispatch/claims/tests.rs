@@ -237,8 +237,18 @@ fn paid_route_grant_clears_handoff_and_resumes_escalation_without_consuming_atte
     prof.local_path = tmp.path().display().to_string();
     prof.provider = String::new();
 
+    let work_id = "TICKET-301";
+    let mut prior = LedgerEntry::new("test", &prof, "auto", "fix", "x", None, None);
+    prior.work_id = Some(work_id.into());
+    prior.attempts_started = Some(1);
+    prior.set_failure(
+        crate::ledger::FailureClass::AgentFailure,
+        crate::ledger::FailureStage::AgentRun,
+    );
+    crate::ledger::append(&cfg, &prior).unwrap();
+
     let mut handoff = LedgerEntry::new("test", &prof, "auto", "fix", "x", None, None);
-    handoff.work_id = Some("TICKET-301".into());
+    handoff.work_id = Some(work_id.into());
     handoff.human_required = true;
     handoff.set_failure(
         crate::ledger::FailureClass::HumanBlocked,
@@ -250,7 +260,7 @@ fn paid_route_grant_clears_handoff_and_resumes_escalation_without_consuming_atte
         &LedgerEntry::new_paid_route_approval(
             "test",
             &prof,
-            "TICKET-301",
+            work_id,
             "opencode",
             Some("openai/gpt-paid"),
             true,

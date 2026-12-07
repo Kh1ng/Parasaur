@@ -2,7 +2,7 @@ use super::decision::decide_next_action;
 use super::human_required_reason::HumanRequiredReason;
 use super::recovery::{
     defer_if_branch_attached, human_required_already_reported, human_required_report_identity,
-    latest_clear_attempts_timestamp, no_admission_diagnostics, read_recovery_reports,
+    latest_stuck_loop_reset_timestamp, no_admission_diagnostics, read_recovery_reports,
     read_stuck_loop, recently_capacity_deferred_work_ids, reconcile_abandoned_dispatches,
     record_action_events, remediation_plan_for_action, report_blocked_work_items_once,
     retain_snapshot_candidates,
@@ -513,7 +513,7 @@ fn run_selected_action(
     let original_review_generation = action_review_generation(snapshot, &original_action);
     let mut action = original_action.clone();
     let reset_after = original_action.work_id().and_then(|work_id| {
-        latest_clear_attempts_timestamp(
+        latest_stuck_loop_reset_timestamp(
             &ledger_entries,
             profile_name,
             &crate::config::get_profile(cfg, profile_name).ok()?.repo_id,
@@ -810,7 +810,7 @@ fn run_parallel_once(
                 let mut action = original_action.clone();
 
                 let reset_after = original_action.work_id().and_then(|work_id| {
-                    latest_clear_attempts_timestamp(
+                    latest_stuck_loop_reset_timestamp(
                         &ledger_entries,
                         profile_name,
                         &crate::config::get_profile(cfg, profile_name).ok()?.repo_id,

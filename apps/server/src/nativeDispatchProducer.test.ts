@@ -13,7 +13,7 @@ import type { NativeWorkerHttpTransport } from './nativeWorkerTransport.js';
 import { NativeRouteRefusalError } from './gahCli.js';
 import type { HumanRequiredReasonCode,RemediationPlan } from '@git-agent-harness/contracts';
 
-type RefusalMode='same'|'mixed'|'capacity_and_approval'|'approval_and_unready';
+type RefusalMode='same'|'mixed'|'capacity_and_approval'|'approval_and_unready'|'disabled_and_approval';
 function fixture() {
   const root=mkdtempSync(join(tmpdir(),'gah-native-producer-'));chmodSync(root,0o700);
   const claimsPath=join(root,'claims.json');let claims=new ClaimsService(claimsPath);
@@ -41,15 +41,16 @@ function fixture() {
     plan:async request=>{
       plans++;
       if(routeRefusal) {
-        const approval=['mixed','approval_and_unready'].includes(routeRefusal)&&plans%2===0;
+        const approval=routeRefusal!=='same'&&plans===2;
         const capacity=routeRefusal==='capacity_and_approval'&&plans===1;
         const unready=routeRefusal==='approval_and_unready'&&plans%2===1;
+        const disabled=routeRefusal==='disabled_and_approval'&&plans===1;
         throw new NativeRouteRefusalError(approval
           ? {kind:'approval_required',backend:'codex',backend_instance:'work',model:'fixture-model',
             skipped:[{backend:'codex',backend_instance:'work',model:'fixture-model',reason:'paid_route_approval_required',unavailable_until:null}]}
           : {kind:'no_eligible_backend',preferred_backend:'codex',preferred_model:'fixture-model',
             skipped:[{backend:'codex',backend_instance:'work',model:'fixture-model',
-              reason:capacity?'max_concurrent_reached':unready?'backend_not_ready':'already_attempted_after_capability_failure',unavailable_until:null}],
+              reason:capacity?'max_concurrent_reached':unready?'backend_not_ready':disabled?'backend instance disabled':'already_attempted_after_capability_failure',unavailable_until:null}],
             earliest_reset:null});
       }
       return {args:{...request.args,backend:'codex',model:'fixture-model'}};
@@ -133,7 +134,19 @@ test('capacity from any worker takes precedence over other route refusals',async
   await assert.rejects(f.producer.reserve(f.request),error=>{
     assert.ok(error instanceof NativeRouteRefusalError);
     assert.equal(error.routeError.kind,'no_eligible_backend');
-    assert.ok(error.routeError.skipped.some(route=>route.reason==='max_concurrent_reached'));
+    assert.deepEqual(error.routeError.skipped.map(route=>route.reason),
+      ['max_concurrent_reached','paid_route_approval_required']);
+    return true;
+  });
+});
+
+test('approval takes precedence over a disabled backend instance',async()=>{
+  const f=fixture();f.refuseRoute('disabled_and_approval');
+  await assert.rejects(f.producer.reserve(f.request),error=>{
+    assert.ok(error instanceof NativeRouteRefusalError);
+    assert.equal(error.routeError.kind,'approval_required');
+    assert.deepEqual(error.routeError.skipped.map(route=>route.reason),
+      ['backend instance disabled','paid_route_approval_required']);
     return true;
   });
 });

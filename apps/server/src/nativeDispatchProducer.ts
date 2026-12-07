@@ -16,9 +16,8 @@ interface Preparation {version:1;profile:string;work_id:string;run_id:string;nod
 /** A cancelled start is not re-offered under a new run before this delay,
  * however the cancellation was confirmed (offer reply or reconciliation). */
 const CANCELLED_RETRY_MS=5*60_000;
-// Skips that do not clear by themselves: the item's own history, approval, or a
-// route the worker lacks. Others (disabled or logged out, quota, unreachable catalog) can.
-const LASTING_REASONS=new Set(['already_attempted_after_capability_failure','operator_approval_required','backend CLI not installed']);
+// These skips generally require an operator action or a route change to clear.
+const LASTING_REASONS=new Set(['already_attempted_after_capability_failure','operator_approval_required','backend CLI not installed','backend instance disabled']);
 function mergeRouteRefusals(errors:NativeRouteRefusal[]):NativeRouteRefusal|undefined {
   const first=errors[0];
   if(!first) return;

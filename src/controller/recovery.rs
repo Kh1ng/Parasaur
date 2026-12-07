@@ -370,10 +370,9 @@ fn timestamp_at_or_before(timestamp: &str, boundary: &str) -> bool {
     }
 }
 
-/// Return the latest operator reset that applies to this exact
-/// profile/repository/work item. The ledger remains append-only; consumers
-/// use the tombstone timestamp as the lower bound for controller history.
-pub(super) fn latest_clear_attempts_timestamp<'a>(
+/// Start stuck-loop detection after the latest attempt reset or route-gate
+/// release for this profile, repository, and work item.
+pub(super) fn latest_stuck_loop_reset_timestamp<'a>(
     entries: &'a [crate::ledger::LedgerEntry],
     profile_name: &str,
     repo_id: &str,
@@ -383,7 +382,7 @@ pub(super) fn latest_clear_attempts_timestamp<'a>(
     entries.iter().rev().find_map(|entry| {
         (entry.profile == profile_name
             && entry.repo_id == repo_id
-            && entry.mode == "clear_attempts"
+            && matches!(entry.mode.as_str(), "clear_attempts" | "route_gate_release")
             && entry
                 .work_id
                 .as_deref()
@@ -771,7 +770,7 @@ mod manual_worker_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        latest_clear_attempts_timestamp, recently_capacity_deferred_work_ids,
+        latest_stuck_loop_reset_timestamp, recently_capacity_deferred_work_ids,
         resolve_attached_branch_conflicts, HumanRequiredReason, NextAction, STUCK_LOOP_THRESHOLD,
     };
     use crate::config::{Defaults, GahConfig, RoutingPolicy};
@@ -1329,7 +1328,7 @@ mod tests {
     }
 
     #[test]
-    fn latest_clear_attempts_is_scoped_to_profile_repo_and_work_alias() {
+    fn stuck_loop_reset_is_scoped_to_profile_repo_and_work_alias() {
         let profile: crate::config::Profile = toml::from_str(
             r#"
 display_name = "Real"
@@ -1353,7 +1352,7 @@ default_target_branch = "main"
         other_work.timestamp = "2026-07-05T00:00:03Z".into();
 
         assert_eq!(
-            latest_clear_attempts_timestamp(
+            latest_stuck_loop_reset_timestamp(
                 &[matching, other_profile, other_work],
                 "real",
                 "real-repo",

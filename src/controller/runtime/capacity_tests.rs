@@ -379,10 +379,15 @@ fn select_and_submit(
     action: &crate::controller::NextAction,
     answer: impl FnOnce() -> anyhow::Result<super::native_dispatch::Offered>,
 ) -> String {
+    let entries = crate::ledger::read_entries(cfg).unwrap();
+    let reset_after = action.work_id().and_then(|work_id| {
+        super::latest_stuck_loop_reset_timestamp(&entries, "real", "repo", work_id)
+    });
     assert_eq!(
-        crate::controller::recovery::read_stuck_loop(cfg, "real", action, None, None).unwrap(),
+        crate::controller::recovery::read_stuck_loop(cfg, "real", action, reset_after, None)
+            .unwrap(),
         None,
-        "a selection that only met retryable refusals must not trip the stuck-loop gate"
+        "selection must reach submit without tripping the stuck-loop gate"
     );
     crate::controller::recovery::record_action_events(cfg, "real", action, action, None).unwrap();
     super::run_dispatch_and_record_with_submit(
@@ -540,6 +545,33 @@ fn untyped_native_refusals_escalate_only_after_three_in_a_row() {
         effective_gate(&cfg, "#155").as_deref(),
         Some("native_handoff_unconfirmed")
     );
+}
+
+#[test]
+fn releasing_unconfirmed_native_handoff_allows_the_next_selection_to_submit() {
+    let (_tmp, cfg) = native_config("");
+    let work_id = "#155";
+    let action = ticket_action(work_id);
+    for expected in ["Deferred item ", "Deferred item ", "Blocked "] {
+        let outcome = select_and_submit(&cfg, &action, || {
+            Err(anyhow::anyhow!(
+                "Central native reserve unconfirmed (HTTP 409)"
+            ))
+        });
+        assert!(outcome.starts_with(expected), "{outcome}");
+    }
+    assert_eq!(
+        effective_gate(&cfg, work_id).as_deref(),
+        Some("native_handoff_unconfirmed")
+    );
+
+    let profile = crate::config::get_profile(&cfg, "real").unwrap();
+    let release = crate::ledger::LedgerEntry::new_route_gate_release("real", profile, work_id);
+    crate::ledger::append(&cfg, &release).unwrap();
+    assert_eq!(effective_gate(&cfg, work_id), None);
+
+    let outcome = select_and_submit(&cfg, &action, || Ok(offered("reserved")));
+    assert!(outcome.contains("native run adopted-run"), "{outcome}");
 }
 
 #[test]
