@@ -66,7 +66,8 @@ export function unquoteGitPath(raw: string): string {
     else if (escape) bytes.push(ESCAPES[escape] ?? escape.charCodeAt(0));
     else bytes.push(...encoder.encode(literal));
   }
-  return new TextDecoder().decode(new Uint8Array(bytes));
+  // ignoreBOM: a leading U+FEFF is part of the name, not a byte-order mark.
+  return new TextDecoder('utf-8', { ignoreBOM: true }).decode(new Uint8Array(bytes));
 }
 
 /** A `---`/`+++` path: git adds a tab after a name with a space (an

@@ -189,7 +189,7 @@ export function GitPage() {
                 <p role="status" className="mb-2 rounded-md border border-warning/40 bg-warning/10 px-2 py-1 text-xs text-warning">The diff exceeded the server's size or file budget and was cut short.</p>
               )}
               {!!diff?.hiddenFiles?.length && (
-                <p role="status" className="mb-2 rounded-md border border-subtle bg-raised px-2 py-1 text-xs text-muted">Hidden (sensitive path, content never read): {diff.hiddenFiles.join(', ')}</p>
+                <p role="status" className="mb-2 rounded-md border border-subtle bg-raised px-2 py-1 text-xs text-muted">Withheld (a sensitive path, or a copy or move of one): {diff.hiddenFiles.join(', ')}</p>
               )}
               {diff && (
                 <DiffViewSafe

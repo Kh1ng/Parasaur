@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/experimental-ct-react';
 import React from 'react';
 import { DiffViewSafe } from '../../src/components/DiffView.js';
-import { buildRealGitRepo } from '../../src/test-utils/realGitPatches.js';
+import { buildRealGitRepo, NAMES } from '../../src/test-utils/realGitPatches.js';
 import { THEMES } from '../../src/lib/themes.js';
 import type { DiffLineSelection } from '../../src/lib/diffComments.js';
 
@@ -114,6 +114,18 @@ test.describe('DiffView', () => {
     expect(reported).toEqual({ path: 'many-hunks.txt', side: 'new', startLine: 301, endLine: 301, lines: ['+line 300 EDITED'] });
     // A line-ending-only change shows its CR.
     await expect(component.getByTitle('CRLF line ending')).not.toHaveCount(0);
+  });
+
+  test('a renamed file shows both names and quotes removed lines under the old name', async ({ mount }) => {
+    const repo = buildRealGitRepo();
+    const patch = repo.git(['-c', 'core.quotePath=false', 'diff', '--no-color', '-C', 'HEAD~1', 'HEAD', '--', NAMES.renamedFrom, NAMES.renamedTo]);
+    repo.cleanup();
+    let reported: DiffLineSelection | null = null;
+    const component = await mount(<DiffViewSafe patch={patch} onSelectLines={(selection) => { reported = selection; }} />);
+    await expect(component.getByText(`${NAMES.renamedFrom} → ${NAMES.renamedTo}`, { exact: true })).toBeVisible();
+    await component.getByRole('button', { name: `Line 21 (old) in ${NAMES.renamedTo}` }).click();
+    await component.getByRole('button', { name: /Comment on L21/ }).click();
+    expect(reported).toEqual({ path: NAMES.renamedFrom, side: 'old', startLine: 21, endLine: 21, lines: ['-keep 21'] });
   });
 
   test('an edit next to a no-newline marker stays rendered and reachable at the row cap', async ({ mount, page }) => {

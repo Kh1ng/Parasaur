@@ -75,9 +75,11 @@ function gitInDir(cwd: string, args: string[]): { ok: boolean; out: string; err:
  * started) and the call fails; partial output is never returned.
  * `okExitCodes` covers `git diff --no-index`, which exits 1 when the files
  * differ. */
-function gitAsync(cwd: string, args: string[], deadline: number, okExitCodes: readonly number[] = [0]): Promise<{ ok: boolean; out: string }> {
+function gitAsync(cwd: string, args: string[], deadline: number, okExitCodes: readonly number[] = [0], { input, maxBytes = MAX_DIFF_PATCH_BYTES }: { input?: string; maxBytes?: number } = {}): Promise<{ ok: boolean; out: string }> {
   return new Promise((resolve) => {
-    const child = spawn('git', args, { cwd, env: gitReadEnv(), detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const child = spawn('git', args, { cwd, env: gitReadEnv(), detached: true, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'ignore'] });
+    child.stdin?.on('error', () => { /* git exited early; 'close' reports it */ });
+    child.stdin?.end(input);
     const chunks: Buffer[] = [];
     let size = 0;
     let settled = false;
@@ -91,9 +93,9 @@ function gitAsync(cwd: string, args: string[], deadline: number, okExitCodes: re
       resolve(ok ? { ok, out: Buffer.concat(chunks).toString('utf8') } : { ok, out: '' });
     };
     const timer = setTimeout(() => finish(false, true), Math.max(1, Math.min(SUBPROCESS_TIMEOUT_MS, deadline - Date.now())));
-    child.stdout.on('data', (chunk: Buffer) => {
+    child.stdout!.on('data', (chunk: Buffer) => {
       size += chunk.length;
-      if (size > MAX_DIFF_PATCH_BYTES) finish(false, true);
+      if (size > maxBytes) finish(false, true);
       else chunks.push(chunk);
     });
     child.on('error', () => finish(false, true));
@@ -206,7 +208,7 @@ export interface DiffResult {
   patch: string;
   /** True when the file/byte/time budget cut the patch short. */
   truncated: boolean;
-  /** Changed files omitted by the sensitive-path rule; content never read. */
+  /** Changed files withheld by the sensitive-path rule, including copies or moves of protected content. */
   hiddenFiles: string[];
 }
 
@@ -224,34 +226,83 @@ function untrackedFileSize(cwd: string, path: string): number | null {
   }
 }
 
-/** Changed tracked paths of `range`, split by the sensitive-path rule. With
- * `diff-index` a file whose stat changed but whose content did not is listed
- * too; it yields no patch, and a protected one is named as hidden. Rename
- * and copy pairs are found with the same detection (-C) the patch uses, and
- * a pair with either endpoint protected is withheld whole, so a protected
- * file's content can never appear under its visible partner's name. */
-async function splitChangedPaths(cwd: string, command: 'diff' | 'diff-index', range: string, deadline: number): Promise<{ safe: string[]; hidden: string[] }> {
-  const listed = await gitAsync(cwd, ['-c', 'core.quotePath=false', command, '--name-status', '-z', '-C', range], deadline);
-  if (!listed.ok) throw new Error('git change listing failed or timed out');
-  const tokens = nulList(listed.out);
-  const safe: string[] = [];
-  const hidden: string[] = [];
-  for (let i = 0; i < tokens.length;) {
-    const paths = tokens.slice(i + 1, i + (/^[RC]/.test(tokens[i]) ? 3 : 2));
-    i += paths.length + 1;
-    (paths.every(helperSafePath) ? safe : hidden).push(...paths);
+const hiddenNames = (paths: string[]) => paths.slice(0, 100).map((path) => path.slice(0, 300));
+// Path listings (ls-tree, ls-files) of a large repository exceed the patch cap.
+const LISTING = { maxBytes: 64 * 1024 * 1024 };
+const zeroSha = (sha: string) => /^0+$/.test(sha);
+
+/** Decides which changed paths of a diff may show content. A path is
+ * withheld when it is protected; when its old or new content is
+ * byte-identical to a protected file in the compared trees, the index or the
+ * worktree; or when git's copy detection (`-C --find-copies-harder`) pairs
+ * it with a protected path. The listing itself runs with rename detection
+ * off, so a protected file always appears under its own name. Identical
+ * content is certain; similar content relies on git's heuristic, which does
+ * not see untracked files. */
+async function withholdProtected(cwd: string, deadline: number, command: 'diff' | 'diff-index', range: string, trees: string[], untracked: string[]) {
+  const fail = () => { throw new Error('git change listing failed or timed out'); };
+  const raw = await gitAsync(cwd, ['-c', 'core.quotePath=false', command, '--raw', '-z', '--no-renames', '--no-abbrev', range], deadline, [0], LISTING);
+  if (!raw.ok) fail();
+  const entries: { path: string; oldSha: string; newSha: string }[] = [];
+  const tokens = nulList(raw.out);
+  for (let i = 0; i + 1 < tokens.length; i += 2) {
+    const [, , oldSha, newSha] = tokens[i].split(' ');
+    entries.push({ path: tokens[i + 1], oldSha, newSha });
   }
-  return { safe, hidden };
+
+  // Blobs of every protected file on either side of the diff.
+  const protectedBlobs = new Set<string>();
+  const listings = [...trees.map((tree) => ['ls-tree', '-r', '-z', '--full-tree', tree]), ...(command === 'diff-index' ? [['ls-files', '-s', '-z']] : [])];
+  for (const args of listings) {
+    const listed = await gitAsync(cwd, ['-c', 'core.quotePath=false', ...args], deadline, [0], LISTING);
+    if (!listed.ok) fail();
+    for (const line of nulList(listed.out)) {
+      const tab = line.indexOf('\t');
+      if (!helperSafePath(line.slice(tab + 1))) protectedBlobs.add(line.slice(0, tab).split(' ')[args[0] === 'ls-tree' ? 2 : 1]);
+    }
+  }
+  // Worktree content (diff-index): hash every changed or untracked regular
+  // file, protected ones into the set and the rest for comparison.
+  const worktreeSha = new Map<string, string>();
+  const withheld = new Set<string>();
+  if (command === 'diff-index') {
+    const files = [...entries.map((entry) => entry.path), ...untracked].filter((path) => untrackedFileSize(cwd, path) !== null);
+    // --stdin-paths is line-based: a name with a newline cannot be hashed
+    // there, so it is withheld rather than shown unchecked.
+    for (const path of files) if (path.includes('\n')) withheld.add(path);
+    const hashable = files.filter((path) => !path.includes('\n'));
+    if (hashable.length > 0) {
+      const hashed = await gitAsync(cwd, ['hash-object', '--no-filters', '--stdin-paths'], deadline, [0], { input: hashable.join('\n') + '\n' });
+      if (!hashed.ok) fail();
+      hashed.out.trim().split('\n').forEach((sha, index) => worktreeSha.set(hashable[index], sha));
+    }
+    for (const [path, sha] of worktreeSha) if (!helperSafePath(path)) protectedBlobs.add(sha);
+  }
+
+  const withhold = (path: string, ...shas: (string | undefined)[]) => {
+    if (!helperSafePath(path) || shas.some((sha) => sha && !zeroSha(sha) && protectedBlobs.has(sha))) withheld.add(path);
+  };
+  for (const entry of entries) withhold(entry.path, entry.oldSha, entry.newSha, worktreeSha.get(entry.path));
+  for (const path of untracked) withhold(path, worktreeSha.get(path));
+  const paired = await gitAsync(cwd, ['-c', 'core.quotePath=false', command, '--name-status', '-z', '-C', '--find-copies-harder', range], deadline, [0], LISTING);
+  if (!paired.ok) fail();
+  const pairTokens = nulList(paired.out);
+  for (let i = 0; i < pairTokens.length;) {
+    const paths = pairTokens.slice(i + 1, i + (/^[RC]/.test(pairTokens[i]) ? 3 : 2));
+    i += paths.length + 1;
+    if (!paths.every(helperSafePath)) paths.forEach((path) => withheld.add(path));
+  }
+  return {
+    tracked: entries.map((entry) => entry.path).filter((path) => !withheld.has(path)),
+    untracked: untracked.filter((path) => !withheld.has(path)),
+    hidden: [...withheld]
+  };
 }
 
-const hiddenNames = (paths: string[]) => paths.slice(0, 100).map((path) => path.slice(0, 300));
-
-/** Patch of the safe tracked paths of `range`, with the same rename and
- * copy detection as the listing. */
-async function safeRangeDiff(cwd: string, command: 'diff' | 'diff-index', range: string, ws: string[], deadline: number) {
-  const { safe, hidden } = await splitChangedPaths(cwd, command, range, deadline);
-  const result = safe.length > 0 ? await gitAsync(cwd, [...diffArgs(command), ...ws, '-C', range, '--', ...safe], deadline) : { ok: true, out: '' };
-  return { patch: result.out, truncated: !result.ok, hidden };
+/** Patch of the permitted tracked paths; copy detection runs only among them. */
+async function trackedPatch(cwd: string, command: 'diff' | 'diff-index', range: string, paths: string[], ws: string[], deadline: number) {
+  const result = paths.length > 0 ? await gitAsync(cwd, [...diffArgs(command), ...ws, '-C', range, '--', ...paths], deadline) : { ok: true, out: '' };
+  return { patch: result.out, truncated: !result.ok };
 }
 
 /** Full uncommitted diff of a checkout: tracked changes against HEAD plus
@@ -263,17 +314,16 @@ export async function getWorktreeDiff(cwd: string, opts: DiffOptions = {}): Prom
   const ws = opts.whitespace ? ['-w'] : [];
   const branchResult = await gitAsync(cwd, ['branch', '--show-current'], deadline);
   const branch = branchResult.out.trim() || null;
-  const tracked = await safeRangeDiff(cwd, 'diff-index', 'HEAD', ws, deadline);
-  const listed = await gitAsync(cwd, ['-c', 'core.quotePath=false', 'ls-files', '--others', '--exclude-standard', '-z'], deadline);
+  const listed = await gitAsync(cwd, ['-c', 'core.quotePath=false', 'ls-files', '--others', '--exclude-standard', '-z'], deadline, [0], LISTING);
   if (!listed.ok) throw new Error('git change listing failed or timed out');
-  const untracked = nulList(listed.out);
-  const hidden = [...tracked.hidden, ...untracked.filter((path) => !helperSafePath(path))];
+  const allowed = await withholdProtected(cwd, deadline, 'diff-index', 'HEAD', ['HEAD'], nulList(listed.out));
+  const tracked = await trackedPatch(cwd, 'diff-index', 'HEAD', allowed.tracked, ws, deadline);
 
   let truncated = tracked.truncated;
   let bytes = Buffer.byteLength(tracked.patch);
   const chunks = [tracked.patch];
   let read = 0;
-  for (const path of untracked.filter(helperSafePath)) {
+  for (const path of allowed.untracked) {
     if (read >= MAX_DIFF_UNTRACKED_FILES || Date.now() > deadline) {
       truncated = true;
       break;
@@ -294,7 +344,7 @@ export async function getWorktreeDiff(cwd: string, opts: DiffOptions = {}): Prom
     bytes += cost;
     chunks.push(result.out);
   }
-  return { branch, patch: chunks.join(''), truncated, hiddenFiles: hiddenNames(hidden) };
+  return { branch, patch: chunks.join(''), truncated, hiddenFiles: hiddenNames(allowed.hidden) };
 }
 
 /** Async reviewBase for the diff path. */
@@ -329,8 +379,12 @@ export async function getBranchDiff(cwd: string, requestedBase?: string, opts: D
   const branch = branchResult.out.trim();
   if (!branch) throw new GitDiffClientError('A named branch is required');
   const { base, ref } = await reviewBaseAsync(cwd, requestedBase, deadline);
-  const diff = await safeRangeDiff(cwd, 'diff', `${ref}...HEAD`, opts.whitespace ? ['-w'] : [], deadline);
-  return { branch, base, patch: diff.patch, truncated: diff.truncated, hiddenFiles: hiddenNames(diff.hidden) };
+  const mergeBase = await gitAsync(cwd, ['merge-base', ref, 'HEAD'], deadline);
+  if (!mergeBase.ok) throw new GitDiffClientError(`Branch has no common history with '${base}'`);
+  const range = `${ref}...HEAD`;
+  const allowed = await withholdProtected(cwd, deadline, 'diff', range, [mergeBase.out.trim(), 'HEAD'], []);
+  const diff = await trackedPatch(cwd, 'diff', range, allowed.tracked, opts.whitespace ? ['-w'] : [], deadline);
+  return { branch, base, patch: diff.patch, truncated: diff.truncated, hiddenFiles: hiddenNames(allowed.hidden) };
 }
 
 /** Committed diff for helper input, excluding credential and environment files. */

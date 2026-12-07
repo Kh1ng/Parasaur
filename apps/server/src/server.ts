@@ -2874,10 +2874,14 @@ export function createServer(
     const nodeId = nodeIdRaw as string | undefined;
     const base = baseRaw as string | undefined;
     try {
-      const route = await chatRoute(profile, nodeId, undefined, false);
       // ponytail: diffs are read only where the worktree lives; a worker
-      // action for remote sessions is a follow-up.
-      if (route.remote) return res.status(409).json({ error: 'git_diff_remote_unavailable', message: 'Diff is not available for chats on another node yet.' });
+      // action for remote sessions is a follow-up. The session's own record
+      // decides where it lives, whatever node the request names.
+      const remoteOnly = () => res.status(409).json({ error: 'git_diff_remote_unavailable', message: 'Diff is not available for chats on another node yet.' });
+      const owner = sessionId ? getSession(profile, sessionId, chatSessionStoreOptions)?.nodeId : undefined;
+      if (owner && owner !== getCoordinatorIdentity(undefined, coordinatorPort).node_id) return remoteOnly();
+      const route = await chatRoute(profile, nodeId, undefined, false);
+      if (route.remote) return remoteOnly();
       const target = await resolveGitTargetReadOnly(route.profileName, sessionId);
       if (target.kind === 'error') return res.status(target.status).json({ error: target.error });
       let result: object;

@@ -21,7 +21,8 @@ export const NAMES = {
   tab: 'tab\there.txt',
   modeOnly: 'mode b/test',
   renamedFrom: 'rename-src.txt',
-  renamedTo: 'renamed "dst" 😀.txt'
+  renamedTo: 'renamed "dst" 😀.txt',
+  bom: '\uFEFFbom\tname.txt'
 };
 
 const lines = (count: number, label: string) => Array.from({ length: count }, (_, i) => `${label} ${i + 1}`);
@@ -55,6 +56,7 @@ export function buildRealGitRepo(): RealGitRepo {
   write('many-hunks.txt', `${many.join('\n')}\n`);
   write(NAMES.renamedFrom, `${lines(40, 'keep').join('\n')}\n`);
   write('pure-rename-src.txt', `${lines(10, 'pure').join('\n')}\n`);
+  write('bom-src.txt', `${lines(10, 'bom').join('\n')}\n`);
   write('copy-src.txt', `${lines(40, 'copy').join('\n')}\n`);
   write('binary.dat', Buffer.from([0, 1, 2, 3, 0, 255]));
   write(NAMES.modeOnly, 'echo mode\n');
@@ -85,6 +87,8 @@ export function buildRealGitRepo(): RealGitRepo {
   write(NAMES.renamedTo, `${lines(40, 'keep').map((line, i) => (i === 20 ? `${line} changed` : line)).join('\n')}\n`);
   rmSync(join(dir, 'pure-rename-src.txt'));
   write('pure rename dst.txt', `${lines(10, 'pure').join('\n')}\n`);
+  rmSync(join(dir, 'bom-src.txt'));
+  write(NAMES.bom, `${lines(10, 'bom').join('\n')}\n`);
   write('copy-src.txt', `${lines(40, 'copy').map((line, i) => (i === 0 ? 'copy source edited' : line)).join('\n')}\n`);
   write('copy-dst.txt', `${lines(40, 'copy').map((line, i) => (i === 39 ? 'copy dst edited' : line)).join('\n')}\n`);
   write('binary.dat', Buffer.from([0, 9, 9, 9, 0, 255, 7]));

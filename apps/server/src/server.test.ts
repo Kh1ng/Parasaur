@@ -14,7 +14,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { archiveSession, createSession, setChatSessionStoreOptions } from './managerChat/chatSessions.js';
+import { archiveSession, createSession, setChatSessionStoreOptions, storeSession } from './managerChat/chatSessions.js';
 import { withFixtureServer } from './fixtureGahHarness.js';
 
 const gitFixtures = resolve(dirname(fileURLToPath(import.meta.url)), '../tests/fixtures');
@@ -1082,6 +1082,16 @@ test('GET /api/git/diff validates mode and scope and serves both diff modes', { 
     const remote = await fetch(`${baseUrl}/api/git/diff?profile=${encodeURIComponent(project.chat_profile)}&nodeId=far&mode=worktree`);
     assert.equal(remote.status, 409);
     assert.deepEqual(await remote.json(), { error: 'git_diff_remote_unavailable', message: 'Diff is not available for chats on another node yet.' });
+    // The session's own record decides: a local profile whose session moved
+    // to the worker is refused even when the request names no node, or
+    // names this one.
+    const moved = await createSession({ profile, profileInfo, backend: 'codex', worktree: false }, { stateDir: join(root, 'chat') });
+    storeSession({ ...moved, nodeId: 'far', worktreePath: checkout }, { stateDir: join(root, 'chat') });
+    for (const query of [`&mode=worktree&sessionId=${moved.id}`, `&mode=worktree&sessionId=${moved.id}&nodeId=${encodeURIComponent(central.node_id)}`]) {
+      const refused = await diff(query);
+      assert.equal(refused.status, 409, query);
+      assert.equal((await refused.json() as { error: string }).error, 'git_diff_remote_unavailable');
+    }
   } finally {
     await new Promise<void>((done) => server.close(() => done()));
     process.env = savedEnv;

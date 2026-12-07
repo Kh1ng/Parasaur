@@ -1004,8 +1004,8 @@ export interface GitDiffResult {
   readOnly?: boolean;
   /** True when the server hit its file/byte budget and cut the patch short. */
   truncated?: boolean;
-  /** Changed files omitted because they match the sensitive-path rule;
-   * their content is never returned. */
+  /** Changed files whose content is withheld: sensitive paths, and files
+   * whose content is a copy or move of a sensitive file. */
   hiddenFiles?: string[];
   /** True when the patch was produced with `git diff -w`. */
   whitespace?: boolean;

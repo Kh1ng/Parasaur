@@ -57,7 +57,7 @@ test.describe('SessionDiffPanel', () => {
       <SessionDiffPanel profile="gah" sessionId="s1" onAddComment={() => {}} onClose={() => {}} />
     );
     await expect(component.getByText(/exceeded the server's size or file budget/)).toBeVisible();
-    await expect(component.getByText(/Hidden \(sensitive path/)).toContainText('.env.production');
+    await expect(component.getByText(/Withheld \(a sensitive path/)).toContainText('.env.production');
   });
 
   test('the mode toggle refetches with the new mode', async ({ mount, page }) => {

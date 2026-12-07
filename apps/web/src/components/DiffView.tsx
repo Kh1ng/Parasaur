@@ -157,7 +157,8 @@ function buildSelection(file: DiffFile, selection: Selection): DiffLineSelection
   const endLine = numberOf(picked[picked.length - 1]);
   if (startLine < 1 || endLine < 1) return null;
   return {
-    path: file.path,
+    // Old-side lines of a rename or copy come from the source file.
+    path: selection.side === 'old' ? file.oldPath : file.path,
     side: selection.side,
     startLine,
     endLine,
@@ -388,7 +389,9 @@ export function DiffView({
             {isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
           </button>
           <FileDiff size={13} className="shrink-0 text-muted" />
-          <span className="min-w-0 flex-1 whitespace-pre-wrap break-all text-primary">{file.path}</span>
+          <span className="min-w-0 flex-1 whitespace-pre-wrap break-all text-primary">
+            {file.status === 'renamed' || file.status === 'copied' ? `${file.oldPath} → ${file.path}` : file.path}
+          </span>
           <span className={`shrink-0 ${statusClass(file.status)}`}>{file.status}</span>
           {stats && <span className="shrink-0 tabular-nums text-good">+{stats.added}</span>}
           {stats && <span className="shrink-0 tabular-nums text-critical">-{stats.deleted}</span>}

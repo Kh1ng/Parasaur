@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test, describe } from 'node:test';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, realpathSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readFileSync, realpathSync, renameSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { commitGitChanges, getBranchDiff, getGitReviewState, getGitStatusCached, getGitWorktreesCached, getReviewChangesForHelper, getReviewHelperPatch, getSelectedChangesForHelper, getSelectedChangesPatch, getWorktreeDiff, GitDiffClientError, parseWorktreeList } from './gitCache.js';
@@ -415,50 +415,66 @@ describe('getBranchDiff', () => {
   });
 });
 
-describe('diff withholds renames and copies that touch a sensitive path', () => {
+describe('protected content never appears under another name', () => {
   const git = (dir: string, ...args: string[]) => execFileSync('git', ['-C', dir, ...args]);
-  // Both directions, with each source committed on the base: a protected
-  // file renamed to a visible name, and a visible file renamed to a
-  // protected name. The visible endpoint must not carry the content.
+  const lines = (tag: string) => Array.from({ length: 12 }, (_, i) => `${tag} line ${i + 1}`).join('\n') + '\n';
+  // Sources committed on the base: protected files (one moved away, one
+  // left unchanged) and a visible file that moves onto a protected name.
   const seed = (dir: string) => {
-    writeFileSync(join(dir, '.env.source'), 'SECRET_FROM_SOURCE=1\nline two\nline three\n');
-    writeFileSync(join(dir, 'visible-old.txt'), 'SECRET_INTO_TARGET=1\nline two\nline three\n');
+    writeFileSync(join(dir, '.env.source'), lines('SECRET_SOURCE'));
+    writeFileSync(join(dir, '.env.keep'), lines('SECRET_KEEP'));
+    writeFileSync(join(dir, 'visible-old.txt'), lines('SECRET_TARGET'));
     writeFileSync(join(dir, 'plain.txt'), 'plain\n');
     git(dir, 'add', '-A');
     git(dir, 'commit', '-m', 'seed on base');
   };
-  const rename = (dir: string) => {
-    git(dir, 'mv', '.env.source', 'visible-new.txt');
-    git(dir, 'mv', 'visible-old.txt', '.env.target');
-    writeFileSync(join(dir, 'plain.txt'), 'plain edited\n');
-    git(dir, 'add', '-A');
-  };
-  const check = ({ patch, hiddenFiles }: { patch: string; hiddenFiles: string[] }) => {
+  const edit = (dir: string) => writeFileSync(join(dir, 'plain.txt'), 'plain edited\n');
+  const scenarios: [string, (dir: string) => void][] = [
+    ['an unstaged move in both directions', (dir) => {
+      renameSync(join(dir, '.env.source'), join(dir, 'visible-new.txt'));
+      renameSync(join(dir, 'visible-old.txt'), join(dir, '.env.target'));
+    }],
+    ['a staged move in both directions', (dir) => {
+      git(dir, 'mv', '.env.source', 'visible-new.txt');
+      git(dir, 'mv', 'visible-old.txt', '.env.target');
+    }],
+    ['an exact copy of an unchanged protected file', (dir) => copyFileSync(join(dir, '.env.keep'), join(dir, 'copy.txt'))],
+    ['a staged, edited copy of an unchanged protected file', (dir) => {
+      writeFileSync(join(dir, 'copy.txt'), `${lines('SECRET_KEEP')}one more line\n`);
+      git(dir, 'add', 'copy.txt');
+    }]
+  ];
+  const check = ({ patch }: { patch: string }) => {
     assert.doesNotMatch(patch, /SECRET_/);
-    assert.doesNotMatch(patch, /visible-(new|old)|\.env/);
     assert.match(patch, /\+plain edited/);
-    assert.deepEqual([...hiddenFiles].sort(), ['.env.source', '.env.target', 'visible-new.txt', 'visible-old.txt']);
   };
 
-  test('base mode', async () => {
-    const origin = mkdtempSync(join(tmpdir(), 'gah-gitdiff-rename-origin-'));
-    execFileSync('git', ['init', '--bare', '--initial-branch=main', origin]);
-    const dir = initRepo();
-    seed(dir);
-    git(dir, 'remote', 'add', 'origin', origin);
-    git(dir, 'push', '-u', 'origin', 'main');
-    git(dir, 'switch', '-c', 'feature/rename');
-    rename(dir);
-    git(dir, 'commit', '-m', 'renames');
-    check(await getBranchDiff(dir));
-  });
+  for (const [name, change] of scenarios) {
+    test(`worktree mode: ${name}`, async () => {
+      const dir = initRepo();
+      seed(dir);
+      change(dir);
+      edit(dir);
+      check(await getWorktreeDiff(dir));
+    });
 
-  test('worktree mode (staged renames)', async () => {
-    const dir = initRepo();
-    seed(dir);
-    rename(dir);
-    check(await getWorktreeDiff(dir));
-  });
+    test(`base mode: ${name}, committed`, async () => {
+      const origin = mkdtempSync(join(tmpdir(), 'gah-gitdiff-protected-origin-'));
+      execFileSync('git', ['init', '--bare', '--initial-branch=main', origin]);
+      const dir = initRepo();
+      seed(dir);
+      git(dir, 'remote', 'add', 'origin', origin);
+      git(dir, 'push', '-u', 'origin', 'main');
+      git(dir, 'switch', '-c', 'feature/protected');
+      change(dir);
+      edit(dir);
+      git(dir, 'add', '-A');
+      git(dir, 'commit', '-m', 'change');
+      const result = await getBranchDiff(dir);
+      check(result);
+      assert.ok(result.hiddenFiles.length > 0, 'withheld entries are listed');
+    });
+  }
 });
 
 test('a timed-out diff kills the whole git process group', { skip: process.platform === 'win32' }, async () => {

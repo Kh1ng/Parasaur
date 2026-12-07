@@ -47,6 +47,8 @@ type WebSocketContextType = {
   backendConfigured: Record<string, boolean>;
   serverVersion: string | null;
   trustedLanMode: boolean;
+  /** The server accepts `quotedContext` on chat sends (diff comments). */
+  chatQuotedContext: boolean;
   profile: string | null;
   mergeRequests: MergeRequest[];
   availability: AvailabilityScope[];
@@ -102,6 +104,7 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
   // `configured_backend_path()`. Maps backend name -> configured bool.
   const [backendConfigured, setBackendConfigured] = useState<Record<string, boolean>>({});
   const [trustedLanMode, setTrustedLanMode] = useState(false);
+  const [chatQuotedContext, setChatQuotedContext] = useState(false);
   const [serverVersion, setServerVersion] = useState<string | null>(null);
   const [profile, setProfile] = useState<string | null>(null);
   const [mergeRequests, setMergeRequests] = useState<MergeRequest[]>([]);
@@ -278,6 +281,7 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
             case 'server.welcome':
               setServerVersion(message.serverVersion);
               setTrustedLanMode(message.trustedLanMode === true);
+              setChatQuotedContext(message.chatQuotedContext === true);
               setServerProviderCatalog(message.serverProviderCatalog);
               setSessions(message.sessions);
               useSessionOutputStore.getState().sessionsReplaced(message.sessions);
@@ -442,6 +446,7 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
     backendConfigured,
     serverVersion,
     trustedLanMode,
+    chatQuotedContext,
     profile,
     mergeRequests,
     availability,

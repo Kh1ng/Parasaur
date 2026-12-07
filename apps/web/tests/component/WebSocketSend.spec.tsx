@@ -52,3 +52,18 @@ test('sendMessage returns false and sends nothing when the socket is not open', 
   await expect(component.getByText('result:false')).toBeVisible();
   expect(await page.evaluate(() => (window as any).__sockets[0].sent)).toEqual([]);
 });
+
+test('the server advertises quoted diff context in its welcome; an older server does not', async ({ mount, page }) => {
+  await installControllableSocket(page);
+  const component = await mount(<WebSocketProvider><WebSocketSendProbe message={MESSAGE} /></WebSocketProvider>);
+  const welcome = (extra: Record<string, unknown>) => page.evaluate((fields) => {
+    const socket = (window as any).__sockets.at(-1);
+    socket.readyState = WebSocket.OPEN;
+    socket.onopen?.();
+    socket.onmessage({ data: JSON.stringify({ type: 'server.welcome', serverVersion: 'x', serverProviderCatalog: { providers: [] }, sessions: [], providers: {}, ...fields }) });
+  }, extra);
+  await welcome({});
+  await expect(component.getByText('quoted:false')).toBeVisible();
+  await welcome({ chatQuotedContext: true });
+  await expect(component.getByText('quoted:true')).toBeVisible();
+});

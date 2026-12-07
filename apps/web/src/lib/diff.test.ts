@@ -58,6 +58,7 @@ describe('parseUnifiedDiff against real git output', () => {
     const byPath = new Map(parseUnifiedDiff(repo.patch()).map((file) => [file.path, file]));
     expect(byPath.get(NAMES.renamedTo)).toMatchObject({ status: 'renamed', oldPath: NAMES.renamedFrom });
     expect(byPath.get('pure rename dst.txt')).toMatchObject({ status: 'renamed', oldPath: 'pure-rename-src.txt', hunks: [] });
+    expect(byPath.get(NAMES.bom)).toMatchObject({ status: 'renamed', oldPath: 'bom-src.txt', hunks: [] });
     expect(byPath.get('copy-dst.txt')).toMatchObject({ status: 'copied', oldPath: 'copy-src.txt' });
     expect(byPath.get('binary.dat')).toMatchObject({ status: 'binary' });
     expect(byPath.get(NAMES.modeOnly)).toMatchObject({ status: 'modified', hunks: [], note: expect.stringMatching(/100644.*100755/) });

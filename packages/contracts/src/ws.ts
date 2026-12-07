@@ -229,6 +229,9 @@ export type ServerMessage =
       serverVersion: string;
       /** Explicit unauthenticated browser compatibility is enabled on this central server. */
       trustedLanMode?: boolean;
+      /** `manager.chat.send` accepts `quotedContext`. Absent on older servers,
+       * which ignore the field. */
+      chatQuotedContext?: boolean;
       serverProviderCatalog: ServerProviderCatalog;
       sessions: Session[];
       providers: Record<ProviderInstanceId, ProviderStatus>;
@@ -501,8 +504,9 @@ export type ClientMessage =
       requestId: string;
       profile: string;
       message: string;
-      /** Labeled repository text quoted from the diff viewer. The server
-       * appends it to `message` for the agent; the session title comes from
+      /** Repository text quoted from the diff viewer (at most 32,000
+       * characters). The server frames it as quoted file content and appends
+       * it to `message` for the agent; the session title comes from
        * `message` alone. */
       quotedContext?: string;
       /** WP2 sessions: target session within the profile. Omitted (or

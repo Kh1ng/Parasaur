@@ -103,7 +103,7 @@ export function SessionDiffPanel({ profile, sessionId, nodeId, onAddComment, onC
         )}
         {!!diff?.hiddenFiles?.length && (
           <p role="status" className="mb-2 rounded-md border border-subtle bg-raised px-2 py-1 text-xs text-muted">
-            Hidden (sensitive path, content never read): {diff.hiddenFiles.join(', ')}
+            Withheld (a sensitive path, or a copy or move of one): {diff.hiddenFiles.join(', ')}
           </p>
         )}
         {diff && (

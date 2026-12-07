@@ -475,7 +475,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   * conversation's outgoing turns, the same resolved context the embed view's
   * seeded issue/MR chats carry. Absent outside the embed surfaces. */
   gitlabContext?: EmbedContext | null }) {
-  const { sendMessage, messages, isConnected, reconnectSeq } = useWebSocket();
+  const { sendMessage, messages, isConnected, reconnectSeq, chatQuotedContext } = useWebSocket();
   const wsProfile = useWebSocket().profile;
   const profileOverride = useUiStore((s) => s.profileOverride);
   const setProfileOverride = useUiStore((s) => s.setProfileOverride);
@@ -1368,11 +1368,12 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
         deliveredContextRef.current = signature;
       }
     }
-    // Pending diff comments travel as quoted context: the server appends the
-    // block for the agent and titles a new session from the draft alone. A
-    // slash command (checked on the draft, before any preamble) carries none.
-    const isCommand = text.startsWith('/');
-    const { block, included } = isCommand ? { block: '', included: 0 } : formatDiffComments(activeComments);
+    // Pending diff comments travel as quoted context on a send: the server
+    // frames the block for the agent and titles a new session from the draft
+    // alone. A slash command (checked on the draft, before any preamble), a
+    // steer into a running turn, and a server without quotedContext carry none.
+    const withheld = text.startsWith('/') ? 'command' : turnBusy ? 'steer' : !chatQuotedContext ? 'server' : undefined;
+    const { block, included } = withheld ? { block: '', included: 0 } : formatDiffComments(activeComments);
     const shown = block ? `${message}\n\n${block}` : message;
     const requestId = generateRequestId();
     setTurns((prev) => [...prev, {
@@ -1389,7 +1390,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
         type: 'manager.chat.steer',
         requestId,
         profile,
-        message: shown,
+        message,
         ...(sessionId ? { sessionId } : {})
       });
     } else {
@@ -1406,7 +1407,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
     }
     // Only comments that went out on an enqueued message are cleared; the
     // rest stay pending and the user is told.
-    const { remaining, notice } = afterSend(activeComments, included, sent, isCommand);
+    const { remaining, notice } = afterSend(activeComments, included, sent, withheld);
     if (remaining.length !== activeComments.length) setPendingComments(remaining.length ? { key: checkoutKey, items: remaining } : null);
     if (notice) setTurns((prev) => [...prev, { role: 'system', text: notice }]);
   };
