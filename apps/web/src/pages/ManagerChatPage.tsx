@@ -73,10 +73,13 @@ interface PendingRequest {
 /** One file picked in the composer, from selection until the send that
  * carries it: uploading -> ready (server-assigned descriptor) or failed.
  * `file` is absent on chips restored after a failed send -- only the
- * server's descriptor survives there. */
+ * server's descriptor survives there. `origin` is the conversation the
+ * file was uploaded under: discards always target it, even after the
+ * composer has already switched to another conversation. */
 interface PendingAttachment {
   key: string;
   file?: File;
+  origin: { profile: string; sessionId: string };
   /** Object URL for a local image thumbnail; null for other files. */
   previewUrl: string | null;
   status: 'uploading' | 'ready' | 'failed';
@@ -608,7 +611,14 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
       for (const pending of current) {
         if (pending.previewUrl) URL.revokeObjectURL(pending.previewUrl);
         if (pending.status === 'ready' && pending.attachment) {
-          void gahApi.deleteChatAttachment(profile, sessionId ?? 'default', pending.attachment.id).catch(() => undefined);
+          // Discard against the upload's OWN conversation, not the one the
+          // composer just switched to.
+          void gahApi.deleteChatAttachment(pending.origin.profile, pending.origin.sessionId, pending.attachment.id).catch(() => undefined);
+        } else if (pending.status === 'uploading') {
+          // The upload may still land after the switch: mark it discarded
+          // so its result is deleted against its originating conversation
+          // the moment it arrives.
+          discardedUploadKeysRef.current.add(pending.key);
         }
       }
       sentAttachmentsRef.current.clear();
@@ -636,11 +646,13 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
    * remove it (or fix and re-attach) to send. */
   const attachFiles = (files: Iterable<File>) => {
     if (turnBusy || selectedNode?.role === 'worker') return;
+    const origin = { profile, sessionId: sessionId ?? 'default' };
     const entries = [...files].map((file, index) => {
       const key = `${Date.now().toString(36)}-${index}-${Math.random().toString(36).slice(2, 8)}`;
       return {
         key,
         file,
+        origin,
         previewUrl: file.type.startsWith('image/') ? URL.createObjectURL(file) : null,
         status: 'uploading' as const
       };
@@ -648,12 +660,13 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
     if (entries.length === 0) return;
     setPendingAttachments((current) => [...current, ...entries]);
     for (const entry of entries) {
-      gahApi.uploadChatAttachment(profile, sessionId ?? 'default', entry.file)
+      gahApi.uploadChatAttachment(entry.origin.profile, entry.origin.sessionId, entry.file)
         .then((attachment) => {
-          // The chip was removed before the upload finished: discard the
-          // now-orphaned upload instead of letting it occupy the quota.
+          // The chip was removed (or its conversation switched away)
+          // before the upload finished: discard the now-orphaned upload
+          // against its originating conversation.
           if (discardedUploadKeysRef.current.delete(entry.key)) {
-            void gahApi.deleteChatAttachment(profile, sessionId ?? 'default', attachment.id).catch(() => undefined);
+            void gahApi.deleteChatAttachment(entry.origin.profile, entry.origin.sessionId, attachment.id).catch(() => undefined);
             if (entry.previewUrl) URL.revokeObjectURL(entry.previewUrl);
             return;
           }
@@ -678,9 +691,10 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
       if (removed.status === 'uploading') {
         discardedUploadKeysRef.current.add(key);
       } else if (removed.status === 'ready' && removed.attachment) {
-        // The unsent upload is discarded server-side too: an abandoned chip
-        // must not occupy the conversation's storage until expiry.
-        void gahApi.deleteChatAttachment(profile, sessionId ?? 'default', removed.attachment.id).catch(() => undefined);
+        // The unsent upload is discarded server-side too -- against the
+        // conversation it was uploaded to: an abandoned chip must not
+        // occupy that conversation's storage until expiry.
+        void gahApi.deleteChatAttachment(removed.origin.profile, removed.origin.sessionId, removed.attachment.id).catch(() => undefined);
       }
       return current.filter((pending) => pending.key !== key);
     });
@@ -1287,6 +1301,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
             ...current.filter((pending) => !(pending.attachment && attachmentIds.has(pending.attachment.id))),
             ...undelivered.map((attachment) => ({
               key: `restored-${attachment.id}`,
+              origin: { profile, sessionId: sessionId ?? 'default' },
               previewUrl: null,
               status: 'ready' as const,
               attachment
@@ -2160,14 +2175,18 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
                   {turn.attachments.map((attachment) => (
                     <span
                       key={attachment.id}
-                      className="flex max-w-[16rem] items-center gap-1.5 rounded-full border border-subtle bg-overlay/5 px-2 py-0.5 text-[11px] text-secondary"
-                      title={`${attachment.name} (${formatBytes(attachment.size)})`}
+                      className={`flex max-w-[16rem] items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] ${attachment.unavailable ? 'border-subtle bg-overlay/5 text-muted line-through' : 'border-subtle bg-overlay/5 text-secondary'}`}
+                      title={attachment.unavailable
+                        ? `${attachment.name} (no longer available; the uploaded file was reclaimed)`
+                        : `${attachment.name} (${formatBytes(attachment.size)})`}
                     >
                       {attachment.kind === 'image'
                         ? <ImageIcon size={11} className="shrink-0" aria-hidden="true" />
                         : <FileText size={11} className="shrink-0" aria-hidden="true" />}
                       <span className="truncate">{attachment.name}</span>
-                      <span className="shrink-0 text-[10px] text-muted">{formatBytes(attachment.size)}</span>
+                      {attachment.unavailable
+                        ? <span className="shrink-0 text-[10px] text-muted">unavailable</span>
+                        : <span className="shrink-0 text-[10px] text-muted">{formatBytes(attachment.size)}</span>}
                     </span>
                   ))}
                 </div>

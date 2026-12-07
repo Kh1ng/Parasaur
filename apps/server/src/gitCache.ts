@@ -8,6 +8,7 @@ import { realpathSync } from 'node:fs';
 import { promisify } from 'node:util';
 import type { GitReviewState } from '@git-agent-harness/contracts';
 import { AsyncTtlCache } from './asyncTtlCache.js';
+import { isStagedAttachmentPath } from './managerChat/stagedAttachments.js';
 
 const DEFAULT_GIT_CACHE_TTL_MS = 15_000; // 15 seconds TTL for git data
 // Bounds on every git/gh/glab subprocess: a hung or chatty provider call
@@ -71,6 +72,15 @@ function changedFiles(cwd: string) {
   const staged = new Set(nulList(gitOutput(cwd, ['diff', '--cached', '--name-only', '-z', '--no-renames'])));
   const unstaged = new Set(nulList(gitOutput(cwd, ['diff', '--name-only', '-z', '--no-renames'])));
   const untracked = new Set(nulList(gitOutput(cwd, ['ls-files', '--others', '--exclude-standard', '-z'])));
+  // Staged attachment copies are prompt input (see managerChat/
+  // stagedAttachments.ts), never workspace state: keep them out of every
+  // review, commit selection and helper diff regardless of git's ignore
+  // rules, which only hide and can be missing in a fresh checkout.
+  for (const paths of [staged, unstaged, untracked] as [Set<string>, Set<string>, Set<string>]) {
+    for (const path of [...paths]) {
+      if (isStagedAttachmentPath(path)) paths.delete(path);
+    }
+  }
   const paths = [...new Set([...staged, ...unstaged, ...untracked])].sort();
   return {
     paths,
@@ -221,7 +231,12 @@ export async function getGitStatusCached(profile: string, cwd: string, sessionId
     // just `branch` with no upstream) -- strip the tracking/ahead-behind
     // suffix down to the branch name alone.
     const branch = branchLine.split('...')[0].split(' ')[0];
-    const changes = lines.slice(1).map((l) => ({ status: l.slice(0, 2).trim(), path: l.slice(3) }));
+    // Staged attachment copies are prompt input, never workspace state
+    // (see managerChat/stagedAttachments.ts): the commit/PR file selection
+    // never offers them, regardless of git's ignore rules.
+    const changes = lines.slice(1)
+      .map((l) => ({ status: l.slice(0, 2).trim(), path: l.slice(3) }))
+      .filter((change) => !isStagedAttachmentPath(change.path));
     return { branch, changes, cwd };
   });
 }

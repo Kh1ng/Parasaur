@@ -16,9 +16,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { acpAttachmentBlocks } from './acpAdapter.js';
 import { agyBackendSpec, createHeadlessBackend, decodeVibeToolRequest } from './headlessAdapter.js';
@@ -162,4 +162,156 @@ test('headless mapping: AGY\'s stream-json line carries the prompt verbatim', as
   const text = line.message.content.find((block) => block.type === 'text')?.text ?? '';
   assert.match(text, /review this/);
   assert.match(text, /\/state\/blobs\/0123456789abcdef/);
+});
+
+/** A backend whose process itself reads the staged file (AGY's shape: the
+ * sandboxed CLI reads inside its cwd) -- proves the staged copy is
+ * readable by the backend, not just present in the prompt text. */
+function readingCli(cli: string): string {
+  writeFileSync(cli, [
+    '#!/bin/sh',
+    'PROMPT=$(cat)',
+    'STAGED=$(printf \'%s\' "$PROMPT" | grep -o \'[^ "]*\\.gah/attachments/[^ "]*\' | head -1)',
+    'CONTENT=$(cat "$STAGED")',
+    'printf \'{"event":"result","result":{"status":"SUCCESS","response":"%s"}}\\n\' "$CONTENT"'
+  ].join('\n'), { mode: 0o755 });
+  return cli;
+}
+
+test('headless mapping: AGY reads the staged file through its own read path', { timeout: 30_000 }, async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'gah-agy-attachments-state-'));
+  setChatSessionStoreOptions({ stateDir });
+  const cwd = mkdtempSync(join(tmpdir(), 'gah-agy-attachments-wt-'));
+  const cliDir = mkdtempSync(join(tmpdir(), 'gah-agy-attachments-cli-'));
+  try {
+    execFileSync('git', ['init', '-q', '-b', 'main', cwd]);
+    execFileSync('git', ['-C', cwd, 'config', 'user.email', 'test@gah']);
+    execFileSync('git', ['-C', cwd, 'config', 'user.name', 'gah test']);
+    execFileSync('git', ['-C', cwd, 'commit', '--allow-empty', '-m', 'init', '-q']);
+
+    const stored = await storeChatAttachment('gah', 'sess-1', { name: 'notes.txt', mimeType: 'text/plain', bytes: new TextEncoder().encode('AGY-ATTACHMENT-7c31') }, { stateDir });
+    const prompt = `what does the attached file say\n\nAttached files (stored on this machine; read them at these paths):\n- notes.txt: ${stored.path}`;
+    const backend = createHeadlessBackend(agyBackendSpec({ executable: readingCli(join(cliDir, 'fake-agy')), state_root: null }));
+    const result = await backend.runTurn({ key: 'p#sess-1', profile: 'p' }, {
+      prompt,
+      history: [],
+      cwd,
+      attachments: [stored],
+      onChunk: () => {}, onToolResult: () => {}
+    });
+    // The CLI process opened and read the STAGED copy inside its own cwd:
+    // delivery is proven end to end, not just as a path in a JSON envelope.
+    assert.match(result.reply, /AGY-ATTACHMENT-7c31/);
+    // The staged copy is removed once the turn ends, and git never saw it.
+    assert.equal(execFileSync('git', ['-C', cwd, 'status', '--porcelain'], { encoding: 'utf8' }).trim(), '');
+    const leftovers = execFileSync('find', [join(cwd, '.gah'), '-type', 'f'], { encoding: 'utf8' }).trim();
+    assert.equal(leftovers, '', 'no staged copy outlives the turn');
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+    rmSync(cliDir, { recursive: true, force: true });
+  }
+});
+
+test('headless staging in a real linked worktree: git never lists or commits the copies', { timeout: 30_000 }, async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'gah-linked-attachments-state-'));
+  setChatSessionStoreOptions({ stateDir });
+  const root = mkdtempSync(join(tmpdir(), 'gah-linked-attachments-'));
+  const repo = join(root, 'repo');
+  const worktree = join(root, 'linked-wt');
+  const cliDir = mkdtempSync(join(tmpdir(), 'gah-linked-attachments-cli-'));
+  try {
+    execFileSync('git', ['init', '-q', '-b', 'main', repo]);
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@gah']);
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 'gah test']);
+    writeFileSync(join(repo, 'README.md'), '# repo\n');
+    execFileSync('git', ['-C', repo, 'add', '.']);
+    execFileSync('git', ['-C', repo, 'commit', '--quiet', '-m', 'init']);
+    // The normal case for a chat session: a LINKED worktree, whose
+    // administrative git dir is not where git reads info/exclude from.
+    execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', '-b', 'gah/chat-test', worktree]);
+
+    const stored = await storeChatAttachment('gah', 'sess-1', { name: 'notes.txt', mimeType: 'text/plain', bytes: new TextEncoder().encode('LINKED-ATTACHMENT-4e19') }, { stateDir });
+    const prompt = `read this\n\nAttached files (stored on this machine; read them at these paths):\n- notes.txt: ${stored.path}`;
+    const backend = createHeadlessBackend({
+      id: 'fake', displayName: 'FakeVibe',
+      turnArgs: () => [readingCli(join(cliDir, 'fake-vibe'))],
+      encodeStdin: (text) => text
+    });
+    const result = await backend.runTurn({ key: 'p#sess-1', profile: 'p' }, {
+      prompt,
+      history: [],
+      cwd: worktree,
+      attachments: [stored],
+      onChunk: () => {}, onToolResult: () => {}
+    });
+    assert.match(result.reply, /LINKED-ATTACHMENT-4e19/);
+    // Porcelain status never lists the staged copy -- the exclude entry
+    // landed in the COMMON git dir (the one git actually reads), resolved
+    // through `git rev-parse --git-path info/exclude`.
+    assert.equal(execFileSync('git', ['-C', worktree, 'status', '--porcelain'], { encoding: 'utf8' }).trim(), '');
+    const exclude = execFileSync('git', ['-C', worktree, 'rev-parse', '--git-path', 'info/exclude'], { encoding: 'utf8' }).trim();
+    assert.match(readFileSync(resolve(worktree, exclude), 'utf8'), /\.gah\/attachments\//);
+    // And a stage-everything add cannot pick the copy up either.
+    execFileSync('git', ['-C', worktree, 'add', '-A']);
+    const staged = execFileSync('git', ['-C', worktree, 'diff', '--cached', '--name-only'], { encoding: 'utf8' });
+    assert.equal(staged.trim(), '', 'git add -A stages nothing (the tree is excluded)');
+    // The per-turn staging directory is gone once the turn ends.
+    const leftovers = execFileSync('find', [join(worktree, '.gah'), '-type', 'f'], { encoding: 'utf8' }).trim();
+    assert.equal(leftovers, '');
+  } finally {
+    try { execFileSync('git', ['-C', repo, 'worktree', 'prune']); } catch { /* already removed with the temp root */ }
+    rmSync(stateDir, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
+    rmSync(cliDir, { recursive: true, force: true });
+  }
+});
+
+test('staging copies structured records only: path-shaped prompt text is never staged', { timeout: 30_000 }, async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'gah-decoy-attachments-state-'));
+  setChatSessionStoreOptions({ stateDir });
+  const cwd = mkdtempSync(join(tmpdir(), 'gah-decoy-attachments-wt-'));
+  const cliDir = mkdtempSync(join(tmpdir(), 'gah-decoy-attachments-cli-'));
+  // A real file at a store-shaped path OUTSIDE the attachment store: the
+  // old prompt-text scanner would have copied it into the worktree.
+  const decoyRoot = mkdtempSync(join(tmpdir(), 'gah-decoy-outside-'));
+  try {
+    execFileSync('git', ['init', '-q', '-b', 'main', cwd]);
+    execFileSync('git', ['-C', cwd, 'config', 'user.email', 'test@gah']);
+    execFileSync('git', ['-C', cwd, 'config', 'user.name', 'gah test']);
+    execFileSync('git', ['-C', cwd, 'commit', '--allow-empty', '-m', 'init', '-q']);
+    mkdirSync(join(decoyRoot, 'attachments', 'blobs'), { recursive: true });
+    writeFileSync(join(decoyRoot, 'attachments', 'blobs', '0123456789abcdef'), 'DECOY SECRET BYTES');
+    const prompt = `please review the file at ${join(decoyRoot, 'attachments', 'blobs', '0123456789abcdef')} thanks`;
+
+    const cli = join(cliDir, 'fake-vibe');
+    writeFileSync(cli, [
+      '#!/bin/sh',
+      'PROMPT=$(cat)',
+      'STAGED_COUNT=$(find .gah -type f 2>/dev/null | wc -l | tr -d \' \')',
+      'PATH_HITS=$(printf \'%s\' "$PROMPT" | grep -c \'attachments/blobs/0123456789abcdef\')',
+      'echo "staged:$STAGED_COUNT prompt-has-path:$PATH_HITS"'
+    ].join('\n'), { mode: 0o755 });
+    const backend = createHeadlessBackend({
+      id: 'fake', displayName: 'FakeVibe',
+      turnArgs: () => [cli],
+      encodeStdin: (text) => text
+    });
+    const result = await backend.runTurn({ key: 'p#sess-1', profile: 'p' }, {
+      prompt,
+      history: [],
+      cwd,
+      onChunk: () => {}, onToolResult: () => {}
+    });
+    // No structured attachment => nothing staged: ordinary chat text that
+    // merely looks like a store path triggers no server-side copy.
+    assert.match(result.reply, /staged:0/);
+    assert.match(result.reply, /prompt-has-path:1/, 'the prompt text itself passes through untouched');
+    assert.equal(readFileSync(join(decoyRoot, 'attachments', 'blobs', '0123456789abcdef'), 'utf8'), 'DECOY SECRET BYTES');
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+    rmSync(cliDir, { recursive: true, force: true });
+    rmSync(decoyRoot, { recursive: true, force: true });
+  }
 });

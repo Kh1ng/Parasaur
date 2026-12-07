@@ -7,7 +7,7 @@ import { parseDispatchExecutionOptions } from './dispatchExecutionOptions.js';
 
 import { WebSocket, WebSocketServer } from 'ws';
 import { requiresFleetAuthentication, trustedLanWebSocketMode, webSocketAccessValid, webSocketCanApprovePairing, webSocketAttachmentPrincipal } from './webSocketAuth.js';
-import { attachmentOwners } from './managerChat/chatAttachments.js';
+import { attachmentOwners, chatAttachmentAvailability } from './managerChat/chatAttachments.js';
 import { chatSessionStoreOptions } from './managerChat/chatSessions.js';
 import { SERVER_VERSION } from './server.js';
 import { createServerPushBus } from './serverPushBus.js';
@@ -539,7 +539,11 @@ async function handleManagerChatSend(ws: WebSocket, message: Extract<ClientMessa
       const denial = attachmentUseDenied(ws, message.profile, message.sessionId, message.attachments);
       if (denial) throw new Error(denial);
     }
-    const { turn, cancelled } = await sendManagerChatMessage(message.profile, message.message, requestId, message.sessionId, undefined, message.nodeId, {}, message.attachments);
+    // The WS principal rides the hooks so the REPLAY policy matches the
+    // send policy: a text-only follow-up can never pull an attachment
+    // into the model's context that this principal could not have sent.
+    const principal = webSocketAttachmentPrincipal(ws) ?? undefined;
+    const { turn, cancelled } = await sendManagerChatMessage(message.profile, message.message, requestId, message.sessionId, undefined, message.nodeId, { ...(principal ? { attachmentPrincipal: principal } : {}) }, message.attachments);
 
     // Send a reply for both outcomes: a cancelled turn reports its partial
     // text plus `cancelled: true` so the client can resolve its in-flight
@@ -606,11 +610,30 @@ async function handleManagerChatSteer(ws: WebSocket, message: Extract<ClientMess
 
 async function handleManagerChatHistoryRequest(ws: WebSocket, message: Extract<ClientMessage, { type: 'manager.chat.historyRequest' }>, requestId: string) {
   const view = getManagerChatSessionView(message.profile, message.sessionId);
-  // The same attachment access rule as send: a credentialless trusted-LAN
-  // socket does not see other clients' upload descriptors at all.
-  const turns = webSocketAttachmentPrincipal(ws)?.kind === 'credentialless'
-    ? view.turns.map((turn) => turn.attachments && turn.attachments.length > 0 ? { ...turn, attachments: undefined } : turn)
-    : view.turns;
+  // The same attachment access rule as send, applied to descriptors and
+  // replayed context: the owner sees everything; a paired device or
+  // GitLab identity sees its own uploads; a credentialless trusted-LAN
+  // socket sees none. Descriptors whose bytes are gone are marked
+  // unavailable instead of rendering as if they could still be opened.
+  const principal = webSocketAttachmentPrincipal(ws);
+  const devicePrincipal = principal && principal.kind !== 'owner' && principal.kind !== 'credentialless' ? principal : null;
+  const ownerFilter = devicePrincipal
+    ? attachmentOwners(message.profile, message.sessionId ?? 'default', chatSessionStoreOptions)
+    : null;
+  const availability = chatAttachmentAvailability(
+    message.profile,
+    message.sessionId ?? 'default',
+    view.turns.flatMap((turn) => (turn.attachments ?? []).map((attachment) => attachment.id)),
+    chatSessionStoreOptions
+  );
+  const turns = view.turns.map((turn) => {
+    if (!turn.attachments || turn.attachments.length === 0) return turn;
+    if (principal?.kind === 'credentialless') return { ...turn, attachments: undefined };
+    const visible = turn.attachments
+      .filter((attachment) => !ownerFilter || ownerFilter.get(attachment.id) === devicePrincipal?.id)
+      .map((attachment) => availability.get(attachment.id) === false ? { ...attachment, unavailable: true } : attachment);
+    return visible.length === 0 ? { ...turn, attachments: undefined } : { ...turn, attachments: visible };
+  });
   const payload: ServerMessage = {
     type: 'manager.chat.history',
     requestId,

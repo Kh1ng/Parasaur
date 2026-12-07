@@ -18,12 +18,12 @@ import { spawn, type ChildProcessByStdio } from 'child_process';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { readFile } from 'node:fs/promises';
 import { Writable, Readable } from 'node:stream';
 import * as acp from '@agentclientprotocol/sdk';
 import type { Writable as NodeWritable, Readable as NodeReadable } from 'node:stream';
 import type { ChatTranscriptTurn, ChatUsage } from '@git-agent-harness/contracts';
 import type { PermissionAsk } from './permissionPolicy.js';
+import { readAttachmentBytes } from './chatAttachments.js';
 import { agentChildEnv } from './childEnv.js';
 import { terminateProcessTree } from '../gahCli.js';
 
@@ -300,7 +300,10 @@ export async function acpAttachmentBlocks(
   attachments: ManagerAttachment[],
   options: { imagePromptsSupported: boolean; readFile?: (path: string) => Promise<Buffer> }
 ): Promise<acp.ContentBlock[]> {
-  const readAttachmentFile = options.readFile ?? ((path: string) => readFile(path));
+  // The default read goes through the store's verified, no-follow open:
+  // a replaced or symlinked blob fails with a safe message instead of
+  // delivering (or leaking a path for) some other file's bytes.
+  const readAttachmentFile = options.readFile ?? ((path: string) => readAttachmentBytes({ path }));
   const blocks: acp.ContentBlock[] = prompt.length > 0 ? [{ type: 'text', text: prompt }] : [];
   for (const attachment of attachments) {
     if (attachment.kind === 'image' && options.imagePromptsSupported) {

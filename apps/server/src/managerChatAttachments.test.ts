@@ -195,3 +195,57 @@ test('the per-message count limit is enforced at send, not as a lifetime session
     }
   });
 });
+
+test('replayed attachments carry the sending principal: a foreign device cannot pull them back into context', { timeout: 20_000 }, async () => {
+  await withIsolatedChat(async (profile, stateDir) => {
+    // An earlier turn sent an owner-uploaded attachment.
+    const file = await storeChatAttachment(profile, 'default', { name: 'owner-secret.csv', mimeType: 'text/csv', bytes: new TextEncoder().encode('a,b') }, { stateDir });
+    const hermes = resolveAdapter('hermes');
+    const originalRunTurn = hermes.runTurn;
+    const histories: { role: string; text: string }[][] = [];
+    hermes.runTurn = async (_conversation, input) => {
+      histories.push(input.history.map((turn) => ({ role: turn.role, text: turn.text })));
+      return { reply: 'ok', model: null, usage: null };
+    };
+    try {
+      await sendManagerChatMessage(profile, 'here is the data', 'req-1', undefined, undefined, undefined, {}, [file.id]);
+
+      // A text-only follow-up from a DIFFERENT paired device: the replayed
+      // history must not hand it the owner's attachment content.
+      await sendManagerChatMessage(profile, 'summarize that file again', 'req-2', undefined, undefined, undefined,
+        { attachmentPrincipal: { kind: 'device', id: 'phone-b' } }, []);
+      let replayed = histories[1].find((turn) => turn.role === 'user');
+      assert.ok(replayed);
+      assert.match(replayed.text, /owner-secret\.csv: no longer available \(the uploaded file was reclaimed\)/);
+      assert.ok(!replayed.text.includes(file.path), 'the stored path never reaches the foreign device');
+
+      // The owner CAN replay the same attachment in a shared chat.
+      await sendManagerChatMessage(profile, 'summarize it', 'req-3', undefined, undefined, undefined,
+        { attachmentPrincipal: { kind: 'owner' } }, []);
+      replayed = histories[2].find((turn) => turn.role === 'user');
+      assert.ok(replayed);
+      assert.match(replayed.text, /- owner-secret\.csv: /);
+      assert.ok(replayed.text.includes(file.path));
+
+      // A credentialless trusted-LAN socket gets nothing at all.
+      await sendManagerChatMessage(profile, 'and for me?', 'req-4', undefined, undefined, undefined,
+        { attachmentPrincipal: { kind: 'credentialless' } }, []);
+      replayed = histories[3].find((turn) => turn.role === 'user');
+      assert.ok(replayed);
+      assert.match(replayed.text, /owner-secret\.csv: no longer available \(the uploaded file was reclaimed\)/);
+      assert.ok(!replayed.text.includes(file.path));
+
+      // The uploading device replays its own upload fine.
+      const deviceFile = await storeChatAttachment(profile, 'default', { name: 'device-file.txt', mimeType: null, bytes: new Uint8Array([1]), uploadedBy: 'phone-b' }, { stateDir });
+      await sendManagerChatMessage(profile, 'mine too', 'req-5', undefined, undefined, undefined,
+        { attachmentPrincipal: { kind: 'device', id: 'phone-b' } }, [deviceFile.id]);
+      await sendManagerChatMessage(profile, 'again please', 'req-6', undefined, undefined, undefined,
+        { attachmentPrincipal: { kind: 'device', id: 'phone-b' } }, []);
+      const ownTurn = histories[5].find((turn) => turn.role === 'user' && turn.text.includes('device-file.txt'));
+      assert.ok(ownTurn, 'the device sees its own sent attachment in the replay');
+      assert.ok(ownTurn.text.includes(deviceFile.path), 'own uploads replay with their stored path');
+    } finally {
+      hermes.runTurn = originalRunTurn;
+    }
+  });
+});

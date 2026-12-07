@@ -251,3 +251,126 @@ test('removeChatAttachments reclaims the session store', async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('a symlinked store component is refused: no read, no resolve, no delete through it', async () => {
+  const dir = tempStateDir();
+  const outside = mkdtempSync(join(tmpdir(), 'gah-attachment-outside-'));
+  try {
+    const real = await storeChatAttachment('gah', 'sess-1', { name: 'real.txt', mimeType: null, bytes: new TextEncoder().encode('real bytes') }, { stateDir: dir });
+    // An attacker replaces the blobs DIRECTORY with a symlink to outside
+    // storage whose leaf is a plain regular file: the old leaf-only check
+    // would have read it. The whole store path must be verified instead.
+    const storageDir = chatAttachmentsDir('gah', 'sess-1', { stateDir: dir });
+    const blobs = join(storageDir, 'blobs');
+    const victimId = 'feed0000feed0000';
+    writeFileSync(join(outside, victimId), 'ATTACKER BYTES');
+    rmSync(blobs, { recursive: true, force: true });
+    symlinkSync(outside, blobs, 'dir');
+    // A manifest for the planted id makes it look like a valid attachment.
+    writeFileSync(join(storageDir, 'meta', `${victimId}.json`), `${JSON.stringify({ id: victimId, name: 'planted.txt', mimeType: null, kind: 'file', uploadedBy: null })}\n`);
+
+    // Listing, resolving, reading and deleting all refuse the planted
+    // file: nothing outside the session store is ever opened.
+    assert.ok(!listChatAttachments('gah', 'sess-1', { stateDir: dir }).some((attachment) => attachment.id === victimId));
+    await assert.rejects(async () => resolveChatAttachments('gah', 'sess-1', [victimId], { stateDir: dir }), /no longer available/);
+    const { readAttachmentBytes } = await import('./chatAttachments.js');
+    await assert.rejects(() => readAttachmentBytes({ path: join(blobs, victimId) }, { stateDir: dir }), /no longer available/);
+    await assert.rejects(() => deleteChatAttachment('gah', 'sess-1', victimId, { stateDir: dir }), /not found/i);
+    assert.equal(readFileSync(join(outside, victimId), 'utf8'), 'ATTACKER BYTES', 'the planted file survives untouched');
+    // The real attachment (whose blob vanished with the directory swap)
+    // reads as missing too -- never followed through the link.
+    assert.ok(!listChatAttachments('gah', 'sess-1', { stateDir: dir }).some((attachment) => attachment.id === real.id));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test('a symlinked manifest is refused, not followed', async () => {
+  const dir = tempStateDir();
+  const outside = mkdtempSync(join(tmpdir(), 'gah-attachment-outside-'));
+  try {
+    const real = await storeChatAttachment('gah', 'sess-1', { name: 'real.txt', mimeType: null, bytes: new TextEncoder().encode('real bytes') }, { stateDir: dir });
+    const storageDir = chatAttachmentsDir('gah', 'sess-1', { stateDir: dir });
+    const forgedId = 'beef0000beef0000';
+    writeFileSync(join(outside, 'forged.json'), `${JSON.stringify({ id: forgedId, name: 'forged.txt', mimeType: null, kind: 'file', uploadedBy: null })}\n`);
+    symlinkSync(join(outside, 'forged.json'), join(storageDir, 'meta', `${forgedId}.json`));
+    // A planted blob with the same id would make the forged manifest
+    // deliverable; the symlinked manifest is skipped instead.
+    writeFileSync(join(storageDir, 'blobs', forgedId), 'x');
+    const listed = listChatAttachments('gah', 'sess-1', { stateDir: dir });
+    assert.ok(listed.some((attachment) => attachment.id === real.id));
+    assert.ok(!listed.some((attachment) => attachment.id === forgedId), 'a symlinked manifest never becomes an attachment');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test('concurrent finalizes cannot overshoot the session quota', async () => {
+  const dir = tempStateDir();
+  try {
+    // Fill the session so exactly one more per-file-max upload fits.
+    const fill = new Uint8Array(CHAT_ATTACHMENT_LIMITS.maxFileBytes - 1024);
+    const fills = Math.floor(CHAT_ATTACHMENT_LIMITS.maxSessionBytes / CHAT_ATTACHMENT_LIMITS.maxFileBytes) - 1;
+    for (let index = 0; index < fills; index += 1) {
+      await storeChatAttachment('gah', 'sess-1', { name: `fill${index}.bin`, mimeType: null, bytes: fill }, { stateDir: dir });
+    }
+    // Two uploads that each fit individually race for the last slice: the
+    // commit-time recheck under the store lock lets exactly one through.
+    const results = await Promise.allSettled([
+      storeChatAttachment('gah', 'sess-1', { name: 'a.bin', mimeType: null, bytes: fill }, { stateDir: dir }),
+      storeChatAttachment('gah', 'sess-1', { name: 'b.bin', mimeType: null, bytes: fill }, { stateDir: dir })
+    ]);
+    const settled = results.map((result) => result.status);
+    assert.ok(settled.includes('fulfilled'), 'one upload lands');
+    assert.ok(settled.includes('rejected'), 'the other is refused');
+    const rejected = results.find((result) => result.status === 'rejected');
+    assert.match((rejected as PromiseRejectedResult).reason instanceof Error ? (rejected as PromiseRejectedResult).reason.message : String((rejected as PromiseRejectedResult).reason), /storage is full/);
+    assert.ok(sessionAttachmentBytes('gah', 'sess-1', { stateDir: dir }) <= CHAT_ATTACHMENT_LIMITS.maxSessionBytes, 'the quota is never exceeded');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('an interrupted finalize leaves no orphan billed to the node quota, and expiry reclaims it', async () => {
+  const dir = tempStateDir();
+  try {
+    const real = await storeChatAttachment('gah', 'sess-1', { name: 'real.txt', mimeType: null, bytes: new TextEncoder().encode('x') }, { stateDir: dir });
+    // Crash simulation: a blob moved into place whose manifest never landed.
+    const orphanId = 'dead1111dead1111';
+    writeFileSync(join(chatAttachmentsDir('gah', 'sess-1', { stateDir: dir }), 'blobs', orphanId), 'orphaned bytes');
+    const { totalAttachmentBytes } = await import('./chatAttachments.js');
+    const before = totalAttachmentBytes({ stateDir: dir });
+    assert.equal(before, real.size, 'an orphaned blob is invisible to every quota');
+    assert.equal(sessionAttachmentBytes('gah', 'sess-1', { stateDir: dir }), real.size);
+    // Expiry (which runs before capacity decisions) reclaims the orphan.
+    const removed = await expireUnsentChatAttachments('gah', 'sess-1', { stateDir: dir });
+    assert.ok(removed >= 1);
+    assert.ok(!existsSync(join(chatAttachmentsDir('gah', 'sess-1', { stateDir: dir }), 'blobs', orphanId)));
+    assert.equal(listChatAttachments('gah', 'sess-1', { stateDir: dir }).length, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the store lock serializes deletion against a held critical section', async () => {
+  const dir = tempStateDir();
+  try {
+    const stored = await storeChatAttachment('gah', 'sess-1', { name: 'a.txt', mimeType: null, bytes: new Uint8Array([1]) }, { stateDir: dir });
+    const { withAttachmentStoreLock } = await import('./chatAttachments.js');
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const holding = withAttachmentStoreLock(() => held);
+    let deleteSettled = false;
+    const deleting = deleteChatAttachment('gah', 'sess-1', stored.id, { stateDir: dir }).then(() => { deleteSettled = true; });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(deleteSettled, false, 'the delete waits for the held section');
+    release();
+    await holding;
+    await deleting;
+    assert.equal(listChatAttachments('gah', 'sess-1', { stateDir: dir }).length, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

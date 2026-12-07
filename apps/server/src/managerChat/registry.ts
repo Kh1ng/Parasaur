@@ -70,6 +70,11 @@ export interface ManagerAdapter extends ManagerBackendInfo {
        * node. Absent = a text-only turn (the only form older call sites
        * produce). Never carries a slash command. */
       attachments?: ManagerAttachment[];
+      /** Attachments from earlier turns that replay into this turn's
+       * model context, resolved and principal-authorized by the manager.
+       * Headless backends stage these alongside the current turn's
+       * files; ACP backends already hold them in their own session. */
+      historyAttachments?: ManagerAttachment[];
       /** Structured tool-call stream (slice 3). */
       onToolCall?: (tool: {
         toolCallId: string;

@@ -32,6 +32,9 @@ import type {
 /** What replay needs from one attachment's stored bytes: the display name,
  * its kind, and where the model can read it on this node. */
 export interface AttachmentReplay {
+  /** The validated attachment id (the manager keys its structured replay
+   * set by it; the note text itself never carries trust). */
+  id: string;
   name: string;
   kind: 'image' | 'file';
   path: string;

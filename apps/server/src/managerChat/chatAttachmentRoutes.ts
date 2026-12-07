@@ -30,12 +30,10 @@ import {
   CHAT_ATTACHMENT_LIMITS,
   attachmentOwners,
   deleteChatAttachment,
-  expireUnsentChatAttachments,
   finalizeChatAttachment,
   publicAttachment,
-  sanitizeAttachmentName,
-  sessionAttachmentBytes,
-  totalAttachmentBytes
+  reclaimAndCheckUploadCapacity,
+  sanitizeAttachmentName
 } from './chatAttachments.js';
 
 /** The principal a request acts as: null = owner, otherwise a
@@ -164,12 +162,11 @@ export function createChatAttachmentRouter(deps: ChatAttachmentRouterDeps): expr
           return res.status(400).json({ error: 'remote_workspace', message: 'Attachments are not available for chats that run on another node.' });
         }
       }
-      if (sessionAttachmentBytes(profile, sessionId) >= CHAT_ATTACHMENT_LIMITS.maxSessionBytes) {
-        return res.status(413).json({ error: 'session_quota', message: `This conversation's attachment storage is full (${CHAT_ATTACHMENT_LIMITS.maxSessionBytes} bytes). Send or discard pending files.` });
-      }
-      if (totalAttachmentBytes() >= CHAT_ATTACHMENT_LIMITS.maxTotalBytes) {
-        return res.status(413).json({ error: 'total_quota', message: 'This node\'s attachment storage is full. Reclaim chat storage and retry.' });
-      }
+      // Reclaim, then decide capacity -- atomically under the store lock.
+      // Reclamation runs before the quota checks so a full store can never
+      // block its own cleanup, and the checks serialize with concurrent
+      // finalizes (which re-check at commit time).
+      await reclaimAndCheckUploadCapacity(profile, sessionId);
     } catch (error) {
       return respondWithAttachmentError(res, error);
     }
@@ -178,18 +175,22 @@ export function createChatAttachmentRouter(deps: ChatAttachmentRouterDeps): expr
       return res.status(503).json({ error: 'upload_budget', message: 'Too many uploads are in flight. Retry in a moment.' });
     }
     inFlight.bytes += CHAT_ATTACHMENT_LIMITS.maxFileBytes;
-    const dir = uploadDir();
+    // The reservation is released on every path out of the block below,
+    // including a failed temp-directory creation.
     try {
-      await expireUnsentChatAttachments(profile, sessionId);
-      await streamBodyToFile(req, join(dir, 'payload'), CHAT_ATTACHMENT_LIMITS.maxFileBytes, CHAT_ATTACHMENT_LIMITS.uploadDeadlineMs);
-      const stored = await finalizeChatAttachment(profile, sessionId, { name, mimeType: mime, uploadedBy, tempPath: join(dir, 'payload') });
-      // The response carries the public descriptor only: no node-local
-      // storage path ever reaches the client.
-      res.status(201).json(publicAttachment(stored));
+      const dir = uploadDir();
+      try {
+        await streamBodyToFile(req, join(dir, 'payload'), CHAT_ATTACHMENT_LIMITS.maxFileBytes, CHAT_ATTACHMENT_LIMITS.uploadDeadlineMs);
+        const stored = await finalizeChatAttachment(profile, sessionId, { name, mimeType: mime, uploadedBy, tempPath: join(dir, 'payload') });
+        // The response carries the public descriptor only: no node-local
+        // storage path ever reaches the client.
+        res.status(201).json(publicAttachment(stored));
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
     } catch (error) {
       return respondWithAttachmentError(res, error);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
       inFlight.bytes -= CHAT_ATTACHMENT_LIMITS.maxFileBytes;
     }
   });

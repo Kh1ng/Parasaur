@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, resolve, dirname } from 'node:path';
 import type { ProfileSummary } from '@git-agent-harness/contracts';
 import {
   archiveSession,
@@ -390,4 +390,40 @@ test('createSession stores the pinned model; updateSession switches backend/mode
   assert.equal(storage.sessions[0].worktreeBytes, null);
   assert.equal(storage.worktreeBytes, null);
   assert.equal(storage.projectedReclaimBytes, null);
+}));
+
+test('server-managed git commits never contain staged attachment copies', withEnv(async (env) => {
+  // A real bare origin, so publishWorkspace's handoff push runs for real.
+  const root = dirname(env.stateDir);
+  const bare = join(root, 'origin.git');
+  execFileSync('git', ['init', '--quiet', '--bare', bare]);
+  execFileSync('git', ['remote', 'add', 'origin', bare], { cwd: env.checkout });
+  const session = await createSession({ profile: 'p', profileInfo: env.profileInfo, backend: 'hermes' });
+  // Dirty work AND a staged attachment copy in the session's linked
+  // worktree -- the normal case for a chat with attachments.
+  writeFileSync(join(session.worktreePath!, 'dirty.txt'), 'uncommitted work\n');
+  execFileSync('mkdir', ['-p', join(session.worktreePath!, '.gah', 'attachments', 'conv-stale')]);
+  writeFileSync(join(session.worktreePath!, '.gah', 'attachments', 'conv-stale', 'deadbeefdeadbeef'), 'ATTACHMENT BYTES\n');
+
+  const { publishWorkspace } = await import('./chatSessions.js');
+  const published = await publishWorkspace('p', session.id, env.profileInfo);
+  const committed = execFileSync('git', ['ls-tree', '-r', '--name-only', published.commit], { cwd: env.checkout, encoding: 'utf8' });
+  assert.ok(committed.includes('dirty.txt'), 'the dirty work rides the handoff commit');
+  assert.ok(!committed.includes('.gah'), 'staged attachment bytes never enter a server-managed commit');
+}));
+
+test('archive patches save dirty work without staged attachment copies', withEnv(async (env) => {
+  const session = await createSession({ profile: 'p', profileInfo: env.profileInfo, backend: 'hermes' });
+  writeFileSync(join(session.worktreePath!, 'dirty.txt'), 'uncommitted work\n');
+  execFileSync('mkdir', ['-p', join(session.worktreePath!, '.gah', 'attachments', 'conv-stale')]);
+  writeFileSync(join(session.worktreePath!, '.gah', 'attachments', 'conv-stale', 'deadbeefdeadbeef'), 'ATTACHMENT BYTES\n');
+
+  await archiveSession('p', session.id, env.profileInfo);
+  const sessionDir = join(env.stateDir, 'project-p', `session-${session.id}`);
+  const patches = readdirSync(sessionDir).filter((name) => name.startsWith('archive-') && name.endsWith('.patch'));
+  assert.equal(patches.length, 1, 'one archive patch was saved');
+  const patch = readFileSync(join(sessionDir, patches[0]), 'utf8');
+  assert.ok(patch.includes('dirty.txt'), 'the dirty work is preserved');
+  assert.ok(!patch.includes('ATTACHMENT BYTES'), 'staged attachment bytes never enter the archive patch');
+  assert.ok(!patch.includes('.gah'), 'the staging tree never appears in the archive patch');
 }));

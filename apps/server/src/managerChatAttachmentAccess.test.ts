@@ -20,7 +20,7 @@ import { DeviceAccess, DEVICE_COOKIE } from './deviceAccess.js';
 import { setChatSessionStoreOptions } from './managerChat/chatSessions.js';
 import { setSessionLogOptions } from './managerChat/ManagerChatManager.js';
 import { resolveAdapter } from './managerChat/registry.js';
-import { storeChatAttachment } from './managerChat/chatAttachments.js';
+import { removeChatAttachments, storeChatAttachment } from './managerChat/chatAttachments.js';
 import { appendEvents } from './managerChat/sessionLog.js';
 import type { ServerMessage } from '@git-agent-harness/contracts';
 
@@ -145,6 +145,80 @@ test('attachment use is bound to the WS principal; credentialless and foreign-de
     assert.ok(ownerHistoryReply.turns.some((turn) => turn.attachments !== undefined));
   } finally {
     hermes.runTurn = originalRunTurn;
+    for (const ws of sockets) ws.terminate();
+    await new Promise<void>((resolve) => wss.close(() => resolve()));
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    process.env = savedEnv;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('history descriptors follow the principal, and reclaimed bytes are marked unavailable', { timeout: 30_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gah-attachment-access-2-'));
+  const savedEnv = { ...process.env };
+  process.env.PARASAUR_WS_AUTH_MODE = 'trusted_lan';
+  process.env.PARASAUR_ALLOW_INSECURE_HTTP = '1';
+  process.env.COORDINATOR_TOKEN = 'owner-token';
+  process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH = join(dir, 'manager-chat.json');
+  process.env.PARASAUR_GATEWAY_SETTINGS_PATH = join(dir, 'gateway.json');
+  process.env.TDAI_GATEWAY_URL = 'http://127.0.0.1:1';
+  setSessionLogOptions({ stateDir: join(dir, 'chat') });
+  setChatSessionStoreOptions({ stateDir: join(dir, 'chat') });
+
+  const access = new DeviceAccess(join(dir, 'devices.json'));
+  const deviceA = access.pairApprovedDevice('phone-a');
+  const deviceB = access.pairApprovedDevice('phone-b');
+  const profile = `attachment-access-2-${Date.now()}`;
+
+  // One upload by phone-a, one by the owner; a logged turn references both.
+  const deviceFile = await storeChatAttachment(profile, 'default', { name: 'device.txt', mimeType: null, bytes: new Uint8Array([1]), uploadedBy: deviceA.device.id }, { stateDir: join(dir, 'chat') });
+  const ownerFile = await storeChatAttachment(profile, 'default', { name: 'owner.txt', mimeType: null, bytes: new Uint8Array([2]) }, { stateDir: join(dir, 'chat') });
+  const descriptor = (stored: { id: string; name: string; mimeType: string | null; size: number; kind: 'image' | 'file' }) =>
+    ({ id: stored.id, name: stored.name, mimeType: stored.mimeType, size: stored.size, kind: stored.kind });
+  appendEvents(profile, [
+    { type: 'turn/start', seq: 1, turn: 1, timestamp: 1 },
+    { type: 'user/message', seq: 2, turn: 1, text: 'both files', source: 'prompt', timestamp: 2, attachments: [descriptor(deviceFile), descriptor(ownerFile)] },
+    { type: 'turn/end', seq: 3, turn: 1, reason: { kind: 'complete' }, timestamp: 3 }
+  ], { stateDir: join(dir, 'chat'), sessionId: 'default' });
+
+  const server = http.createServer();
+  const wss = createAuthorizedWebSocketServer(server, 'central', access);
+  createWebSocketHandler(wss);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as AddressInfo).port;
+
+  const sockets: WebSocket[] = [];
+  const historyFor = async (ws: WebSocket, requestId: string): Promise<{ turns: { attachments?: { id: string; unavailable?: boolean }[] }[] }> => {
+    const reply = replyFor(ws, requestId);
+    ws.send(JSON.stringify({ type: 'manager.chat.historyRequest', requestId, profile }));
+    return reply as Promise<{ turns: { attachments?: { id: string; unavailable?: boolean }[] }[] }>;
+  };
+  try {
+    // The uploading device sees its own descriptor; the owner's stays hidden.
+    const deviceASocket = await openSocket(port, { origin: `http://127.0.0.1:${port}`, cookie: `${DEVICE_COOKIE}=${deviceA.token}` });
+    sockets.push(deviceASocket);
+    const aHistory = await historyFor(deviceASocket, 'hist-a');
+    const aIds = aHistory.turns.flatMap((turn) => turn.attachments ?? []).map((attachment) => attachment.id);
+    assert.deepEqual(aIds, [deviceFile.id]);
+
+    // A different paired device sees neither descriptor.
+    const deviceBSocket = await openSocket(port, { origin: `http://127.0.0.1:${port}`, cookie: `${DEVICE_COOKIE}=${deviceB.token}` });
+    sockets.push(deviceBSocket);
+    const bHistory = await historyFor(deviceBSocket, 'hist-b');
+    assert.equal(bHistory.turns.some((turn) => turn.attachments !== undefined), false);
+
+    // The owner sees both -- and once the bytes are reclaimed, both carry
+    // the unavailable marker instead of rendering as usable files.
+    const owner = await openSocket(port, { authorization: 'Bearer owner-token' });
+    sockets.push(owner);
+    const ownerHistory = await historyFor(owner, 'hist-owner-1');
+    assert.deepEqual(ownerHistory.turns.flatMap((turn) => turn.attachments ?? []).map((attachment) => attachment.id).sort(), [deviceFile.id, ownerFile.id].sort());
+    removeChatAttachments(profile, 'default', { stateDir: join(dir, 'chat') });
+    const reclaimedHistory = await historyFor(owner, 'hist-owner-2');
+    const reclaimed = reclaimedHistory.turns.flatMap((turn) => turn.attachments ?? []);
+    assert.equal(reclaimed.length, 2);
+    assert.ok(reclaimed.every((attachment) => attachment.unavailable === true), 'reclaimed attachments render as unavailable');
+  } finally {
     for (const ws of sockets) ws.terminate();
     await new Promise<void>((resolve) => wss.close(() => resolve()));
     await new Promise<void>((resolve) => server.close(() => resolve()));

@@ -206,3 +206,23 @@ test('getGitReviewState separates dirty files from the committed PR diff', async
   assert.doesNotMatch(getReviewHelperPatch(dir), /SECRET|\.env/);
   assert.deepEqual(getReviewChangesForHelper(dir).skippedFiles, ['.env.production']);
 });
+
+test('staged attachment copies never appear in status, review state, or helper selections', async () => {
+  const dir = initRepo();
+  writeFileSync(join(dir, 'dirty.txt'), 'work');
+  const { mkdirSync } = await import('node:fs');
+  mkdirSync(join(dir, '.gah', 'attachments', 'conv-1'), { recursive: true });
+  writeFileSync(join(dir, '.gah', 'attachments', 'conv-1', 'aa11223344556677'), 'ATTACHMENT BYTES');
+  // The commit/PR dialog's listing never offers the staged tree.
+  const status = await getGitStatusCached('gitcache-attachments', dir);
+  assert.ok(status.changes.some((change) => change.path === 'dirty.txt'));
+  assert.ok(!status.changes.some((change) => change.path.startsWith('.gah')), 'staged attachment copies are invisible to the file selection');
+  // The review state (changed-file counts, commit selection) skips them too.
+  const review = await getGitReviewState(dir);
+  assert.ok(!JSON.stringify(review).includes('.gah'));
+  // An explicit selection of a staged copy is refused: it is not a
+  // current worktree change, so it can never ride a helper diff or a
+  // user-selected commit.
+  await assert.rejects(async () => getSelectedChangesForHelper(dir, ['.gah/attachments/conv-1/aa11223344556677']), /current worktree changes/);
+  await assert.rejects(async () => commitGitChanges('p', dir, 'nope', undefined, ['.gah/attachments/conv-1/aa11223344556677']), /current worktree changes/);
+});

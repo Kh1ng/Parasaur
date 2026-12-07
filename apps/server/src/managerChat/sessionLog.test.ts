@@ -469,7 +469,7 @@ test('replay appends each prompt\'s attachments through the resolver, marking re
 
     // Bytes that exist replay as readable paths...
     const available = deriveModelHistory(readLog('gah', { stateDir: dir }), (id) =>
-      id === 'aaaa0000aaaa0000' ? { name: 'shot.png', kind: 'image', path: '/state/blobs/aaaa0000aaaa0000' } : null);
+      id === 'aaaa0000aaaa0000' ? { id, name: 'shot.png', kind: 'image', path: '/state/blobs/aaaa0000aaaa0000' } : null);
     assert.equal(available[0].text, 'see these\n\nAttached files (stored on this machine; read them at these paths):\n- shot.png (image): /state/blobs/aaaa0000aaaa0000\n- data.csv: no longer available (the uploaded file was reclaimed)');
     // Without a resolver the text stays raw (the pre-attachment behavior).
     assert.equal(deriveModelHistory(readLog('gah', { stateDir: dir }))[0].text, 'see these');
@@ -487,7 +487,7 @@ test('an attachment-only turn replays with the note as its text, never empty', (
       assistantMsg(1, 3, 'seen'),
       turnEnd(1, 4)
     ], { stateDir: dir });
-    const history = deriveModelHistory(readLog('gah', { stateDir: dir }), () => ({ name: 'only.png', kind: 'image', path: '/state/blobs/cccc2222cccc2222' }));
+    const history = deriveModelHistory(readLog('gah', { stateDir: dir }), (id) => ({ id, name: 'only.png', kind: 'image', path: '/state/blobs/cccc2222cccc2222' }));
     assert.match(history[0].text, /^Attached files/);
     assert.ok(history[0].text.length > 0);
   } finally {

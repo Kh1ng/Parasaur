@@ -78,6 +78,10 @@ export interface ChatAttachment {
   /** Stored size in bytes. */
   size: number;
   kind: 'image' | 'file';
+  /** History rendering only: the stored bytes are gone (reclaimed), so the
+   * chip shows as unavailable instead of as a usable file. Absent = the
+   * bytes were readable when the descriptor was served. */
+  unavailable?: boolean;
 }
 
 /** A user-role message: a turn prompt, injected context, or mid-turn steer. */

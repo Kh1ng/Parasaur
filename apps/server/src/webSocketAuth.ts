@@ -21,11 +21,15 @@ export function webSocketGitLabPrincipal(ws: WebSocket): GitLabSession | undefin
  * callers fail closed on that. Attachment use is bound to this: a
  * credentialless client cannot reference another client's upload, and a
  * device identity only its own (the owner may use any). */
-export function webSocketAttachmentPrincipal(ws: WebSocket): { kind: 'owner' } | { kind: 'device'; id: string } | { kind: 'credentialless' } | null {
+export function webSocketAttachmentPrincipal(ws: WebSocket): { kind: 'owner' } | { kind: 'device'; id: string } | { kind: 'identity'; id: string } | { kind: 'credentialless' } | null {
   if (!webSocketAccessValid(ws)) return null;
   if (compatibilityClients.has(ws)) return { kind: 'credentialless' };
   const device = deviceClients.get(ws);
-  return device ? { kind: 'device', id: device.id } : { kind: 'owner' };
+  if (device) return { kind: 'device', id: device.id };
+  // A GitLab identity is a named principal, never the owner: its
+  // attachment access is bound to its own uploads like a paired device.
+  const gitLab = gitLabClients.get(ws);
+  return gitLab ? { kind: 'identity', id: gitLab.id } : { kind: 'owner' };
 }
 
 /** Approval alerts follow the same live delegation as HTTP review actions. */
