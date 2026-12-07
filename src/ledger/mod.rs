@@ -14,6 +14,7 @@ pub use paid_routes::{paid_route_approvals_from_entries, PaidRouteApproval};
 
 pub(crate) use paid_route_notify::notify_paid_route_skips;
 
+pub(crate) use self::approvals::read_external_approval_entries;
 pub use self::approvals::{
     active_external_approval_env_vars_from_entries,
     active_paid_route_approval_destinations_from_entries,
@@ -40,7 +41,9 @@ pub use self::jsonl::{
 };
 #[cfg(test)]
 #[allow(unused_imports)]
-pub(crate) use self::jsonl::{read_entries_call_count, reset_read_entries_call_count};
+pub(crate) use self::jsonl::{
+    full_read_count, read_entries_call_count, reset_read_entries_call_count,
+};
 
 /// SQLite mirror of the JSONL ledger. `ledger.jsonl` remains the sole
 /// source of truth (every read path in this file still reads it); this is

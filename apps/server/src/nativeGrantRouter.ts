@@ -72,7 +72,7 @@ export function nativeGrantRouter(deps: {
     const binding=deps.broker.get(request.run_id).binding;
     return ()=>binding.node_id===request.node_id && !!deps.worker(request.node_id)?.profiles?.includes(binding.profile);
   };
-  router.post('/acknowledgement',(req,res)=>{
+  router.post('/acknowledgement',async(req,res)=>{
     const request=req.body as NativeAcknowledgementRequest | undefined;
     const fields=['run_id','node_id','context_sha256','reservation_id','receipt_sha256'] as const;
     if (!request || Array.isArray(request) || typeof request!=='object' || Object.keys(request).length!==fields.length
@@ -85,7 +85,7 @@ export function nativeGrantRouter(deps: {
     try {
       const member=membership(request);
       if (!member()) return void res.status(403).json({allowed:false,reason:'worker_membership_unavailable'});
-      const result=deps.broker.acknowledgeResult(request);
+      const result=await deps.broker.acknowledgeResult(request);
       if (result.allowed && !member()) return void res.status(403).json({allowed:false,reason:'worker_membership_unavailable'});
       res.status(result.allowed?200:result.reason==='authority_unavailable'?503:409).json(result);
     } catch {res.status(503).json({allowed:false,reason:'authority_unavailable'});}

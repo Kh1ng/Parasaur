@@ -149,7 +149,7 @@ fn read_plan(cfg: &GahConfig, profile_name: &str, id: &str) -> Result<PlanDetail
     let modified = fs::metadata(&path)?.modified()?;
     Ok(PlanDetail {
         schema_version: 1,
-        generated_at: chrono::Utc::now().to_rfc3339(),
+        generated_at: crate::clock::now_chrono().to_rfc3339(),
         profile: profile_name.to_string(),
         id: id.to_string(),
         provider: profile.provider.clone(),
@@ -249,7 +249,7 @@ pub(crate) fn list(
     }
     Ok(PlanList {
         schema_version: 1,
-        generated_at: chrono::Utc::now().to_rfc3339(),
+        generated_at: crate::clock::now_chrono().to_rfc3339(),
         profile: profile_name.to_string(),
         plans,
         next_cursor,
@@ -305,7 +305,7 @@ pub(crate) fn publish(
     };
     Ok(PlanOperation {
         schema_version: 1,
-        generated_at: chrono::Utc::now().to_rfc3339(),
+        generated_at: crate::clock::now_chrono().to_rfc3339(),
         dry_run,
         success,
         plan: show(cfg, profile_name, id)?,

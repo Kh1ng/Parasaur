@@ -8,6 +8,7 @@ import type { NativeWorkerCatalog,ProfileSummary,RegisteredNode } from '@git-age
 import { NativeDispatchProducer } from './nativeDispatchProducer.js';
 import { NativeDispatchBroker,type NativeDispatchBinding,type NativeStartGrant } from './nativeDispatchBroker.js';
 import { ClaimsService } from './claimsService.js';
+import { drainDurableWork } from './atomicFile.js';
 import type { NativeWorkerHttpTransport } from './nativeWorkerTransport.js';
 import { NativeRouteRefusalError } from './gahCli.js';
 import type { HumanRequiredReasonCode,RemediationPlan } from '@git-agent-harness/contracts';
@@ -99,9 +100,9 @@ test('partial preparation remains inspectable and cannot allocate another histor
   assert.equal(f.preparations,1);assert.equal(f.plans,1);assert.equal(f.stages,0);assert.equal(f.starts,0);
 });
 test('worker selection avoids unrelated native load and never adopts an ordinary claim',async()=>{
-  const f=fixture();f.claims.reserveNative('central','test','#other',{run_id:randomUUID(),node_id:'worker-a',context_sha256:'f'.repeat(64)});
+  const f=fixture();await f.claims.reserveNative('central','test','#other',{run_id:randomUUID(),node_id:'worker-a',context_sha256:'f'.repeat(64)});
   assert.equal((await f.producer.reserve(f.request)).binding.node_id,'worker-b');
-  const held=fixture();held.claims.acquire('legacy-worker','test','#1');
+  const held=fixture();await held.claims.acquire('legacy-worker','test','#1');
   await assert.rejects(held.producer.reserve(held.request),/existing dispatch/);assert.equal(held.plans,0);assert.equal(held.preparations,0);
 });
 test('all worker route refusals retain structured diagnostics instead of an opaque 409',async()=>{
@@ -200,4 +201,12 @@ test('native gate reasons in the Rust remediation plans are in the shared contra
   assert.deepEqual(plans.map(plan=>plan.reason_code),expected);
   assert.ok(plans.every(plan=>plan.result==='no_automatic_remediation'&&plan.required_authority==='operator'
     && plan.safe_actions.some(action=>action.command?.startsWith('gah ledger release-route-gate '))));
+});
+
+// Draining closes durable writes for the rest of this process, so this test runs last.
+test('once shutdown starts, no new native preparation is admitted',async()=>{
+  const f=fixture();
+  assert.equal(await drainDurableWork(5000),true);
+  await assert.rejects(f.producer.reserve(f.request),/accepts no new state changes/);
+  assert.equal(f.plans,0);assert.equal(f.preparations,0);
 });

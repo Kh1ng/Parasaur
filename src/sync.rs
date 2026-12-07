@@ -5,7 +5,7 @@ use crate::provider::{gitlab_api, gitlab_project_id};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use time::format_description::well_known::Rfc3339;
-use time::{Duration, OffsetDateTime};
+use time::Duration;
 
 mod repository;
 pub(crate) mod requested_changes;
@@ -400,7 +400,7 @@ fn is_stale(updated_at: Option<&str>) -> bool {
     let Some(updated_at) = updated_at else {
         return false;
     };
-    let cutoff = (OffsetDateTime::now_utc() - Duration::days(14))
+    let cutoff = (crate::clock::now_utc() - Duration::days(14))
         .format(&Rfc3339)
         .unwrap_or_default();
     updated_at < cutoff.as_str()

@@ -14,7 +14,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Checkpoint information for resumable work
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,10 +87,10 @@ impl CheckpointRegistry {
         checkpoint_sha: Option<String>,
         attempt_number: u32,
     ) {
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let timestamp = crate::clock::now_utc()
+            .unix_timestamp()
+            .try_into()
+            .unwrap_or_default();
 
         let checkpoint = CheckpointInfo {
             checkpoint_branch: checkpoint_branch.to_string(),
@@ -159,10 +158,10 @@ impl CheckpointRegistry {
 
     /// Prune expired checkpoints based on retention policy
     pub fn prune_expired(&mut self, retention_seconds: u64) {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let now: u64 = crate::clock::now_utc()
+            .unix_timestamp()
+            .try_into()
+            .unwrap_or_default();
 
         let mut work_ids_to_cleanup = Vec::new();
 
@@ -383,10 +382,10 @@ pub fn prune_checkpoints(
     // Save updated registry
     registry.save(state_dir)?;
 
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+    let now: u64 = crate::clock::now_utc()
+        .unix_timestamp()
+        .try_into()
+        .unwrap_or_default();
     for (cleanup_path, recovery_file) in recovery_artifacts(sessions_base)? {
         let Ok(content) = fs::read_to_string(recovery_file) else {
             continue;
@@ -672,10 +671,9 @@ mod tests {
             }))?,
         )
         .unwrap();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let clock_now = time::OffsetDateTime::from_unix_timestamp(1_893_456_000).unwrap();
+        let _clock = crate::clock::set_for_test(clock_now);
+        let now: u64 = clock_now.unix_timestamp().try_into().unwrap();
         let live_recovery = live_attempt.join("shutdown-recovery.json");
         fs::write(
             &live_recovery,
