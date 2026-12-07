@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { FolderGit2, GitBranch, GitCommit, GitPullRequest, ExternalLink } from 'lucide-react';
+import { FileDiff, FolderGit2, GitBranch, GitCommit, GitPullRequest, ExternalLink } from 'lucide-react';
 import { ExternalAnchor } from '../components/ExternalAnchor';
 import { useWsReconnectRefresh } from '../hooks/useWsReconnectRefresh.js';
 import { useWebSocket } from '../ws/WebSocketContext.js';
@@ -9,8 +9,9 @@ import { gahApi, GahApiError, type GitWorktreeSummary } from '../api/client.js';
 import { PageHeader } from '../components/ui/PageHeader.js';
 import { EmptyState, LoadingState, ErrorState } from '../components/ui/EmptyState.js';
 import { CommitPrDialog } from '../components/CommitPrDialog.js';
+import { DiffView } from '../components/DiffView.js';
 import { OpenLocalCheckout } from '../components/OpenLocalCheckout.js';
-import type { ChatPrSummary } from '@git-agent-harness/contracts';
+import type { ChatPrSummary, GitDiffResult } from '@git-agent-harness/contracts';
 
 interface GitStatus { branch: string; changes: { status: string; path: string }[]; cwd: string | null; readOnly?: boolean; ownerNodeId: string; ownerNodeName: string }
 interface GitLog { commits: { hash: string; short: string; subject: string; author: string; ago: string }[] }
@@ -38,6 +39,32 @@ export function GitPage() {
 
   const [reviewOpen, setReviewOpen] = useState(false);
   const [reviewTarget, setReviewTarget] = useState<ChatPrSummary | null>(null);
+
+  // Uncommitted diff for the Status tab, loaded on demand.
+  const [diffOpen, setDiffOpen] = useState(false);
+  const [diff, setDiff] = useState<GitDiffResult | null>(null);
+  const [diffLoading, setDiffLoading] = useState(false);
+  const [diffError, setDiffError] = useState<string | null>(null);
+  const diffRequest = useRef(0);
+  const loadDiff = async () => {
+    const mine = ++diffRequest.current;
+    setDiffLoading(true);
+    setDiffError(null);
+    try {
+      const result = await gahApi.getGitDiff(profile, { mode: 'worktree', nodeId: status?.ownerNodeId });
+      if (mine !== diffRequest.current) return;
+      setDiff(result);
+    } catch (e) {
+      if (mine === diffRequest.current) setDiffError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (mine === diffRequest.current) setDiffLoading(false);
+    }
+  };
+  const toggleDiff = () => {
+    const next = !diffOpen;
+    setDiffOpen(next);
+    if (next) void loadDiff();
+  };
 
   // Only the newest load may show its result. The page first asks for a default project name,
   // then for the real one. Without this, the slower reply won: its error stayed on screen beside
@@ -130,7 +157,19 @@ export function GitPage() {
             <GitBranch size={16} className="text-accent" />
             <span className="text-sm font-mono text-primary">{status.branch}</span>
             <span className="text-xs text-muted">{status.changes.length} changed file{status.changes.length !== 1 ? 's' : ''}</span>
+            {status.changes.length > 0 && (
+              <button type="button" className="btn-secondary ml-auto text-xs" aria-expanded={diffOpen} onClick={toggleDiff}>
+                <FileDiff size={13} /> {diffOpen ? 'Hide diff' : 'View diff'}
+              </button>
+            )}
           </div>
+          {diffOpen && (
+            <div className="card-padded">
+              {diffLoading && !diff && <p className="text-xs text-muted">Loading diff…</p>}
+              {diffError && <p role="alert" className="text-xs text-critical">{diffError} <button type="button" className="underline" onClick={() => void loadDiff()}>Retry</button></p>}
+              {diff && <DiffView patch={diff.patch} emptyMessage="No uncommitted changes." className="max-h-[32rem] overflow-y-auto" />}
+            </div>
+          )}
           {status.changes.length === 0 ? (
             <EmptyState
               icon={GitBranch}

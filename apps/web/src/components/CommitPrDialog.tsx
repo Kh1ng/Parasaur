@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ExternalLink, GitCommit, GitPullRequest, RefreshCw, X } from 'lucide-react';
 import type { ChatPrSummary, GitReviewState, HelperSuggestion, MergeRequest } from '@git-agent-harness/contracts';
 import { ExternalAnchor } from './ExternalAnchor.js';
+import { DiffView } from './DiffView.js';
 import { gahApi } from '../api/client.js';
 import { ciLabelFor, stateLabelFor } from '../lib/reviewLabels.js';
 
@@ -304,7 +305,12 @@ export function CommitPrDialog({ profile, sessionId, nodeId, onClose, onChanged,
                   <div className="rounded-md border border-subtle p-3"><p className="mb-2 text-muted">Committed files</p>{review.changedFiles.map(path => <p key={path} className="break-all">{path}</p>)}</div>
                   <div className="rounded-md border border-subtle p-3"><p className="mb-2 text-muted">Excluded local files</p>{review.files.length ? review.files.map(file => <p key={file.path} className="break-all">{file.path}</p>) : <p>None</p>}</div>
                 </div>
-                <details className="rounded-md border border-subtle p-3"><summary className="cursor-pointer text-xs font-medium">Committed diff</summary><pre className="mt-3 max-h-72 overflow-auto whitespace-pre-wrap text-[11px] text-secondary">{review.patch || 'No committed diff.'}</pre></details>
+                <section aria-label="Committed diff" className="space-y-2">
+                  <h4 className="text-xs font-medium">Committed diff</h4>
+                  <div className="max-h-96 overflow-y-auto">
+                    <DiffView patch={review.patch} emptyMessage="No committed diff." />
+                  </div>
+                </section>
                 <div className="flex flex-wrap items-center gap-3">
                   <button type="button" className="btn-primary text-xs" disabled={busy || readOnly || !title.trim() || baseNeedsReview} onClick={() => void publish()}>
                     <GitPullRequest size={13} /> Push and {review.existing ? 'update' : 'create'} {draft ? `draft ${review.providerLabel}` : review.providerLabel}

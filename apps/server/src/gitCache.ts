@@ -121,6 +121,31 @@ export function getSelectedChangesPatch(cwd: string, files: string[]): string {
   return getSelectedChangesForHelper(cwd, files).patch;
 }
 
+/** Full uncommitted diff of a checkout: tracked changes against HEAD plus
+ * untracked files as new-file diffs. Read-only; never stages anything. */
+export function getWorktreeDiff(cwd: string): { branch: string; patch: string } {
+  const branch = gitOutput(cwd, ['branch', '--show-current']).trim();
+  const changes = changedFiles(cwd);
+  const tracked = changes.paths.filter((path) => !changes.untracked.has(path));
+  const chunks = tracked.length > 0
+    ? [gitOutput(cwd, ['--literal-pathspecs', 'diff', '--no-ext-diff', '--no-color', 'HEAD', '--', ...tracked])]
+    : [];
+  for (const path of changes.paths.filter((candidate) => changes.untracked.has(candidate))) {
+    const diff = gitInDir(cwd, ['--literal-pathspecs', 'diff', '--no-ext-diff', '--no-color', '--no-index', '--', '/dev/null', path]);
+    if (diff.ok || diff.out) chunks.push(diff.out);
+  }
+  return { branch, patch: chunks.join('\n') };
+}
+
+/** Committed branch diff against the review base, plus the resolved base.
+ * Never fetches, stages, or pushes. */
+export function getBranchDiff(cwd: string, requestedBase?: string): { branch: string; base: string; patch: string } {
+  const branch = gitOutput(cwd, ['branch', '--show-current']).trim();
+  if (!branch) throw new Error('A named branch is required');
+  const { base, ref } = reviewBase(cwd, requestedBase);
+  return { branch, base, patch: gitOutput(cwd, ['diff', '--no-ext-diff', '--no-color', `${ref}...HEAD`]) };
+}
+
 /** Committed diff for helper input, excluding credential and environment files. */
 export function getReviewChangesForHelper(cwd: string, requestedBase?: string) {
   const { ref } = reviewBase(cwd, requestedBase);

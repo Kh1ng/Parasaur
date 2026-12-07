@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { commitGitChanges, getGitReviewState, getGitStatusCached, getGitWorktreesCached, getReviewChangesForHelper, getReviewHelperPatch, getSelectedChangesForHelper, getSelectedChangesPatch, parseWorktreeList } from './gitCache.js';
+import { commitGitChanges, getBranchDiff, getGitReviewState, getGitStatusCached, getGitWorktreesCached, getReviewChangesForHelper, getReviewHelperPatch, getSelectedChangesForHelper, getSelectedChangesPatch, getWorktreeDiff, parseWorktreeList } from './gitCache.js';
 
 // AsyncTtlCache's own TTL/coalescing/isolation/failure behavior is covered
 // by asyncTtlCache.test.ts. These tests focus on gitCache's own wrapper
@@ -205,4 +205,59 @@ test('getGitReviewState separates dirty files from the committed PR diff', async
   assert.match(getReviewHelperPatch(dir), /committed\.txt/);
   assert.doesNotMatch(getReviewHelperPatch(dir), /SECRET|\.env/);
   assert.deepEqual(getReviewChangesForHelper(dir).skippedFiles, ['.env.production']);
+});
+
+describe('getWorktreeDiff', () => {
+  test('includes tracked edits and untracked files, keyed to HEAD', () => {
+    const dir = initRepo();
+    writeFileSync(join(dir, 'tracked.txt'), 'original\n');
+    execFileSync('git', ['-C', dir, 'add', 'tracked.txt']);
+    execFileSync('git', ['-C', dir, 'commit', '-m', 'add tracked']);
+    writeFileSync(join(dir, 'tracked.txt'), 'changed\n');
+    writeFileSync(join(dir, 'brand-new.txt'), 'new file\n');
+
+    const { branch, patch } = getWorktreeDiff(dir);
+
+    assert.equal(branch, 'main');
+    assert.match(patch, /diff --git a\/tracked\.txt b\/tracked\.txt/);
+    assert.match(patch, /-original/);
+    assert.match(patch, /\+changed/);
+    assert.match(patch, /diff --git a\/brand-new\.txt b\/brand-new\.txt/);
+    assert.match(patch, /\+new file/);
+  });
+
+  test('is empty when the worktree is clean', () => {
+    const dir = initRepo();
+    const { patch } = getWorktreeDiff(dir);
+    assert.equal(patch, '');
+  });
+});
+
+describe('getBranchDiff', () => {
+  test('returns the committed branch diff against the default base', () => {
+    const origin = mkdtempSync(join(tmpdir(), 'gah-gitdiff-origin-'));
+    execFileSync('git', ['init', '--bare', '--initial-branch=main', origin]);
+    const dir = initRepo();
+    execFileSync('git', ['-C', dir, 'remote', 'add', 'origin', origin]);
+    execFileSync('git', ['-C', dir, 'push', '-u', 'origin', 'main']);
+    execFileSync('git', ['-C', dir, 'switch', '-c', 'feature/diff']);
+    writeFileSync(join(dir, 'committed.txt'), 'in branch\n');
+    execFileSync('git', ['-C', dir, 'add', 'committed.txt']);
+    execFileSync('git', ['-C', dir, 'commit', '-m', 'branch change']);
+    writeFileSync(join(dir, 'dirty.txt'), 'uncommitted\n');
+
+    const { branch, base, patch } = getBranchDiff(dir);
+
+    assert.equal(branch, 'feature/diff');
+    assert.equal(base, 'main');
+    assert.match(patch, /diff --git a\/committed\.txt b\/committed\.txt/);
+    assert.match(patch, /\+in branch/);
+    assert.doesNotMatch(patch, /dirty\.txt/);
+  });
+
+  test('rejects a detached HEAD', () => {
+    const dir = initRepo();
+    execFileSync('git', ['-C', dir, 'checkout', '--detach', 'HEAD']);
+    assert.throws(() => getBranchDiff(dir), /A named branch is required/);
+  });
 });

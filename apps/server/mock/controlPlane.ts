@@ -50,6 +50,7 @@ import type {
   GatewaySettingsSummary,
   GitLabRunsFeedResponse,
   HelperUsageRecord,
+  GitDiffResult,
   GitReviewState,
   SettingsConfigProfileSummary,
   DoctorSnapshot,
@@ -2025,6 +2026,29 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
       patch: 'diff --git a/apps/server/mock/controlPlane.ts b/apps/server/mock/controlPlane.ts',
       existing: null
     } satisfies GitReviewState);
+  });
+  app.get('/api/git/diff', (req, res) => {
+    const sessionId = bodyString(req.query.sessionId);
+    const session = sessionId ? state.sessions.get(sessionId) : null;
+    if (session && !session.worktreePath) {
+      res.json({ mode: bodyString(req.query.mode) === 'base' ? 'base' : 'worktree', branch: session.branch, base: null, patch: '', readOnly: true });
+      return;
+    }
+    const mode = bodyString(req.query.mode) === 'base' ? 'base' : 'worktree';
+    const patch = [
+      'diff --git a/apps/server/mock/controlPlane.ts b/apps/server/mock/controlPlane.ts',
+      '--- a/apps/server/mock/controlPlane.ts',
+      '+++ b/apps/server/mock/controlPlane.ts',
+      '@@ -1,2 +1,2 @@',
+      '-old line',
+      '+new line'
+    ].join('\n');
+    res.json({
+      mode,
+      branch: session?.branch ?? 'feat/mock-control-plane-1087',
+      base: mode === 'base' ? 'main' : null,
+      patch
+    } satisfies GitDiffResult);
   });
   app.get('/api/git/log', (_req, res) => {
     res.json({ commits: [{ hash: '1111111111111111111111111111111111111111', short: '1111111', subject: 'Mock commit', author: 'GAH', ago: '1 minute ago' }] });

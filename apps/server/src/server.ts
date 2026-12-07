@@ -146,7 +146,7 @@ import { timed } from './serverTiming.js';
 import type { AuthHealthMonitor, AuthHealthProber } from './authHealth.js';
 import { LoginRepairError, type LoginRepairBroker, type LoginRepairs, type RepairPrincipal } from './loginRepair.js';
 import { createWorkerChatRouter } from './workerChat.js';
-import { getGitStatusCached, getGitBranchesCached, getGitLogCached, getGitWorktreesCached, getGitReviewState, getReviewChangesForHelper, getSelectedChangesForHelper, commitGitChanges, cliInDir } from './gitCache.js';
+import { getGitStatusCached, getGitBranchesCached, getGitLogCached, getGitWorktreesCached, getGitReviewState, getReviewChangesForHelper, getSelectedChangesForHelper, getWorktreeDiff, getBranchDiff, commitGitChanges, cliInDir } from './gitCache.js';
 import { commitMessageInput, helperFallback, linkedIssueNumbers, prSummaryInput, publicSuggestion, readHelperUsage, recordHelperUsage, runHelperTask, type HelperTaskResult } from './managerChat/helperTasks.js';
 import { fetchLinkedChatIssues } from './managerChat/issueChats.js';
 import { createGitLabMergeRequest, findOpenPullRequest, publishPullRequest, updatePullRequest } from './gitPullRequest.js';
@@ -2833,6 +2833,44 @@ export function createServer(
         ? detail
         : 'Failed to prepare git review';
       res.status(502).json({ error: 'Failed to prepare git review', message });
+    }
+  });
+
+  app.get('/api/git/diff', async (req, res) => {
+    const profile = typeof req.query.profile === 'string' ? req.query.profile : defaultProfile();
+    const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : undefined;
+    const nodeId = typeof req.query.nodeId === 'string' ? req.query.nodeId : undefined;
+    const mode = req.query.mode === 'base' ? 'base' : req.query.mode === 'worktree' ? 'worktree' : null;
+    if (!mode) return res.status(400).json({ error: "mode must be 'worktree' or 'base'" });
+    const base = typeof req.query.base === 'string' ? req.query.base : undefined;
+    try {
+      const route = await chatRoute(profile, nodeId, undefined, false);
+      let result: object;
+      if (route.remote) {
+        result = await route.remote.request<object>({ action: 'git-diff', sessionId, mode, base });
+      } else {
+        const target = await resolveGitTarget(route.profileName, sessionId);
+        if (target.kind === 'error') return res.status(target.status).json({ error: target.error });
+        if (target.kind === 'read-only') {
+          result = { mode, branch: target.branch, base: null, patch: '', readOnly: true };
+        } else if (mode === 'worktree') {
+          const diff = getWorktreeDiff(target.cwd);
+          result = { mode, branch: diff.branch, base: null, patch: diff.patch };
+        } else {
+          const diff = getBranchDiff(target.cwd, base);
+          result = { mode, branch: diff.branch, base: diff.base, patch: diff.patch };
+        }
+      }
+      const identity = getCoordinatorIdentity(undefined, coordinatorPort);
+      res.json({ ...result, ownerNodeId: route.nodeId ?? identity.node_id, ownerNodeName: route.nodeName ?? identity.display_name });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : '';
+      const message = detail === 'A named branch is required'
+        || detail === 'Session is read-only and has no writable checkout'
+        || /^Base branch '[^'\r\n]+' is unavailable locally$/.test(detail)
+        ? detail
+        : 'Failed to read git diff';
+      res.status(502).json({ error: 'Failed to read git diff', message });
     }
   });
 

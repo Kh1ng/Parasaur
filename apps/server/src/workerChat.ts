@@ -6,7 +6,7 @@ import type { ChatTranscriptTurn, HelperRoutePreference, HelperTaskKind, NodeRol
 import { runProfileList, runSubscriptionRoutes, runQuotaFailure } from './gahCli.js';
 import { releaseManagerConversation, resolveInstanceAdapter, type ManagerAdapter } from './managerChat/registry.js';
 import { archiveSession, chatKey, createSession, getSession, publishWorkspace, refreshWorkspace, resolveSessionCwd, restoreSession, touchSession, updateSession, type ChatSessionStoreOptions } from './managerChat/chatSessions.js';
-import { commitGitChanges, getGitReviewState, getGitStatusCached, getReviewChangesForHelper, getSelectedChangesForHelper } from './gitCache.js';
+import { commitGitChanges, getBranchDiff, getGitReviewState, getGitStatusCached, getReviewChangesForHelper, getSelectedChangesForHelper, getWorktreeDiff } from './gitCache.js';
 import { findOpenPullRequest, publishPullRequest, updatePullRequest } from './gitPullRequest.js';
 
 import { isUsageLimitError } from './managerChat/acpAdapter.js';
@@ -45,7 +45,7 @@ export function createWorkerChatRouter(deps: {
     if (!body || typeof body.profile !== 'string' || !body.profile || typeof body.action !== 'string') {
       return void res.status(400).json({ error: 'A profile and worker chat action are required.' });
     }
-    const actions = ['accounts', 'quota-routes', 'quota-failure', 'create', 'prepare', 'handoff', 'archive', 'restore', 'models', 'set-model', 'set-effort', 'commands', 'run', 'cancel', 'steer', 'permission', 'git-status', 'git-review', 'git-commit', 'git-publish', 'git-update', 'helper-task'];
+    const actions = ['accounts', 'quota-routes', 'quota-failure', 'create', 'prepare', 'handoff', 'archive', 'restore', 'models', 'set-model', 'set-effort', 'commands', 'run', 'cancel', 'steer', 'permission', 'git-status', 'git-review', 'git-diff', 'git-commit', 'git-publish', 'git-update', 'helper-task'];
     if (!actions.includes(body.action)) return void res.status(400).json({ error: 'Unknown worker chat action.' });
     const sessionId = body.sessionId;
     if (sessionId !== undefined && (typeof sessionId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(sessionId))) {
@@ -162,6 +162,15 @@ export function createWorkerChatRouter(deps: {
           cwd = resolved.cwd;
         }
         if (body.action === 'git-status') return void res.json(await getGitStatusCached(body.profile, cwd, sessionId));
+        if (body.action === 'git-diff') {
+          const mode = body.mode === 'base' ? 'base' : 'worktree';
+          if (mode === 'worktree') {
+            const diff = getWorktreeDiff(cwd);
+            return void res.json({ mode, branch: diff.branch, base: null, patch: diff.patch });
+          }
+          const diff = getBranchDiff(cwd, typeof body.base === 'string' ? body.base : undefined);
+          return void res.json({ mode, branch: diff.branch, base: diff.base, patch: diff.patch });
+        }
         if (body.action === 'git-review') {
           const state = await getGitReviewState(cwd, typeof body.base === 'string' ? body.base : undefined);
           if (!['github', 'gitlab'].includes(profile.provider)) return void res.status(400).json({ error: 'Unsupported repository provider' });

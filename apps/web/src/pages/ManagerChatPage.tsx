@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { summarizeChatUsage, type SessionUsageSummary } from '../lib/chatUsage.js';
 import ReactMarkdown from 'react-markdown';
-import { MoreHorizontal, Send, Square, MessageSquare, GitBranch, Plus, Archive, Wrench, ShieldAlert, MonitorPlay, X, ExternalLink, HardDrive, RefreshCw, Sparkles, GitPullRequest, AlertTriangle } from 'lucide-react';
+import { MoreHorizontal, Send, Square, MessageSquare, GitBranch, Plus, Archive, Wrench, ShieldAlert, MonitorPlay, X, ExternalLink, HardDrive, RefreshCw, Sparkles, GitPullRequest, AlertTriangle, FileDiff } from 'lucide-react';
 import { useWebSocket } from '../ws/WebSocketContext.js';
 import { ExternalAnchor } from '../components/ExternalAnchor';
 import { useUiStore } from '../store/uiStore.js';
@@ -14,6 +14,8 @@ import { DEFAULT_CONVERSATION_ID, readNavigation, updateNavigation, type Page } 
 import { ProviderPicker, type ProviderSelection, type ProviderPickerProps } from '../components/ProviderPicker.js';
 import { ProjectRail } from '../components/ProjectRail.js';
 import { CommitPrDialog } from '../components/CommitPrDialog.js';
+import { SessionDiffPanel } from '../components/SessionDiffPanel.js';
+import { formatDiffCommentsForMessage, formatLineRange, type DiffComment } from '../lib/diffComments.js';
 import { ChatSessionDetailDrawer } from '../components/ChatSessionDetailDrawer.js';
 import { OpenLocalCheckout } from '../components/OpenLocalCheckout.js';
 import { gahApi } from '../api/client.js';
@@ -506,6 +508,10 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   const [preview, setPreview] = useState<ChatPreviewInfo | null>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewPortDraft, setPreviewPortDraft] = useState('');
+  /** Diff panel for the active session's worktree, and the line comments
+   * collected from it that ride along with the next outgoing message. */
+  const [diffOpen, setDiffOpen] = useState(false);
+  const [pendingComments, setPendingComments] = useState<DiffComment[]>([]);
   /** WP3: mixed-content detection — an HTTPS dashboard embedding an HTTP
    * preview gets blocked by the browser. A blocked frame keeps an
    * accessible-but-empty contentDocument (about:blank); a loaded frame is
@@ -790,6 +796,8 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
     setPreview(null);
     setPreviewOpen(false);
     setPreviewPortDraft('');
+    setDiffOpen(false);
+    setPendingComments([]);
     steeringRequestIds.current.clear();
     if (sessionId && sessionId !== DEFAULT_CONVERSATION_ID) {
       gahApi
@@ -1351,6 +1359,12 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
         deliveredContextRef.current = signature;
       }
     }
+    // Pending diff comments ride along as a quoted file/line text block in
+    // the same message field — no schema change — and clear once sent.
+    if (pendingComments.length > 0) {
+      message = `${formatDiffCommentsForMessage(pendingComments)}\n\n${message}`;
+      setPendingComments([]);
+    }
     const requestId = generateRequestId();
     setTurns((prev) => [...prev, {
       role: 'user',
@@ -1664,6 +1678,17 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
                     onRefresh={loadGitData}
                   />
                 </div>
+              )}
+              {currentProfileInfo && (
+                <button
+                  type="button"
+                  onClick={() => { setDiffOpen((open) => !open); closeTools(); }}
+                  className="chat-menu-item"
+                  aria-expanded={diffOpen}
+                  title="Show this session's diff; select lines to leave a comment on them"
+                >
+                  <FileDiff size={14} aria-hidden="true" /> Diff
+                </button>
               )}
               {activeSession && activeSession.archivedAt === null && (
                 <button
@@ -2053,6 +2078,32 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
         </div>
         </div>
 
+        {diffOpen && currentProfileInfo && (
+          <div className="mx-auto mt-2 w-full max-w-3xl shrink-0 overflow-hidden rounded-xl border border-subtle bg-card">
+            <SessionDiffPanel
+              profile={profile}
+              sessionId={sessionId}
+              nodeId={chosenNode || undefined}
+              onAddComment={(comment) => setPendingComments((current) => [...current, comment])}
+              onClose={() => setDiffOpen(false)}
+            />
+          </div>
+        )}
+        {pendingComments.length > 0 && (
+          <div className="mx-auto mt-2 flex w-full max-w-3xl shrink-0 flex-wrap items-center gap-1.5" aria-label="Pending diff comments attached to the next message">
+            <span className="text-[11px] text-muted">Next message quotes:</span>
+            {pendingComments.map((comment, index) => (
+              <span key={index} className="inline-flex max-w-full items-center gap-1 rounded-md border border-subtle bg-raised px-2 py-0.5 text-[11px] text-secondary">
+                <span className="shrink-0 font-mono text-primary">{comment.path} {formatLineRange(comment.startLine, comment.endLine)}</span>
+                <span className="truncate" title={comment.text}>{comment.text}</span>
+                <button type="button" aria-label={`Remove comment on ${comment.path}`} className="shrink-0 text-muted hover:text-primary"
+                  onClick={() => setPendingComments((current) => current.filter((_, i) => i !== index))}>
+                  <X size={11} />
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
         <div className="chat-composer relative mx-auto mt-2 w-full max-w-3xl shrink-0 rounded-xl border border-subtle bg-raised focus-within:border-accent/60">
           {paletteOpen && (
             <div className="absolute bottom-full left-0 mb-1 w-full max-w-sm bg-card border border-subtle rounded-md shadow-lg overflow-hidden z-10">
