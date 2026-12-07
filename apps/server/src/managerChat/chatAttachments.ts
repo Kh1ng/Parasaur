@@ -22,7 +22,7 @@
  * delete bytes a send is about to log.
  */
 
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readSync, readdirSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
 import type { ChatAttachment } from '@git-agent-harness/contracts';
@@ -31,7 +31,7 @@ import { chatSessionStoreOptions, CHAT_SESSION_ID, stateBase } from './chatSessi
 
 /** Enforced limits, shared by the upload endpoint and the send boundary.
  * Mutable only so tests can shrink them. */
-export const CHAT_ATTACHMENT_LIMITS: Record<'maxPerMessage' | 'maxFileBytes' | 'maxImageBytes' | 'maxMessageBytes' | 'maxSessionBytes' | 'maxTotalBytes' | 'maxInFlightBytes' | 'uploadDeadlineMs' | 'unsentExpiryMs', number> = {
+export const CHAT_ATTACHMENT_LIMITS: Record<'maxPerMessage' | 'maxFileBytes' | 'maxImageBytes' | 'maxMessageBytes' | 'maxReplayCount' | 'maxReplayBytes' | 'maxSessionBytes' | 'maxTotalBytes' | 'maxSessionEntries' | 'maxTotalEntries' | 'maxInFlightBytes' | 'uploadDeadlineMs' | 'unsentExpiryMs', number> = {
   /** Maximum attachments one message may carry (enforced at send). */
   maxPerMessage: 20,
   /** Maximum size of a single uploaded file. */
@@ -40,10 +40,18 @@ export const CHAT_ATTACHMENT_LIMITS: Record<'maxPerMessage' | 'maxFileBytes' | '
   maxImageBytes: 5 * 1024 * 1024,
   /** Maximum combined size of one message's attachments (enforced at send). */
   maxMessageBytes: 50 * 1024 * 1024,
+  /** A cold replay re-sends at most this many earlier attachments... */
+  maxReplayCount: 5,
+  /** ...and this many bytes of them; a turn never sends more than
+   * maxMessageBytes in total (replay takes what the current files leave). */
+  maxReplayBytes: 8 * 1024 * 1024,
   /** Durable per-session storage quota for attachment bytes. */
   maxSessionBytes: 200 * 1024 * 1024,
   /** Durable node-wide storage quota for attachment bytes. */
   maxTotalBytes: 2 * 1024 * 1024 * 1024,
+  /** Stored attachments per session and per node, whatever their size. */
+  maxSessionEntries: 500,
+  maxTotalEntries: 10_000,
   /** Total bytes concurrent uploads may hold before new ones are refused. */
   maxInFlightBytes: 100 * 1024 * 1024,
   /** One upload must finish streaming within this window. */
@@ -143,6 +151,45 @@ export function sniffImageMime(bytes: Uint8Array): 'image/png' | 'image/jpeg' | 
   return null;
 }
 
+const MAX_IMAGE_SIDE = 16_384;
+
+/** Whether the bytes are a structurally complete image of the sniffed type:
+ * dimensions present and within bounds, and the format's own end marker
+ * last (no truncation, no trailing payload). Not a full decode. */
+function wellFormedImage(bytes: Buffer, mime: NonNullable<ReturnType<typeof sniffImageMime>>): boolean {
+  const sides = (width: number, height: number) => width >= 1 && height >= 1 && width <= MAX_IMAGE_SIDE && height <= MAX_IMAGE_SIDE;
+  const length = bytes.byteLength;
+  switch (mime) {
+    case 'image/png':
+      return length >= 45 && bytes.toString('latin1', 12, 16) === 'IHDR'
+        && sides(bytes.readUInt32BE(16), bytes.readUInt32BE(20))
+        && bytes.readUInt32BE(length - 12) === 0 && bytes.toString('latin1', length - 8, length - 4) === 'IEND';
+    case 'image/gif':
+      return length >= 14 && sides(bytes.readUInt16LE(6), bytes.readUInt16LE(8)) && bytes[length - 1] === 0x3b;
+    case 'image/jpeg': {
+      if (length < 4 || bytes[length - 2] !== 0xff || bytes[length - 1] !== 0xd9) return false;
+      for (let offset = 2; offset + 4 <= length && bytes[offset] === 0xff;) {
+        const marker = bytes[offset + 1];
+        if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) {
+          return offset + 9 <= length && sides(bytes.readUInt16BE(offset + 7), bytes.readUInt16BE(offset + 5));
+        }
+        if (marker === 0xda) return false;
+        offset += 2 + bytes.readUInt16BE(offset + 2);
+      }
+      return false;
+    }
+    case 'image/webp': {
+      if (length < 30 || bytes.readUInt32LE(4) !== length - 8) return false;
+      const chunk = bytes.toString('latin1', 12, 16);
+      const triple = (at: number) => bytes[at] | (bytes[at + 1] << 8) | (bytes[at + 2] << 16);
+      if (chunk === 'VP8X') return sides(triple(24) + 1, triple(27) + 1);
+      if (chunk === 'VP8L') return bytes[20] === 0x2f && sides((bytes.readUInt32LE(21) & 0x3fff) + 1, ((bytes.readUInt32LE(21) >>> 14) & 0x3fff) + 1);
+      if (chunk === 'VP8 ') return sides(bytes.readUInt16LE(26) & 0x3fff, bytes.readUInt16LE(28) & 0x3fff);
+      return false;
+    }
+  }
+}
+
 // --- Verified filesystem access -------------------------------------------
 
 /** The state base with its ancestors resolved: every component from here
@@ -177,8 +224,13 @@ function verifiedDir(root: string, segments: string[], create = false): string {
   return current;
 }
 
+/** Directories whose whole chain is re-verified on every use. */
+interface VerifiedDirs {
+  verify(): void;
+}
+
 /** One session's store: its two leaf directories, verified on every use. */
-interface SessionStore {
+interface SessionStore extends VerifiedDirs {
   blobs: string;
   meta: string;
   /** Re-verifies the whole directory chain (root down to both leaves). */
@@ -219,7 +271,7 @@ function sessionStore(profile: string, sessionId: string, opts?: { stateDir?: st
 /** Opens a store file no-follow after verifying its directory chain, then
  * checks type and size on the handle and that the handle is still the file
  * at the verified path. The caller closes the descriptor. */
-function openStoreFile(store: SessionStore, dir: string, name: string, maxBytes: number): { fd: number; size: number; mtimeMs: number } {
+function openStoreFile(store: VerifiedDirs, dir: string, name: string, maxBytes: number): { fd: number; size: number; mtimeMs: number } {
   store.verify();
   const path = join(dir, name);
   let fd: number;
@@ -241,8 +293,9 @@ function openStoreFile(store: SessionStore, dir: string, name: string, maxBytes:
   }
 }
 
-/** Reads at most `maxBytes` from an open descriptor; a file that grew past
- * the bound since it was checked is refused, never read in full. */
+/** Reads at most `maxBytes` from an open descriptor (pass the size seen on
+ * the handle); a file that grew since it was checked is refused, never read
+ * in full. */
 function readBounded(fd: number, maxBytes: number): Buffer {
   const buffer = Buffer.alloc(maxBytes + 1);
   let length = 0;
@@ -257,7 +310,7 @@ function readBounded(fd: number, maxBytes: number): Buffer {
 
 /** Deletes a store file through the same verified open: type and size are
  * checked on the handle before the unlink. */
-function removeStoreFile(store: SessionStore, dir: string, name: string, maxBytes: number): void {
+function removeStoreFile(store: VerifiedDirs, dir: string, name: string, maxBytes: number): void {
   const { fd } = openStoreFile(store, dir, name, maxBytes);
   closeSync(fd);
   store.verify();
@@ -345,46 +398,92 @@ export function publicAttachment(attachment: ChatAttachment): ChatAttachment {
 /** One attachment with its bytes, ready for a backend. */
 export type LoadedAttachment = ChatAttachment & { data: Buffer };
 
+function readAttachment(store: SessionStore, stored: StoredAttachment): LoadedAttachment {
+  const { fd, size } = openStoreFile(store, store.blobs, stored.id, maxBytesFor(stored.kind));
+  try {
+    const data = readBounded(fd, size);
+    return { ...publicAttachment(stored), size: data.byteLength, data };
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /**
- * Resolves, authorizes and reads attachments for a turn, in request order.
- * `strict` (the send path) throws a user-safe error for any bad, missing,
- * or foreign id -- a send never silently drops a file. Non-strict (replay)
- * skips those. Sends call this under the store lock, together with the
- * prompt-log write, so a concurrent discard cannot delete what is logged.
+ * Resolves, authorizes and reads a send's attachments, in request order.
+ * Any bad, missing or foreign id throws a user-safe error: a send never
+ * silently drops a file. Count and total size are checked on the stored
+ * descriptors before a single byte is read. Sends call this under the store
+ * lock, together with the prompt-log write, so a concurrent discard cannot
+ * delete what is logged.
  */
 export function loadChatAttachments(
   profile: string,
   sessionId: string,
-  ids: string[],
+  requested: string[],
   principal: ChatAttachmentPrincipal,
-  options: { strict: boolean; stateDir?: string }
+  options: { stateDir?: string }
 ): LoadedAttachment[] {
+  const ids = [...new Set(requested)];
+  validateAttachmentBatch(ids.map(() => ({ size: 0 })));
   const store = sessionStore(profile, sessionId, options);
   const byId = new Map((store ? listStore(store) : []).map((attachment) => [attachment.id, attachment]));
-  const loaded: LoadedAttachment[] = [];
-  for (const id of ids) {
+  const resolved = ids.map((id) => {
+    if (!isAttachmentId(id)) throw new ChatAttachmentError(`Attachment "${String(id).slice(0, 64)}" is not a valid attachment id.`, 'invalid');
+    const stored = byId.get(id);
+    if (!stored || !store) throw new ChatAttachmentError(`Attachment "${id}" is no longer available. It may have been removed or reclaimed.`, 'missing');
+    if (!mayUseAttachment(principal, stored.uploadedBy)) {
+      throw new ChatAttachmentError(principal.kind === 'credentialless'
+        ? 'Attachments require a paired or owner session. Trusted-LAN access cannot use uploaded files.'
+        : `Attachment "${id}" was uploaded by another principal.`, 'forbidden');
+    }
+    return stored;
+  });
+  validateAttachmentBatch(resolved);
+  try {
+    // Each read is bounded by the size just checked, so the batch total holds.
+    return resolved.map((stored) => readAttachment(store!, stored));
+  } catch (error) {
+    throw error instanceof ChatAttachmentError ? error : missing();
+  }
+}
+
+/**
+ * Picks earlier attachments for a cold replay within `budget`, newest
+ * first, from descriptors before any byte is read. Ids the sender may not
+ * use, or whose bytes are gone, are skipped (the history note already names
+ * them unavailable); usable ones that did not fit are returned by name in
+ * `omitted`. The result is in conversation order.
+ */
+export function selectReplayAttachments(
+  profile: string,
+  sessionId: string,
+  requested: string[],
+  principal: ChatAttachmentPrincipal,
+  budget: { maxCount: number; maxBytes: number },
+  opts?: { stateDir?: string }
+): { attachments: LoadedAttachment[]; omitted: string[] } {
+  const store = sessionStore(profile, sessionId, opts);
+  if (!store) return { attachments: [], omitted: [] };
+  const byId = new Map(listStore(store).map((attachment) => [attachment.id, attachment]));
+  const newestFirst = [...new Set([...requested].reverse())];
+  const attachments: LoadedAttachment[] = [];
+  const omitted: string[] = [];
+  let bytes = 0;
+  for (const id of newestFirst) {
+    const stored = byId.get(id);
+    if (!stored || !mayUseAttachment(principal, stored.uploadedBy)) continue;
+    if (attachments.length >= budget.maxCount || bytes + stored.size > budget.maxBytes) {
+      omitted.push(stored.name);
+      continue;
+    }
     try {
-      if (!isAttachmentId(id)) throw new ChatAttachmentError(`Attachment "${String(id).slice(0, 64)}" is not a valid attachment id.`, 'invalid');
-      const stored = byId.get(id);
-      if (!stored || !store) throw new ChatAttachmentError(`Attachment "${id}" is no longer available. It may have been removed or reclaimed.`, 'missing');
-      if (!mayUseAttachment(principal, stored.uploadedBy)) {
-        throw new ChatAttachmentError(principal.kind === 'credentialless'
-          ? 'Attachments require a paired or owner session. Trusted-LAN access cannot use uploaded files.'
-          : `Attachment "${id}" was uploaded by another principal.`, 'forbidden');
-      }
-      const { fd } = openStoreFile(store, store.blobs, id, maxBytesFor(stored.kind));
-      let data: Buffer;
-      try {
-        data = readBounded(fd, maxBytesFor(stored.kind));
-      } finally {
-        closeSync(fd);
-      }
-      loaded.push({ ...publicAttachment(stored), size: data.byteLength, data });
-    } catch (error) {
-      if (options.strict) throw error instanceof ChatAttachmentError ? error : missing();
+      attachments.push(readAttachment(store, stored));
+      bytes += stored.size;
+    } catch {
+      continue;
     }
   }
-  return loaded;
+  return { attachments: attachments.reverse(), omitted: omitted.reverse() };
 }
 
 /** The batch rule one message's attachments must obey (enforced at send). */
@@ -436,17 +535,51 @@ function eachSessionStore(opts: { stateDir?: string } | undefined, visit: (profi
   }
 }
 
-function storeBytes(store: SessionStore): number {
-  return listStore(store).reduce((sum, attachment) => sum + attachment.size, 0);
+interface Usage { bytes: number; entries: number }
+
+function storeUsage(store: SessionStore | null): Usage {
+  const attachments = store ? listStore(store) : [];
+  return { bytes: attachments.reduce((sum, attachment) => sum + attachment.size, 0), entries: attachments.length };
 }
 
-/** Attachment bytes across every session on this node. Counts complete
- * attachments only; an orphaned blob is reclaimed by the sweep. */
+/** Attachment bytes and entries across every session on this node. Counts
+ * complete attachments only; an orphaned blob is reclaimed by the sweep. */
 // ponytail: a full verified scan per upload; keep a running total if stores grow large.
-export function totalAttachmentBytes(opts?: { stateDir?: string }): number {
-  let total = 0;
-  eachSessionStore(opts, (_profile, _sessionId, store) => { total += storeBytes(store); });
+function nodeUsage(opts?: { stateDir?: string }): Usage {
+  const total = { bytes: 0, entries: 0 };
+  eachSessionStore(opts, (_profile, _sessionId, store) => {
+    const usage = storeUsage(store);
+    total.bytes += usage.bytes;
+    total.entries += usage.entries;
+  });
   return total;
+}
+
+export function totalAttachmentBytes(opts?: { stateDir?: string }): number {
+  return nodeUsage(opts).bytes;
+}
+
+/** Why one more attachment of `size` bytes does not fit, or null. */
+function capacityProblem(store: SessionStore | null, size: number, opts?: { stateDir?: string }): ChatAttachmentError | null {
+  const limits = CHAT_ATTACHMENT_LIMITS;
+  const session = storeUsage(store);
+  if (session.entries + 1 > limits.maxSessionEntries) return new ChatAttachmentError(`This conversation already holds ${limits.maxSessionEntries} attachments. Send or discard pending files.`, 'quota');
+  if (session.bytes + size > limits.maxSessionBytes) return new ChatAttachmentError(`This conversation's attachment storage is full (${limits.maxSessionBytes} bytes). Send or discard pending files.`, 'quota');
+  const node = nodeUsage(opts);
+  if (node.entries + 1 > limits.maxTotalEntries) return new ChatAttachmentError(`This node already holds ${limits.maxTotalEntries} attachments. Reclaim chat storage and retry.`, 'quota');
+  if (node.bytes + size > limits.maxTotalBytes) return new ChatAttachmentError('This node\'s attachment storage is full. Reclaim chat storage and retry.', 'quota');
+  return null;
+}
+
+/** The one capacity rule, under the store lock: if one more attachment of
+ * `size` bytes does not fit, reclaim expired drafts across every session
+ * first and decide again -- an abandoned draft anywhere never blocks an
+ * upload. Used before streaming (size 1) and at commit (the real size). */
+function ensureCapacityLocked(profile: string, sessionId: string, store: SessionStore | null, size: number, opts?: { stateDir?: string }): void {
+  if (!capacityProblem(store, size, opts)) return;
+  sweepNodeLocked(opts, Date.now());
+  const problem = capacityProblem(store ?? sessionStore(profile, sessionId, opts), size, opts);
+  if (problem) throw problem;
 }
 
 // --- Writes ------------------------------------------------------------------
@@ -456,13 +589,42 @@ export function createUploadTempDir(opts?: { stateDir?: string }): string {
   return mkdtempSync(join(verifiedDir(storeRoot(opts, true), [UPLOADS_DIR], true), 'upload-'));
 }
 
+/** The verified chain of one upload temp directory; anything that is not
+ * `<store>/attachment-uploads/upload-*` is refused. */
+function uploadTempDirs(dir: string, opts?: { stateDir?: string }): VerifiedDirs {
+  const root = storeRoot(opts);
+  const name = basename(dir);
+  if (dirname(dir) !== join(root, UPLOADS_DIR) || !/^upload-[A-Za-z0-9]+$/.test(name)) {
+    throw new ChatAttachmentError('The uploaded file could not be stored.');
+  }
+  return { verify: () => { verifiedDir(root, [UPLOADS_DIR, name]); } };
+}
+
+/** Removes an upload temp directory through the verified open: only its
+ * `payload` regular file is deleted; anything else is left in place. */
+export function removeUploadTempDir(dir: string, opts?: { stateDir?: string }): void {
+  try {
+    const dirs = uploadTempDirs(dir, opts);
+    dirs.verify();
+    for (const entry of readdirSync(dir)) {
+      if (entry === 'payload') {
+        try { removeStoreFile(dirs, dir, entry, 2 * CHAT_ATTACHMENT_LIMITS.maxFileBytes); } catch { /* left in place */ }
+      }
+    }
+    dirs.verify();
+    rmdirSync(dir);
+  } catch {
+    // Tampered, already gone, or not empty: never followed or recursed.
+  }
+}
+
 export interface StoreAttachmentInput {
   name: string;
   /** Client-claimed MIME type; display metadata for text files only. */
   mimeType: string | null;
   principal: ChatAttachmentPrincipal;
-  /** A temp file (from createUploadTempDir) holding the streamed bytes. It
-   * is moved into place or deleted; callers must not reuse it. */
+  /** `<createUploadTempDir()>/payload` holding the streamed bytes. It is
+   * moved into place or deleted; callers must not reuse it. */
   tempPath: string;
 }
 
@@ -481,35 +643,44 @@ export async function finalizeChatAttachment(
   input: StoreAttachmentInput,
   opts?: { stateDir?: string }
 ): Promise<ChatAttachment> {
-  const discardTemp = () => rmSync(input.tempPath, { force: true });
+  const tempDir = dirname(input.tempPath);
+  const discardTemp = () => {
+    try { removeStoreFile(uploadTempDirs(tempDir, opts), tempDir, basename(input.tempPath), 2 * CHAT_ATTACHMENT_LIMITS.maxFileBytes); } catch { /* left for the startup sweep */ }
+  };
   let name: string;
   let uploadedBy: string | null;
   let bytes: Buffer;
   try {
     name = sanitizeAttachmentName(input.name);
     uploadedBy = uploaderId(input.principal);
-    const fd = openSync(input.tempPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    let opened;
     try {
-      if (!fstatSync(fd).isFile()) throw new ChatAttachmentError('The uploaded file could not be stored.');
-      bytes = readBounded(fd, CHAT_ATTACHMENT_LIMITS.maxFileBytes);
+      opened = openStoreFile(uploadTempDirs(tempDir, opts), tempDir, basename(input.tempPath), CHAT_ATTACHMENT_LIMITS.maxFileBytes);
     } catch (error) {
       if (error instanceof ChatAttachmentError && error.code === 'missing') {
         throw new ChatAttachmentError(`Files are limited to ${CHAT_ATTACHMENT_LIMITS.maxFileBytes} bytes.`, 'too_large');
       }
       throw error;
+    }
+    try {
+      bytes = readBounded(opened.fd, opened.size);
     } finally {
-      closeSync(fd);
+      closeSync(opened.fd);
     }
   } catch (error) {
     discardTemp();
     throw error instanceof ChatAttachmentError ? error : new ChatAttachmentError('The uploaded file could not be stored.');
   }
-  const imageMime = sniffImageMime(bytes.subarray(0, 16));
-  if (imageMime !== null && bytes.byteLength > CHAT_ATTACHMENT_LIMITS.maxImageBytes) {
+  const refuse = (message: string, code: ChatAttachmentError['code'] = 'invalid'): never => {
     discardTemp();
-    throw new ChatAttachmentError(`Images are limited to ${CHAT_ATTACHMENT_LIMITS.maxImageBytes} bytes.`, 'too_large');
-  }
-  if (imageMime === null) {
+    throw new ChatAttachmentError(message, code);
+  };
+  if (bytes.byteLength === 0) refuse('Empty files cannot be attached.');
+  const imageMime = sniffImageMime(bytes.subarray(0, 16));
+  if (imageMime !== null) {
+    if (bytes.byteLength > CHAT_ATTACHMENT_LIMITS.maxImageBytes) refuse(`Images are limited to ${CHAT_ATTACHMENT_LIMITS.maxImageBytes} bytes.`, 'too_large');
+    if (!wellFormedImage(bytes, imageMime)) refuse('The image is malformed or truncated.');
+  } else {
     // Text means valid UTF-8 without NUL bytes: binary formats are refused.
     let text = false;
     try {
@@ -517,10 +688,7 @@ export async function finalizeChatAttachment(
     } catch {
       text = false;
     }
-    if (!text) {
-      discardTemp();
-      throw new ChatAttachmentError(UNSUPPORTED_FILE);
-    }
+    if (!text) refuse(UNSUPPORTED_FILE);
   }
   const claimedMime = input.mimeType?.trim();
   const manifest: AttachmentManifest = {
@@ -534,12 +702,7 @@ export async function finalizeChatAttachment(
   await withAttachmentStoreLock(() => {
     try {
       const store = sessionStore(profile, sessionId, opts, true)!;
-      if (storeBytes(store) + size > CHAT_ATTACHMENT_LIMITS.maxSessionBytes) {
-        throw new ChatAttachmentError(`This conversation's attachment storage is full (${CHAT_ATTACHMENT_LIMITS.maxSessionBytes} bytes). Send or discard pending files.`, 'quota');
-      }
-      if (totalAttachmentBytes(opts) + size > CHAT_ATTACHMENT_LIMITS.maxTotalBytes) {
-        throw new ChatAttachmentError('This node\'s attachment storage is full. Reclaim chat storage and retry.', 'quota');
-      }
+      ensureCapacityLocked(profile, sessionId, store, size, opts);
       store.verify();
       renameSync(input.tempPath, join(store.blobs, manifest.id));
       const manifestTemp = join(store.meta, `${manifest.id}.json.tmp`);
@@ -608,16 +771,24 @@ export async function deleteChatAttachment(
   });
 }
 
-/** Removes every stored attachment of one session (archive reclaim). A
- * tampered directory chain is left alone rather than followed. */
+/** Removes every stored attachment of one session (archive reclaim), each
+ * file through the verified open. A tampered chain, a directory or an
+ * oversized entry is left in place rather than followed or recursed. */
 export function removeChatAttachments(profile: string, sessionId: string, opts?: { stateDir?: string }): void {
-  let dir: string;
-  try {
-    dir = verifiedDir(storeRoot(opts), sessionSegments(profile, sessionId));
-  } catch {
-    return;
+  const store = sessionStore(profile, sessionId, opts);
+  if (!store) return;
+  for (const [dir, cap] of [[store.blobs, CHAT_ATTACHMENT_LIMITS.maxFileBytes], [store.meta, MAX_MANIFEST_BYTES]] as const) {
+    let entries: string[] = [];
+    try { entries = readdirSync(dir); } catch { continue; }
+    for (const entry of entries) {
+      try { removeStoreFile(store, dir, entry, cap); } catch { /* refused entry is left in place */ }
+    }
   }
-  rmSync(dir, { recursive: true, force: true });
+  // Only empty directories go (rmdir never follows a link); anything
+  // refused above keeps its parent.
+  for (const dir of [store.blobs, store.meta, dirname(store.blobs)]) {
+    try { rmdirSync(dir); } catch { /* not empty */ }
+  }
 }
 
 /**
@@ -648,6 +819,11 @@ function sweepStoreLocked(profile: string, sessionId: string, store: SessionStor
     }
     for (const blob of readdirSync(store.blobs)) {
       if (ATTACHMENT_ID.test(blob) && !manifests.has(`${blob}.json`)) {
+        // A logged message names it: keep the only copy of sent bytes.
+        if (referenced.has(blob)) {
+          console.warn(`[managerChat] attachment ${blob} is referenced by the conversation log but has no manifest; left in place`);
+          continue;
+        }
         try { removeStoreFile(store, store.blobs, blob, CHAT_ATTACHMENT_LIMITS.maxFileBytes); } catch { ignore(); }
       }
     }
@@ -677,35 +853,23 @@ function sweepNodeLocked(opts: { stateDir?: string } | undefined, now: number): 
 export async function sweepChatAttachmentsAtStartup(opts?: { stateDir?: string }, now = Date.now()): Promise<void> {
   await withAttachmentStoreLock(() => {
     sweepNodeLocked(opts, now);
+    let uploads: string;
     try {
-      rmSync(verifiedDir(storeRoot(opts), [UPLOADS_DIR]), { recursive: true, force: true });
+      uploads = verifiedDir(storeRoot(opts), [UPLOADS_DIR]);
     } catch {
-      // No uploads directory (or a tampered one, left alone).
+      return; // No uploads directory (or a tampered one, left alone).
     }
+    for (const entry of readdirSync(uploads)) removeUploadTempDir(join(uploads, entry), opts);
   });
 }
 
-/**
- * The upload endpoint's pre-stream step, under the store lock: reclaim the
- * destination session, decide its capacity, and when the node quota is
- * full, reclaim expired drafts across every session before deciding -- an
- * abandoned draft elsewhere must not block this upload.
- */
+/** The upload endpoint's pre-stream step, under the store lock: reclaim
+ * the destination session, then the capacity rule for at least one byte
+ * and one entry (finalize re-decides with the real size). */
 export async function reclaimAndCheckUploadCapacity(profile: string, sessionId: string, opts?: { stateDir?: string }): Promise<void> {
   await withAttachmentStoreLock(() => {
-    const now = Date.now();
     const store = sessionStore(profile, sessionId, opts);
-    if (store) {
-      sweepStoreLocked(profile, sessionId, store, opts, now);
-      if (storeBytes(store) >= CHAT_ATTACHMENT_LIMITS.maxSessionBytes) {
-        throw new ChatAttachmentError(`This conversation's attachment storage is full (${CHAT_ATTACHMENT_LIMITS.maxSessionBytes} bytes). Send or discard pending files.`, 'quota');
-      }
-    }
-    if (totalAttachmentBytes(opts) >= CHAT_ATTACHMENT_LIMITS.maxTotalBytes) {
-      sweepNodeLocked(opts, now);
-      if (totalAttachmentBytes(opts) >= CHAT_ATTACHMENT_LIMITS.maxTotalBytes) {
-        throw new ChatAttachmentError('This node\'s attachment storage is full. Reclaim chat storage and retry.', 'quota');
-      }
-    }
+    if (store) sweepStoreLocked(profile, sessionId, store, opts, Date.now());
+    ensureCapacityLocked(profile, sessionId, store, 1, opts);
   });
 }

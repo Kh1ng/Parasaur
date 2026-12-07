@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import {
   CHAT_ATTACHMENT_LIMITS,
@@ -14,6 +14,7 @@ import {
   listChatAttachments,
   loadChatAttachments,
   reclaimAndCheckUploadCapacity,
+  selectReplayAttachments,
   removeChatAttachments,
   sanitizeAttachmentName,
   sniffImageMime,
@@ -30,10 +31,14 @@ import type { ChatAttachment } from '@git-agent-harness/contracts';
 const OWNER: ChatAttachmentPrincipal = { kind: 'owner' };
 const text = (value: string) => new TextEncoder().encode(value);
 
-function pngBytes(size = 32): Uint8Array {
-  const bytes = new Uint8Array(size);
-  bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-  return bytes;
+/** Real, minimal images of each accepted format (1x1). */
+const TINY_PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
+const TINY_GIF = Buffer.from('R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==', 'base64');
+const TINY_JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xff, 0xd9]);
+const TINY_WEBP = Buffer.concat([Buffer.from('RIFF'), Buffer.from([22, 0, 0, 0]), Buffer.from('WEBPVP8X'), Buffer.from([10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])]);
+
+function pngBytes(): Uint8Array {
+  return TINY_PNG;
 }
 
 async function withStore(run: (opts: { stateDir: string }, dir: string) => Promise<void>): Promise<void> {
@@ -78,9 +83,9 @@ test('store + load round trip: descriptors carry no path, bytes come back, kind 
   assert.equal(file.kind, 'file');
   assert.deepEqual(Object.keys(image).sort(), ['id', 'kind', 'mimeType', 'name', 'size']);
 
-  const loaded = loadChatAttachments('gah', 'sess-1', [file.id, image.id], OWNER, { strict: true, ...opts });
+  const loaded = loadChatAttachments('gah', 'sess-1', [file.id, image.id], OWNER, opts);
   assert.equal(loaded[0].data.toString('utf8'), 'hello');
-  assert.equal(loaded[1].data.byteLength, 32);
+  assert.equal(loaded[1].data.byteLength, TINY_PNG.byteLength);
   assert.ok(!('path' in loaded[0]));
   const dir = sessionDir(opts, 'gah', 'sess-1');
   assert.deepEqual(readdirSync(join(dir, 'blobs')).sort(), [file.id, image.id].sort());
@@ -146,9 +151,9 @@ test('forged manifests never become attachments, in any variant', () => withStor
 
   assert.deepEqual(listChatAttachments('gah', 'sess-1', opts).map((attachment) => attachment.id), [upload.id]);
   for (const id of [forgedId, 'deadbeefdeadbeef', 'aaaaaaaaaaaaaaaa', other.id, 'cccccccccccccccc', 'dddddddddddddddd']) {
-    assert.throws(() => loadChatAttachments('gah', 'sess-1', [id], OWNER, { strict: true, ...opts }), /no longer available/);
+    assert.throws(() => loadChatAttachments('gah', 'sess-1', [id], OWNER, opts), /no longer available/);
   }
-  assert.throws(() => loadChatAttachments('gah', 'sess-1', ['../../x'], OWNER, { strict: true, ...opts }), /not a valid attachment id/);
+  assert.throws(() => loadChatAttachments('gah', 'sess-1', ['../../x'], OWNER, opts), /not a valid attachment id/);
   assert.equal(readFileSync(outside, 'utf8'), 'server-secret');
 }));
 
@@ -180,7 +185,7 @@ test('every directory in the store path is verified: a symlink at any level is n
     if (level !== 'meta') writeFileSync(orphan, 'victim');
 
     assert.equal(listChatAttachments('gah', 'sess-1', opts).length, 0, `${level}: listing refuses`);
-    assert.throws(() => loadChatAttachments('gah', 'sess-1', [stored.id], OWNER, { strict: true, ...opts }), /no longer available/, `${level}: load refuses`);
+    assert.throws(() => loadChatAttachments('gah', 'sess-1', [stored.id], OWNER, opts), /no longer available/, `${level}: load refuses`);
     await assert.rejects(() => deleteChatAttachment('gah', 'sess-1', stored.id, OWNER, opts), /not found/, `${level}: delete refuses`);
     await expireUnsentChatAttachments('gah', 'sess-1', opts);
     await sweepChatAttachmentsAtStartup(opts);
@@ -198,7 +203,7 @@ test('type and size are enforced on the opened handle for reads and deletions', 
   // A blob that grew past its kind's cap after upload is neither read nor
   // deleted as if it were the stored attachment.
   appendFileSync(join(dir, 'blobs', image.id), Buffer.alloc(CHAT_ATTACHMENT_LIMITS.maxImageBytes));
-  assert.throws(() => loadChatAttachments('gah', 'sess-1', [image.id], OWNER, { strict: true, ...opts }), /no longer available/);
+  assert.throws(() => loadChatAttachments('gah', 'sess-1', [image.id], OWNER, opts), /no longer available/);
   await assert.rejects(() => deleteChatAttachment('gah', 'sess-1', image.id, OWNER, opts), /not found/);
   age(opts, 'gah', 'sess-1', image.id);
   await expireUnsentChatAttachments('gah', 'sess-1', opts);
@@ -226,7 +231,7 @@ test('per-principal access: load and delete follow mayUseAttachment', () => with
   const fromGitlab = await storeChatAttachment('gah', 's', { name: 'g.txt', mimeType: null, bytes: text('g'), principal: gitlab }, opts);
   await assert.rejects(() => storeChatAttachment('gah', 's', { name: 'c.txt', mimeType: null, bytes: text('c'), principal: { kind: 'credentialless' } }, opts), /paired or owner/);
 
-  const load = (principal: ChatAttachmentPrincipal, id: string) => loadChatAttachments('gah', 's', [id], principal, { strict: true, ...opts });
+  const load = (principal: ChatAttachmentPrincipal, id: string) => loadChatAttachments('gah', 's', [id], principal, opts);
   assert.equal(load(OWNER, fromPhone.id).length, 1, 'the owner uses a paired device\'s upload');
   assert.equal(load(phone, fromPhone.id).length, 1);
   assert.throws(() => load(tablet, fromPhone.id), /another principal/);
@@ -234,7 +239,7 @@ test('per-principal access: load and delete follow mayUseAttachment', () => with
   assert.equal(load(gitlab, fromGitlab.id).length, 1);
   assert.throws(() => load(phone, fromGitlab.id), /another principal/);
   assert.throws(() => load({ kind: 'credentialless' }, fromPhone.id), /Trusted-LAN/);
-  assert.deepEqual(loadChatAttachments('gah', 's', [fromPhone.id, fromGitlab.id], tablet, { strict: false, ...opts }), [], 'replay skips foreign ids');
+  assert.deepEqual(selectReplayAttachments('gah', 's', [fromPhone.id, fromGitlab.id], tablet, { maxCount: 5, maxBytes: 100 }, opts), { attachments: [], omitted: [] }, 'replay skips foreign ids');
 
   await assert.rejects(() => deleteChatAttachment('gah', 's', fromPhone.id, tablet, opts), /another principal/);
   await assert.rejects(() => deleteChatAttachment('gah', 's', fromPhone.id, { kind: 'credentialless' }, opts), /another principal/);
@@ -336,4 +341,93 @@ test('the store lock serializes deletion against a held critical section', () =>
   await holding;
   await deleting;
   assert.equal(listChatAttachments('gah', 'sess-1', opts).length, 0);
+}));
+
+test('images must parse: real 1x1 images pass, header-only, truncated or padded ones are refused', () => withStore(async (opts) => {
+  for (const [name, bytes] of [['a.png', TINY_PNG], ['a.gif', TINY_GIF], ['a.jpg', TINY_JPEG], ['a.webp', TINY_WEBP]] as const) {
+    assert.equal((await storeChatAttachment('gah', 's', { name, mimeType: null, bytes }, opts)).kind, 'image', name);
+  }
+  const zeroWidthGif = Buffer.from(TINY_GIF);
+  zeroWidthGif[6] = 0;
+  for (const [name, bytes] of [
+    ['header.gif', Buffer.from('GIF89a')],
+    ['truncated.png', TINY_PNG.subarray(0, 40)],
+    ['padded.png', Buffer.concat([TINY_PNG, Buffer.from('trailing')])],
+    ['noeoi.jpg', TINY_JPEG.subarray(0, TINY_JPEG.length - 2)],
+    ['zero.gif', zeroWidthGif],
+    ['short.webp', TINY_WEBP.subarray(0, 24)]
+  ] as const) {
+    await assert.rejects(() => storeChatAttachment('gah', 's', { name, mimeType: null, bytes }, opts), /malformed or truncated/, name);
+  }
+}));
+
+test('loading checks count and size from descriptors before any bytes are read', () => withStore(async (opts) => {
+  const ids: string[] = [];
+  for (let index = 0; index < CHAT_ATTACHMENT_LIMITS.maxPerMessage + 1; index += 1) {
+    ids.push((await storeChatAttachment('gah', 's', { name: `f${index}.txt`, mimeType: null, bytes: text('xx') }, opts)).id);
+  }
+  assert.throws(() => loadChatAttachments('gah', 's', ids, OWNER, opts), /at most 20 attachments/);
+  await withLimits({ maxMessageBytes: 3 }, async () => {
+    assert.throws(() => loadChatAttachments('gah', 's', ids.slice(0, 2), OWNER, opts), /per-message limit/);
+  });
+}));
+
+test('replay selection is budgeted, most recent first, and names what it left out', () => withStore(async (opts) => {
+  const ids: string[] = [];
+  for (const name of ['old.txt', 'mid.txt', 'new.txt']) {
+    ids.push((await storeChatAttachment('gah', 's', { name, mimeType: null, bytes: text('12345') }, opts)).id);
+  }
+  const { attachments, omitted } = selectReplayAttachments('gah', 's', [...ids, ids[2]], OWNER, { maxCount: 5, maxBytes: 10 }, opts);
+  assert.deepEqual(attachments.map((attachment) => attachment.name), ['mid.txt', 'new.txt']);
+  assert.deepEqual(omitted, ['old.txt']);
+}));
+
+test('a referenced blob whose manifest is missing survives the startup sweep', () => withStore(async (opts) => {
+  const sent = await storeChatAttachment('gah', 's', { name: 'sent.txt', mimeType: null, bytes: text('s') }, opts);
+  logSent(opts, 'gah', 's', sent);
+  rmSync(join(sessionDir(opts, 'gah', 's'), 'meta', `${sent.id}.json`));
+  await sweepChatAttachmentsAtStartup(opts);
+  assert.ok(existsSync(join(sessionDir(opts, 'gah', 's'), 'blobs', sent.id)));
+}));
+
+test('archive removal and upload-temp cleanup delete only what the verified open accepts', () => withStore(async (opts, root) => {
+  const kept = await storeChatAttachment('gah', 's', { name: 'a.txt', mimeType: null, bytes: text('a') }, opts);
+  const dir = sessionDir(opts, 'gah', 's');
+  mkdirSync(join(dir, 'blobs', 'eeeeeeeeeeeeeeee'));
+  writeFileSync(join(dir, 'blobs', 'eeeeeeeeeeeeeeee', 'inner'), 'x');
+  writeFileSync(join(dir, 'blobs', 'ffffffffffffffff'), Buffer.alloc(CHAT_ATTACHMENT_LIMITS.maxFileBytes + 1));
+  removeChatAttachments('gah', 's', opts);
+  assert.ok(!existsSync(join(dir, 'blobs', kept.id)), 'the real attachment is removed');
+  assert.ok(existsSync(join(dir, 'blobs', 'eeeeeeeeeeeeeeee', 'inner')), 'a refused entry is left, not recursed into');
+  assert.ok(existsSync(join(dir, 'blobs', 'ffffffffffffffff')), 'an oversized entry is left');
+
+  const upload = createUploadTempDir(opts);
+  writeFileSync(join(upload, 'payload'), 'partial');
+  mkdirSync(join(upload, 'nested'));
+  writeFileSync(join(upload, 'nested', 'x'), 'x');
+  const outside = join(root, 'outside');
+  mkdirSync(outside);
+  writeFileSync(join(outside, 'victim'), 'v');
+  symlinkSync(outside, join(dirname(upload), 'upload-link'), 'dir');
+  await sweepChatAttachmentsAtStartup(opts);
+  assert.ok(!existsSync(join(upload, 'payload')), 'the temp payload is removed');
+  assert.ok(existsSync(join(upload, 'nested', 'x')), 'unexpected entries are left, not recursed into');
+  assert.ok(existsSync(join(outside, 'victim')));
+}));
+
+test('an upload that would cross a cap reclaims expired drafts first; empty files and entry counts are bounded', () => withStore(async (opts) => {
+  await withLimits({ maxTotalBytes: 10 }, async () => {
+    const draft = await storeChatAttachment('gah', 'other', { name: 'a.txt', mimeType: null, bytes: text('12345678') }, opts);
+    age(opts, 'gah', 'other', draft.id);
+    await storeChatAttachment('gah', 'mine', { name: 'b.txt', mimeType: null, bytes: text('123') }, opts);
+    assert.equal(listChatAttachments('gah', 'other', opts).length, 0);
+  });
+  await assert.rejects(() => storeChatAttachment('gah', 'mine', { name: 'empty.txt', mimeType: null, bytes: new Uint8Array(0) }, opts), /Empty files/);
+  await withLimits({ maxSessionEntries: 2, maxTotalEntries: 3 }, async () => {
+    await storeChatAttachment('gah', 'mine', { name: 'c.txt', mimeType: null, bytes: text('c') }, opts);
+    await assert.rejects(() => storeChatAttachment('gah', 'mine', { name: 'd.txt', mimeType: null, bytes: text('d') }, opts), /conversation already holds 2/);
+    await storeChatAttachment('gah', 'third', { name: 'e.txt', mimeType: null, bytes: text('e') }, opts);
+    await assert.rejects(() => storeChatAttachment('gah', 'fourth', { name: 'f.txt', mimeType: null, bytes: text('f') }, opts), /node already holds 3/);
+    await assert.rejects(() => reclaimAndCheckUploadCapacity('gah', 'mine', opts), /conversation already holds 2/);
+  });
 }));

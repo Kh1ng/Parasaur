@@ -35,9 +35,9 @@ import type {
  * named as unavailable, so an attachment-only turn never replays empty and
  * the model is never told about bytes it will not receive.
  */
-export function attachmentPromptNote(attachments: ChatAttachment[], usable: (id: string) => boolean): string {
+export function attachmentPromptNote(attachments: ChatAttachment[], usable: (id: string) => boolean, unavailable = 'no longer available'): string {
   const lines = attachments.map((attachment) =>
-    `- ${attachment.name}${attachment.kind === 'image' ? ' (image)' : ''}${usable(attachment.id) ? '' : ': no longer available'}`);
+    `- ${attachment.name}${attachment.kind === 'image' ? ' (image)' : ''}${usable(attachment.id) ? '' : `: ${unavailable}`}`);
   return `Attached files:\n${lines.join('\n')}`;
 }
 
@@ -202,7 +202,8 @@ export function loadLog(
  * turns replay text-only. */
 export function deriveModelHistory(
   events: ChatSessionEvent[],
-  usableAttachment?: (id: string) => boolean
+  usableAttachment?: (id: string) => boolean,
+  unavailable?: string
 ): ChatTranscriptTurn[] {
   events = events.slice(completedCompactionBoundary(events));
   const prompts = new Map<number, ChatUserMessage>();
@@ -218,7 +219,7 @@ export function deriveModelHistory(
   const promptTurn = (turn: number, text: string, timestamp: number): ChatTranscriptTurn => {
     const attachments = attachmentsByTurn.get(turn);
     if (!attachments || !usableAttachment) return { role: 'user', text, timestamp };
-    const note = attachmentPromptNote(attachments, usableAttachment);
+    const note = attachmentPromptNote(attachments, usableAttachment, unavailable);
     const usable = attachments.filter((attachment) => usableAttachment(attachment.id));
     return {
       role: 'user',

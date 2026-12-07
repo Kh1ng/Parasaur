@@ -65,7 +65,7 @@ import { reportChatTurn } from '../authHealth.js';
 import { resolveChatProject } from '../projectCatalog.js';
 import { createWorkspace, getSession, sessionBranchName, storeSession } from './chatSessions.js';
 import type { ManagerAdapter, ManagerAttachment } from './registry.js';
-import { CHAT_ATTACHMENT_LIMITS, listChatAttachments, loadChatAttachments, mayUseAttachment, validateAttachmentBatch, withAttachmentStoreLock, type ChatAttachmentPrincipal } from './chatAttachments.js';
+import { CHAT_ATTACHMENT_LIMITS, listChatAttachments, loadChatAttachments, mayUseAttachment, selectReplayAttachments, withAttachmentStoreLock, type ChatAttachmentPrincipal } from './chatAttachments.js';
 import { CHAT_ATTACHMENT_BACKENDS, chatAttachmentsUnsupportedMessage } from '@git-agent-harness/contracts';
 import { chatTitleInput, helperFallback, recordHelperUsage, runHelperTask, type HelperTaskResult } from './helperTasks.js';
 
@@ -699,7 +699,9 @@ export interface RunTurnContext {
   attachments?: ManagerAttachment[];
   /** Earlier turns' attachments for a cold replay, authorized for the
    * sender (see ManagerAdapter.runTurn). */
-  loadHistoryAttachments?: (ids: string[]) => ManagerAttachment[];
+  loadHistoryAttachments?: (ids: string[]) => { attachments: ManagerAttachment[]; omitted: string[] };
+  /** The history as told to a backend without an attachment channel. */
+  historyWithoutAttachments?: ChatTranscriptTurn[];
 }
 
 export async function runTurn(
@@ -739,7 +741,9 @@ export async function runTurn(
       for (const { identity } of candidates) {
         const instance = identity.explicit_instance ? identity.backend_instance : null;
         const key = `${identity.runner_kind}#${instance ?? ''}`;
-        if (key !== start && listManagerBackends().some(backend => backend.id === identity.runner_kind && backend.implemented)) routes.set(key, { backend: identity.runner_kind, instance });
+        // A turn carrying files only hands off to a backend that takes them.
+        const takesFiles = !context.attachments?.length || CHAT_ATTACHMENT_BACKENDS.includes(identity.runner_kind);
+        if (key !== start && takesFiles && listManagerBackends().some(backend => backend.id === identity.runner_kind && backend.implemented)) routes.set(key, { backend: identity.runner_kind, instance });
       }
       return [...routes.keys()].filter(key => key !== start);
     },
@@ -809,7 +813,7 @@ export async function runTurn(
           : attemptPrompt;
         const r = await adapter.runTurn({ key: context.key, profile }, {
           prompt: modelPrompt,
-          history,
+          history: CHAT_ATTACHMENT_BACKENDS.includes(backendId) ? history : context.historyWithoutAttachments ?? history,
           onChunk,
           onToolResult,
           cwd: context.cwd,
@@ -1192,13 +1196,18 @@ export function sendManagerChatMessage(
       .map((attachment) => attachment.id));
     const existing = loadLog(profile, sessionOpts);
     const history = deriveModelHistory(existing, (id) => usable.has(id));
-    // A cold replay re-sends earlier attachments within one message's limits.
-    const loadHistoryAttachments = (ids: string[]): ManagerAttachment[] => {
-      const loaded = loadChatAttachments(profile, attachmentSession, ids, attachmentPrincipal, { strict: false, ...chatSessionStoreOptions });
-      let bytes = 0;
-      // Newest first, so a budget overflow drops the oldest files.
-      return loaded.slice(-CHAT_ATTACHMENT_LIMITS.maxPerMessage).reverse()
-        .filter((attachment) => (bytes += attachment.size) <= CHAT_ATTACHMENT_LIMITS.maxMessageBytes).reverse();
+    // A backend without an attachment channel is told the files are not
+    // available to it (used for the start backend and any handoff target).
+    const historyWithoutAttachments = deriveModelHistory(existing, () => false, 'not available to this backend');
+    // A cold replay re-sends a small budget of earlier attachments, newest
+    // first; a turn never sends more than one message's limits in total.
+    let turnAttachments: ManagerAttachment[] = [];
+    const loadHistoryAttachments = (ids: string[]) => {
+      const currentBytes = turnAttachments.reduce((sum, attachment) => sum + attachment.size, 0);
+      return selectReplayAttachments(profile, attachmentSession, ids, attachmentPrincipal, {
+        maxCount: Math.min(CHAT_ATTACHMENT_LIMITS.maxReplayCount, CHAT_ATTACHMENT_LIMITS.maxPerMessage - turnAttachments.length),
+        maxBytes: Math.min(CHAT_ATTACHMENT_LIMITS.maxReplayBytes, CHAT_ATTACHMENT_LIMITS.maxMessageBytes - currentBytes)
+      }, chatSessionStoreOptions);
     };
     const turnNo = existing.reduce((highest, event) => Math.max(highest, event.turn), 0) + 1;
     const now = Date.now();
@@ -1233,11 +1242,9 @@ export function sendManagerChatMessage(
     // section under the store lock that discard and expiry also take: a
     // discard either runs first (the send then fails as missing) or sees
     // the logged reference and refuses. The bytes are in memory from here.
-    let turnAttachments: ManagerAttachment[] = [];
     const logPrompt = () => {
       if (attachments && attachments.length > 0) {
-        turnAttachments = loadChatAttachments(profile, attachmentSession, attachments, attachmentPrincipal, { strict: true, ...chatSessionStoreOptions });
-        validateAttachmentBatch(turnAttachments);
+        turnAttachments = loadChatAttachments(profile, attachmentSession, attachments, attachmentPrincipal, chatSessionStoreOptions);
       }
       appendEvents(profile, [
         ...(compaction ? [{ type: 'compaction/start' as const, seq: ++active.seq, turn: turnNo, timestamp: now }] : []),
@@ -1431,7 +1438,7 @@ export function sendManagerChatMessage(
           detectPreview(text);
         },
         active,
-        { key, sessionId, backend: sessionContext.backend, backendInstance: sessionContext.backendInstance, cwd: sessionContext.cwd, worktree: sessionContext.worktree, model: sessionContext.model, reasoningEffort: sessionContext.reasoningEffort, route: sessionContext.route, ...(turnAttachments.length > 0 ? { attachments: turnAttachments } : {}), loadHistoryAttachments },
+        { key, sessionId, backend: sessionContext.backend, backendInstance: sessionContext.backendInstance, cwd: sessionContext.cwd, worktree: sessionContext.worktree, model: sessionContext.model, reasoningEffort: sessionContext.reasoningEffort, route: sessionContext.route, ...(turnAttachments.length > 0 ? { attachments: turnAttachments } : {}), loadHistoryAttachments, historyWithoutAttachments },
         onToolCall
       );
       // A cancel is a barrier for the queue: once we've sent session/cancel

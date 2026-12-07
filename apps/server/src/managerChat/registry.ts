@@ -69,7 +69,7 @@ export interface ManagerAdapter extends ManagerBackendInfo {
       attachments?: ManagerAttachment[];
       /** Loads earlier turns' attachments for a cold replay, authorized
        * for the sender; ids it may not use or that are gone are omitted. */
-      loadHistoryAttachments?: (ids: string[]) => ManagerAttachment[];
+      loadHistoryAttachments?: (ids: string[]) => { attachments: ManagerAttachment[]; omitted: string[] };
       /** Structured tool-call stream (slice 3). */
       onToolCall?: (tool: {
         toolCallId: string;

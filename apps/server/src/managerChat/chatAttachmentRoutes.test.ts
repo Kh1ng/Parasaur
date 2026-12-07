@@ -20,10 +20,9 @@ import { CHAT_ATTACHMENT_LIMITS, listChatAttachments, loadChatAttachments } from
 import { createSession, setChatSessionStoreOptions } from './chatSessions.js';
 import { appendEvents } from './sessionLog.js';
 
-function pngBytes(size = 32): Uint8Array {
-  const bytes = new Uint8Array(size);
-  bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-  return bytes;
+const TINY_PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
+function pngBytes(): Uint8Array {
+  return TINY_PNG;
 }
 
 interface TestServer {
@@ -118,9 +117,9 @@ test('an upload named *.json is payload, not metadata: a forged manifest cannot 
     assert.equal(attachment.kind, 'file');
     // The upload is its own bytes in the blobs namespace -- not a
     // manifest, and nothing outside the session is readable through it.
-    const [loaded] = loadChatAttachments('gah', 'default', [attachment.id], { kind: 'owner' }, { strict: true, stateDir });
+    const [loaded] = loadChatAttachments('gah', 'default', [attachment.id], { kind: 'owner' }, { stateDir });
     assert.equal(loaded.data.toString('utf8'), forged);
-    assert.throws(() => loadChatAttachments('gah', 'default', ['deadbeefdeadbeef'], { kind: 'owner' }, { strict: true, stateDir }), /no longer available/);
+    assert.throws(() => loadChatAttachments('gah', 'default', ['deadbeefdeadbeef'], { kind: 'owner' }, { stateDir }), /no longer available/);
   });
 });
 
