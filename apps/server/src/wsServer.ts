@@ -6,7 +6,7 @@ import { parseDispatchExecutionOptions } from './dispatchExecutionOptions.js';
  */
 
 import { WebSocket, WebSocketServer } from 'ws';
-import { requiresFleetAuthentication, trustedLanWebSocketMode, webSocketAccessValid, webSocketCanApprovePairing } from './webSocketAuth.js';
+import { requiresFleetAuthentication, trustedLanWebSocketMode, webSocketAccessValid, webSocketCanApprovePairing, webSocketIsOwner } from './webSocketAuth.js';
 import { SERVER_VERSION } from './server.js';
 import { createServerPushBus } from './serverPushBus.js';
 import type { AuthHealthMonitor } from './authHealth.js';
@@ -509,7 +509,7 @@ async function handleSendCommand(ws: WebSocket, message: Extract<ClientMessage, 
 
 async function handleManagerChatSend(ws: WebSocket, message: Extract<ClientMessage, { type: 'manager.chat.send' }>, requestId: string) {
   try {
-    const { turn, cancelled } = await sendManagerChatMessage(message.profile, message.message, requestId, message.sessionId, undefined, message.nodeId);
+    const { turn, cancelled } = await sendManagerChatMessage(message.profile, message.message, requestId, message.sessionId, undefined, message.nodeId, { ownerInitiated: webSocketIsOwner(ws) });
 
     // Send a reply for both outcomes: a cancelled turn reports its partial
     // text plus `cancelled: true` so the client can resolve its in-flight

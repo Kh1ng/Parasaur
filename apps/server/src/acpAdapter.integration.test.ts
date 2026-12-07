@@ -54,6 +54,10 @@ lines.on('line', (line) => {
   }
   if (mode === 'mcp' && request.method === 'session/new') {
     fs.appendFileSync(spawnCountPath + '.mcp', JSON.stringify(request.params.mcpServers) + '\n');
+    if (request.params.mcpServers.some((server) => server.name === 'broken')) {
+      respond({ jsonrpc: '2.0', id: request.id, error: { code: -32603, message: 'MCP server failed to start' } });
+      return;
+    }
     respond({ jsonrpc: '2.0', id: request.id, result: { sessionId: 'fake-session' } });
     return;
   }
@@ -554,21 +558,35 @@ test('model invalidation keeps a live ACP prompt steerable and cancellable', { t
   }
 });
 
-test('ACP sessions receive managed MCP servers, start fresh when the list changes, and skip HTTP the agent does not advertise', async () => {
+test('ACP MCP lists: a change retires the agent, a failed start never falls back to the old session, and idle agents can be retired', async () => {
   const fake = fakeAcpScript();
   const record = join(fake.dir, 'spawns');
   const backend = createAcpBackend('MCP fixture', () => ({ command: process.execPath, args: [fake.path, 'mcp', record] }));
   const stdio = { name: 'files', command: 'mcp-files', args: ['--root', '/work'], env: [{ name: 'FILES_TOKEN', value: 'fixture-secret' }] };
   const remote = { type: 'http' as const, name: 'remote', url: 'https://mcp.example/mcp', headers: [] };
+  const broken = { name: 'broken', command: 'mcp-broken', args: [], env: [] };
+  const spawns = () => Number(readFileSync(record, 'utf8'));
+  const history: ChatTranscriptTurn[] = [];
+  const turn = async (mcpServers: typeof stdio[] | (typeof stdio | typeof remote)[]) => {
+    const result = await backend.runTurn({ key: 'mcp', profile: 'fixture' }, { ...emptyTurnInput, history: [...history], mcpServers });
+    history.push({ role: 'user', text: 'hello', timestamp: 1 }, { role: 'assistant', text: result.reply, timestamp: 2 });
+  };
   try {
-    const history: ChatTranscriptTurn[] = [];
-    for (const mcpServers of [[stdio, remote], [stdio, remote], []]) {
-      const result = await backend.runTurn({ key: 'mcp', profile: 'fixture' }, { ...emptyTurnInput, history: [...history], mcpServers });
-      history.push({ role: 'user', text: 'hello', timestamp: 1 }, { role: 'assistant', text: result.reply, timestamp: 2 });
-    }
-    // The unchanged second turn reused its session; the HTTP server never
-    // reached an agent whose initialize did not advertise HTTP MCP.
+    await turn([stdio, remote]);
+    await turn([stdio, remote]);
+    assert.equal(spawns(), 1, 'an unchanged list reuses the agent');
+    await turn([]);
+    assert.equal(spawns(), 2, 'a changed list retires the agent that held the old credentials');
+    await assert.rejects(turn([broken]), /MCP server failed to start/);
+    await assert.rejects(turn([broken]), /MCP server failed to start/);
+    assert.equal(spawns(), 4, 'a failed start is never reused or replaced by the earlier session');
+    await turn([stdio]);
+    backend.releaseIdleMcpSessions();
+    await new Promise(resolve => setTimeout(resolve, 200));
+    await turn([stdio]);
+    assert.equal(spawns(), 6, 'an idle agent holding MCP servers was retired after a store change');
+    // HTTP never reached an agent whose initialize did not advertise it.
     const sessions = readFileSync(`${record}.mcp`, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-    assert.deepEqual(sessions, [[stdio], []]);
+    assert.deepEqual(sessions, [[stdio], [], [broken], [broken], [stdio], [stdio]]);
   } finally { backend.dispose(); rmSync(fake.dir, { recursive: true, force: true }); }
 });

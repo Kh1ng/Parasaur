@@ -1,34 +1,33 @@
 /**
- * MCP servers the owner makes available to Manager Chat agents. Stored once
- * on central: definitions in config/mcp-servers.json, env and header values
- * in a separate private secrets file (the same split as the memory gateway's
- * key). The resolved list for one project and backend travels with each turn,
- * so a worker never stores it.
+ * MCP servers the owner makes available to Manager Chat agents.
+ *
+ * One private file on central holds every definition with its values
+ * (`~/.config/gah/mcp-servers.json`, 0600, outside any checkout), so a
+ * definition and its secrets always change together in one atomic write. The
+ * views derive from it with secret values removed. The list resolved for one
+ * project and backend travels with each turn; a worker never stores it.
  */
 import { existsSync, readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { resolve } from 'node:path';
 import type { McpServer } from '@agentclientprotocol/sdk';
 import type {
-  McpBackendId, McpProjectOverrideInput, McpProjectOverrideView, McpServerInput, McpServerView, McpTransportView
+  McpBackendId, McpNamedValueView, McpProjectOverrideView, McpServerView, McpTransportView, McpValueView
 } from '@git-agent-harness/contracts';
 import { MCP_BACKENDS } from '@git-agent-harness/contracts';
 import { writeFileAtomic } from '../atomicFile.js';
-import { registerSecretValue } from './redactText.js';
+import { addManagedSecrets, MIN_MANAGED_SECRET_LENGTH, setManagedSecrets } from './redactText.js';
 
-interface StoredServer {
-  name: string;
-  enabled: boolean;
-  transport: McpTransportView;
-  projectOverrides: Record<string, McpProjectOverrideView>;
-}
-/** Secret values by scope (`name`, or `name\0profile` for a replacing override). */
-type Secrets = Record<string, Record<string, string>>;
+interface Value { value: string; secret: boolean }
+interface NamedValue extends Value { name: string }
+type Transport =
+  | { type: 'stdio'; command: string; args: Value[]; env: NamedValue[]; cwd: string | null }
+  | { type: 'http'; url: string; headers: NamedValue[] };
+type Override = { profile: string; mode: 'enable' | 'disable' } | { profile: string; mode: 'replace'; transport: Transport };
+interface Server { name: string; enabled: boolean; transport: Transport; projectOverrides: Override[] }
 
-function storePath(): string {
-  return process.env.PARASAUR_MCP_SERVERS_PATH || resolve(process.cwd(), 'config/mcp-servers.json');
-}
-function secretsPath(): string {
-  return resolve(dirname(storePath()), 'mcp-server-secrets.json');
+export function mcpStorePath(): string {
+  return process.env.PARASAUR_MCP_SERVERS_PATH || resolve(homedir(), '.config/gah/mcp-servers.json');
 }
 
 export class McpServerInputError extends Error {}
@@ -37,213 +36,378 @@ const invalid = (message: string): never => { throw new McpServerInputError(mess
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const text = (value: unknown, max: number): value is string =>
   typeof value === 'string' && value.length > 0 && value.length <= max && !/[\0-\x1f\x7f]/.test(value);
+// Names that would resolve through an object prototype are never accepted.
+const RESERVED = new Set(['__proto__', 'constructor', 'prototype']);
 const NAME = /^[A-Za-z0-9_-]{1,64}$/;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$/;
-// A secret value may hold a tab (some tokens do) but never a line break.
-const secretValue = (value: unknown): value is string => typeof value === 'string' && value.length <= 8192 && !/[\0-\x08\x0a-\x1f\x7f]/.test(value);
+const serverName = (value: unknown): value is string => typeof value === 'string' && NAME.test(value) && !RESERVED.has(value);
+const profileName = (value: unknown): value is string => text(value, 128) && !RESERVED.has(value);
+const entryName = (value: unknown, pattern: RegExp): value is string => typeof value === 'string' && pattern.test(value) && !RESERVED.has(value);
+/** One predicate for central's input and a worker's received list. */
+const argument = (value: unknown): value is string => typeof value === 'string' && value.length <= 4096 && !/[\0-\x1f\x7f]/.test(value);
+// A value may hold a tab (some tokens do) but never a line break.
+const valueText = (value: unknown): value is string => typeof value === 'string' && value.length <= 8192 && !/[\0-\x08\x0a-\x1f\x7f]/.test(value);
 
+/** http or https only, and never a username or password in the URL: those
+ * belong in a header the owner marks secret. Internal and loopback hosts are
+ * allowed: only the owner sets a URL, and the request comes from the
+ * owner's own agent. */
 function httpUrl(value: unknown): value is string {
   if (!text(value, 2048)) return false;
-  try { return ['http:', 'https:'].includes(new URL(value).protocol); } catch { return false; }
+  try {
+    const url = new URL(value);
+    return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password;
+  } catch { return false; }
 }
 
-/** Why a backend cannot receive a transport, or null when it can. Fixed per
- * backend: Claude's and Codex's ACP bridges advertise HTTP MCP, Vibe reads
- * both from its config layer, and AGY's print mode has no session option. */
-export function unsupportedReason(backend: McpBackendId): string | null {
+const queryValues = (url: string) => [...new URL(url).searchParams.values()];
+function maskUrl(url: string): string {
+  const parsed = new URL(url);
+  for (const key of new Set(parsed.searchParams.keys())) parsed.searchParams.set(key, '•••');
+  return parsed.toString();
+}
+
+/** Whether delivering this transport hands over a secret. */
+function carriesSecret(transport: Transport): boolean {
+  return transport.type === 'stdio'
+    ? transport.args.some(arg => arg.secret) || transport.env.some(entry => entry.secret)
+    : transport.headers.some(entry => entry.secret) || queryValues(transport.url).length > 0;
+}
+
+function secretValues(transport: Transport): string[] {
+  return transport.type === 'stdio'
+    ? [...transport.args, ...transport.env].filter(entry => entry.secret).map(entry => entry.value)
+    : [...transport.headers.filter(entry => entry.secret).map(entry => entry.value), ...queryValues(transport.url)];
+}
+
+/** Why `backend` cannot receive this transport, or null when it can. */
+function transportUnsupported(backend: McpBackendId, transport: Transport): string | null {
   if (backend === 'agy') return 'AGY print mode has no per-session MCP option (its --settings rejects mcpServers), and Parasaur never rewrites ~/.gemini/config/mcp_config.json.';
+  if (backend === 'vibe' && carriesSecret(transport)) {
+    return 'Vibe reads per-session servers only from its environment, which its shell tools inherit, so servers with secret values or URL query values are not given to Vibe.';
+  }
+  if ((backend === 'claude' || backend === 'codex') && transport.type === 'stdio' && transport.cwd) {
+    return 'ACP has no working directory for an MCP server, so a server with one is not given to Claude or Codex.';
+  }
   return null;
 }
 
-function readJson(path: string): unknown {
-  if (!existsSync(path)) return null;
-  try { return JSON.parse(readFileSync(path, 'utf8')); }
-  catch {
-    // Fail closed: an unreadable store delivers no servers rather than a
-    // partial set, and the owner sees the error when listing.
-    throw new Error('The MCP server store is unreadable.');
+// ---- Store ----------------------------------------------------------------
+
+const warned = new Set<string>();
+/** One line per distinct problem per process, never one per turn. */
+function warnOnce(message: string): void {
+  if (warned.has(message)) return;
+  warned.add(message);
+  console.warn(`[mcp] ${message}`);
+}
+
+function storedValue(value: unknown): Value | null {
+  return object(value) && valueText(value.value) && typeof value.secret === 'boolean' ? { value: value.value, secret: value.secret } : null;
+}
+function storedNamed(value: unknown, pattern: RegExp): NamedValue | null {
+  const entry = storedValue(value);
+  return entry && object(value) && entryName(value.name, pattern) ? { name: value.name, ...entry } : null;
+}
+function storedTransport(value: unknown): Transport | null {
+  if (!object(value)) return null;
+  const all = <T>(items: unknown, read: (item: unknown) => T | null): T[] | null => {
+    if (!Array.isArray(items)) return null;
+    const result = items.map(read);
+    return result.every(item => item !== null) ? result as T[] : null;
+  };
+  if (value.type === 'stdio' && text(value.command, 1024) && (value.cwd === null || text(value.cwd, 1024))) {
+    const args = all(value.args, item => { const entry = storedValue(item); return entry && argument(entry.value) ? entry : null; });
+    const env = all(value.env, item => storedNamed(item, ENV_NAME));
+    return args && env ? { type: 'stdio', command: value.command, args, env, cwd: value.cwd } : null;
+  }
+  if (value.type === 'http' && httpUrl(value.url)) {
+    const headers = all(value.headers, item => storedNamed(item, HEADER_NAME));
+    return headers ? { type: 'http', url: value.url, headers } : null;
+  }
+  return null;
+}
+function storedServer(value: unknown): Server | null {
+  if (!object(value) || !serverName(value.name) || typeof value.enabled !== 'boolean' || !Array.isArray(value.projectOverrides)) return null;
+  const transport = storedTransport(value.transport);
+  const projectOverrides: Override[] = [];
+  for (const item of value.projectOverrides) {
+    if (!object(item) || !profileName(item.profile)) return null;
+    if (item.mode === 'enable' || item.mode === 'disable') projectOverrides.push({ profile: item.profile, mode: item.mode });
+    else if (item.mode === 'replace') {
+      const replaced = storedTransport(item.transport);
+      if (!replaced) return null;
+      projectOverrides.push({ profile: item.profile, mode: 'replace', transport: replaced });
+    } else return null;
+  }
+  return transport ? { name: value.name, enabled: value.enabled, transport, projectOverrides } : null;
+}
+
+/** A malformed entry is skipped with one warning; the rest still work. An
+ * unreadable file throws, so callers fail closed rather than deliver a partial set. */
+function readStore(): Server[] {
+  const path = mcpStorePath();
+  if (!existsSync(path)) return [];
+  let data: unknown;
+  try { data = JSON.parse(readFileSync(path, 'utf8')); }
+  catch { throw new Error('The MCP server store is unreadable.'); }
+  if (!object(data) || !Array.isArray(data.servers)) throw new Error('The MCP server store is unreadable.');
+  const servers: Server[] = [];
+  for (const entry of data.servers) {
+    const server = storedServer(entry);
+    if (server) servers.push(server);
+    else warnOnce(`Skipping a malformed entry in ${path}${object(entry) && typeof entry.name === 'string' ? ` (${entry.name.slice(0, 64)})` : ''}.`);
+  }
+  return servers;
+}
+
+const listeners = new Set<() => void>();
+/** Called after every change, e.g. to retire idle sessions that hold old credentials. */
+export function onMcpStoreChange(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+function writeStore(servers: Server[]): void {
+  writeFileAtomic(mcpStorePath(), JSON.stringify({ version: 1, servers }, null, 2));
+  refreshMcpRedactions(servers);
+  for (const listener of listeners) {
+    try { listener(); } catch (error) { console.error(`[mcp] change listener failed: ${error instanceof Error ? error.message : String(error)}`); }
   }
 }
 
-function readStored(): StoredServer[] {
-  const data = readJson(storePath());
-  return object(data) && Array.isArray(data.servers) ? data.servers as StoredServer[] : [];
-}
-function readSecrets(): Secrets {
-  const data = readJson(secretsPath());
-  return object(data) ? data as Secrets : {};
+/** Rebuild the redaction set from the store: only marked secrets and URL query values. */
+export function refreshMcpRedactions(servers?: Server[]): void {
+  try {
+    const all = servers ?? readStore();
+    setManagedSecrets(all.flatMap(server => [server.transport, ...server.projectOverrides.flatMap(item => item.mode === 'replace' ? [item.transport] : [])]).flatMap(secretValues));
+  } catch { /* Listing reports an unreadable store. */ }
 }
 
-function view(server: StoredServer): McpServerView {
+// ---- Views ----------------------------------------------------------------
+
+const valueView = (entry: Value): McpValueView => ({ value: entry.secret ? null : entry.value, secret: entry.secret });
+const namedView = (entry: NamedValue): McpNamedValueView => ({ name: entry.name, ...valueView(entry) });
+function transportView(transport: Transport): McpTransportView {
+  return transport.type === 'stdio'
+    ? { type: 'stdio', command: transport.command, args: transport.args.map(valueView), env: transport.env.map(namedView), cwd: transport.cwd }
+    : { type: 'http', url: maskUrl(transport.url), headers: transport.headers.map(namedView) };
+}
+
+function view(server: Server): McpServerView {
+  const transports = [{ label: null as string | null, transport: server.transport },
+    ...server.projectOverrides.flatMap(item => item.mode === 'replace' ? [{ label: item.profile, transport: item.transport }] : [])];
+  const unsupported = Object.fromEntries(MCP_BACKENDS.map(backend => {
+    const blocked = transports.filter(entry => transportUnsupported(backend, entry.transport));
+    if (blocked.length === 0) return [backend, null];
+    const reason = transportUnsupported(backend, blocked[0].transport)!;
+    const scopes = blocked.map(entry => entry.label ?? 'all projects');
+    return [backend, blocked.length === transports.length ? reason : `${reason} Affects: ${scopes.join(', ')}.`];
+  })) as McpServerView['unsupported'];
   return {
-    ...server,
-    unsupported: Object.fromEntries(MCP_BACKENDS.map(backend => [backend, unsupportedReason(backend)])) as McpServerView['unsupported']
+    name: server.name, enabled: server.enabled, transport: transportView(server.transport),
+    projectOverrides: server.projectOverrides.map((item): McpProjectOverrideView => item.mode === 'replace'
+      ? { profile: item.profile, mode: 'replace', transport: transportView(item.transport) }
+      : { profile: item.profile, mode: item.mode }),
+    unsupported
   };
 }
 
 export function listMcpServers(): McpServerView[] {
-  return readStored().map(view);
+  return readStore().map(view);
 }
 
-/** Validate a client transport and merge its secrets: a null keeps the stored value. */
-function acceptTransport(input: unknown, previous: Record<string, string>): { transport: McpTransportView; secrets: Record<string, string> } {
-  if (!object(input)) return invalid('Choose a stdio command or an HTTP URL.');
-  const field = input.type === 'stdio' ? 'env' : input.type === 'http' ? 'headers' : invalid('Choose a stdio command or an HTTP URL.');
-  const values = input[field] ?? {};
-  if (!object(values) || Object.keys(values).length > 64) return invalid(`Provide at most 64 ${field === 'env' ? 'environment variables' : 'headers'}.`);
-  const secrets: Record<string, string> = {};
-  for (const [key, value] of Object.entries(values)) {
-    if (!(field === 'env' ? ENV_NAME : HEADER_NAME).test(key)) return invalid(`"${key.slice(0, 64)}" is not a valid ${field === 'env' ? 'environment variable' : 'header'} name.`);
-    if (value === null) {
-      if (!(key in previous)) return invalid(`Enter a value for ${key}.`);
-      secrets[key] = previous[key];
-    } else if (secretValue(value)) secrets[key] = value;
-    else return invalid(`The value for ${key} must be at most 8192 characters on one line.`);
+// ---- Writes ---------------------------------------------------------------
+
+/** Validate one value. Null keeps `previous` only when that was a secret and
+ * the command or URL is unchanged: a new endpoint gets fresh credentials. */
+function acceptValue(input: unknown, previous: Value | undefined, kept: boolean, label: string, valid: (value: unknown) => value is string): Value {
+  if (!object(input) || typeof input.secret !== 'boolean') return invalid(`Choose whether ${label} is secret.`);
+  if (input.value === null) {
+    if (!previous?.secret || !input.secret) return invalid(`Enter a value for ${label}.`);
+    if (!kept) return invalid(`Re-enter the secret value for ${label}: the command or URL changed.`);
+    return previous;
   }
+  if (!valid(input.value)) return invalid(`The value for ${label} must be at most 8192 characters on one line.`);
+  if (input.secret && input.value.length < MIN_MANAGED_SECRET_LENGTH) {
+    return invalid(`A secret value needs at least ${MIN_MANAGED_SECRET_LENGTH} characters so chat output can be redacted (${label}).`);
+  }
+  return { value: input.value, secret: input.secret };
+}
+
+function acceptNamed(input: unknown, previous: NamedValue[], kept: boolean, pattern: RegExp, kind: string): NamedValue[] {
+  if (!Array.isArray(input) || input.length > 64) return invalid(`Provide at most 64 ${kind}s.`);
+  const seen = new Set<string>();
+  return input.map(item => {
+    if (!object(item) || !entryName(item.name, pattern) || seen.has(item.name)) return invalid(`Each ${kind} needs a distinct valid name.`);
+    seen.add(item.name);
+    const before = previous.find(entry => entry.name === item.name);
+    return { name: item.name, ...acceptValue(item, before, kept, item.name, valueText) };
+  });
+}
+
+function acceptTransport(input: unknown, previous: Transport | undefined): Transport {
+  if (!object(input)) return invalid('Choose a stdio command or an HTTP URL.');
   if (input.type === 'stdio') {
     if (!text(input.command, 1024)) return invalid('Enter the command to run.');
-    if (!Array.isArray(input.args) || input.args.length > 64 || !input.args.every(arg => typeof arg === 'string' && arg.length <= 4096 && !/[\0-\x1f\x7f]/.test(arg))) {
-      return invalid('Provide at most 64 single-line arguments.');
-    }
-    return { transport: { type: 'stdio', command: input.command, args: input.args as string[], envKeys: Object.keys(secrets) }, secrets };
+    const cwd = input.cwd ?? null;
+    if (cwd !== null && !text(cwd, 1024)) return invalid('Enter a working directory on one line, or leave it empty.');
+    const before = previous?.type === 'stdio' ? previous : undefined;
+    const kept = before?.command === input.command;
+    if (!Array.isArray(input.args) || input.args.length > 64) return invalid('Provide at most 64 arguments.');
+    const args = input.args.map((arg, index) => acceptValue(arg, before?.args[index], kept, `argument ${index + 1}`, argument));
+    return { type: 'stdio', command: input.command, args, env: acceptNamed(input.env, before?.env ?? [], kept, ENV_NAME, 'environment variable'), cwd };
   }
-  if (!httpUrl(input.url)) return invalid('Enter an http or https URL.');
-  return { transport: { type: 'http', url: input.url, headerKeys: Object.keys(secrets) }, secrets };
+  if (input.type === 'http') {
+    const before = previous?.type === 'http' ? previous : undefined;
+    let url: string;
+    if (input.url === null) url = before?.url ?? invalid('Enter an http or https URL.');
+    else if (httpUrl(input.url)) url = input.url;
+    else return invalid('Enter an http or https URL without a username or password.');
+    return { type: 'http', url, headers: acceptNamed(input.headers, before?.headers ?? [], before?.url === url, HEADER_NAME, 'header') };
+  }
+  return invalid('Choose a stdio command or an HTTP URL.');
 }
 
-const scope = (name: string, profile?: string) => profile === undefined ? name : `${name}\0${profile}`;
-
-function writeAll(servers: StoredServer[], secrets: Secrets): void {
-  // Secrets first: a crash between the writes leaves an unused secret, never
-  // a definition whose secret is missing.
-  writeFileAtomic(secretsPath(), JSON.stringify(secrets, null, 2));
-  writeFileAtomic(storePath(), JSON.stringify({ servers }, null, 2));
-}
-
-/** Create or replace a server. `previousName` renames, carrying kept secrets. */
+/** Create or replace a server. `previousName` edits (and may rename) it. */
 export function saveMcpServer(input: unknown, previousName?: string): McpServerView {
   if (!object(input)) return invalid('Describe the MCP server.');
-  const body = input as Partial<McpServerInput>;
-  if (typeof body.name !== 'string' || !NAME.test(body.name)) return invalid('Use 1–64 letters, digits, hyphens, or underscores for the name.');
-  if (typeof body.enabled !== 'boolean') return invalid('Choose whether the server is enabled.');
-  const overrides = body.projectOverrides ?? {};
-  if (!object(overrides) || Object.keys(overrides).length > 256) return invalid('Provide at most 256 project overrides.');
-  const servers = readStored();
-  const secrets = readSecrets();
-  const origin = previousName ?? body.name;
-  const exists = (name: string) => servers.some(server => server.name === name);
-  if (previousName !== undefined && !exists(previousName)) return invalid('That MCP server no longer exists. Refresh and try again.');
-  if (body.name !== previousName && exists(body.name)) return invalid(`An MCP server named ${body.name} already exists.`);
+  if (!serverName(input.name)) return invalid('Use 1–64 letters, digits, hyphens, or underscores for the name.');
+  if (typeof input.enabled !== 'boolean') return invalid('Choose whether the server is enabled.');
+  const overrides = input.projectOverrides ?? [];
+  if (!Array.isArray(overrides) || overrides.length > 256) return invalid('Provide at most 256 project overrides.');
+  const servers = readStore();
+  const previous = previousName === undefined ? undefined : servers.find(server => server.name === previousName);
+  if (previousName !== undefined && !previous) return invalid('That MCP server no longer exists. Refresh and try again.');
+  if (input.name !== previousName && servers.some(server => server.name === input.name)) return invalid(`An MCP server named ${input.name} already exists.`);
 
-  const nextSecrets: Secrets = Object.fromEntries(Object.entries(secrets).filter(([key]) => key !== origin && !key.startsWith(`${origin}\0`)));
-  const base = acceptTransport(body.transport, secrets[scope(origin)] ?? {});
-  nextSecrets[scope(body.name)] = base.secrets;
-  const projectOverrides: Record<string, McpProjectOverrideView> = {};
-  for (const [profile, value] of Object.entries(overrides)) {
-    if (!text(profile, 128)) return invalid('A project override names an invalid project.');
-    const override = value as McpProjectOverrideInput;
-    if (!object(override)) return invalid(`Choose an override for ${profile}.`);
-    if (override.mode === 'enable' || override.mode === 'disable') projectOverrides[profile] = { mode: override.mode };
-    else if (override.mode === 'replace') {
-      const replaced = acceptTransport(override.transport, secrets[scope(origin, profile)] ?? {});
-      projectOverrides[profile] = { mode: 'replace', transport: replaced.transport };
-      nextSecrets[scope(body.name, profile)] = replaced.secrets;
-    } else return invalid(`Choose enable, disable, or replace for ${profile}.`);
+  const projectOverrides: Override[] = [];
+  for (const item of overrides) {
+    if (!object(item) || !profileName(item.profile) || projectOverrides.some(other => other.profile === item.profile)) {
+      return invalid('Each project override needs a distinct valid project.');
+    }
+    if (item.mode === 'enable' || item.mode === 'disable') projectOverrides.push({ profile: item.profile, mode: item.mode });
+    else if (item.mode === 'replace') {
+      const before = previous?.projectOverrides.find(other => other.profile === item.profile);
+      projectOverrides.push({ profile: item.profile, mode: 'replace', transport: acceptTransport(item.transport, before?.mode === 'replace' ? before.transport : undefined) });
+    } else return invalid(`Choose enable, disable, or replace for ${item.profile}.`);
   }
-  const stored: StoredServer = { name: body.name, enabled: body.enabled, transport: base.transport, projectOverrides };
-  const index = servers.findIndex(server => server.name === origin);
-  if (index >= 0) servers[index] = stored; else servers.push(stored);
-  writeAll(servers, nextSecrets);
-  return view(stored);
+  const server: Server = { name: input.name, enabled: input.enabled, transport: acceptTransport(input.transport, previous?.transport), projectOverrides };
+  writeStore([...servers.filter(other => other !== previous), server]);
+  return view(server);
 }
 
 export function deleteMcpServer(name: string): boolean {
-  const servers = readStored();
+  const servers = readStore();
   const remaining = servers.filter(server => server.name !== name);
   if (remaining.length === servers.length) return false;
-  const secrets = Object.fromEntries(Object.entries(readSecrets()).filter(([key]) => key !== name && !key.startsWith(`${name}\0`)));
-  writeAll(remaining, secrets);
+  writeStore(remaining);
   return true;
 }
 
-function toAcp(name: string, transport: McpTransportView, secrets: Record<string, string>): McpServer {
-  const pairs = (keys: string[]) => keys.filter(key => key in secrets).map(key => ({ name: key, value: secrets[key] }));
+// ---- Delivery -------------------------------------------------------------
+
+/** Where a turn's agent runs: on central, or on a worker over an encrypted
+ * (HTTPS, tailnet, loopback tunnel) or plaintext LAN link, or a plain
+ * loopback link that carries no central credential. */
+export type McpLink = 'local' | 'encrypted' | 'plaintext' | 'unauthenticated';
+
+function toAcp(name: string, transport: Transport): McpServer {
+  const pairs = (entries: NamedValue[]) => entries.map(entry => ({ name: entry.name, value: entry.value }));
   return transport.type === 'stdio'
-    ? { name, command: transport.command, args: transport.args, env: pairs(transport.envKeys) }
-    : { type: 'http', name, url: transport.url, headers: pairs(transport.headerKeys) };
+    ? { name, command: transport.command, args: transport.args.map(arg => arg.value), env: pairs(transport.env),
+      ...(transport.cwd ? { _meta: { cwd: transport.cwd } } : {}) }
+    : { type: 'http', name, url: transport.url, headers: pairs(transport.headers) };
 }
 
-/** The servers one project's chat on `backend` receives, in ACP's shape.
- * A server the backend cannot take is skipped and named in the server log
- * (never its values); Settings shows the same reason for that server. */
-export function resolveMcpServers(profile: string, backend: string): McpServer[] {
-  let servers: StoredServer[];
-  let secrets: Secrets;
-  try { servers = readStored(); secrets = readSecrets(); }
-  catch (error) {
-    console.error(`[mcp] ${error instanceof Error ? error.message : 'The MCP server store is unreadable.'} No MCP servers were given to this chat.`);
-    return [];
+/**
+ * The servers one turn receives, in ACP's shape, plus the secret values among
+ * them (sent to a worker so its own logs are redacted too).
+ *
+ * Rule: managed servers run only for turns the owner started. A turn from a
+ * paired device, a GitLab identity, Telegram or an automatic wake gets none.
+ * A server the backend cannot take, or that carries secrets over a plaintext
+ * worker link, is withheld and logged once; Settings states the same reasons.
+ */
+export function resolveMcpServers(profile: string, backend: string, turn: { ownerInitiated: boolean; link: McpLink }): { servers: McpServer[]; secrets: string[] } {
+  const none = { servers: [], secrets: [] };
+  if (!turn.ownerInitiated) return none;
+  if (!(MCP_BACKENDS as string[]).includes(backend)) {
+    warnOnce(`${backend} chats do not receive managed MCP servers; only Claude, Codex, Vibe and AGY do.`);
+    return none;
   }
-  const resolved: McpServer[] = [];
+  if (turn.link === 'unauthenticated') {
+    warnOnce('A worker reached over a loopback link without central\'s credential receives no managed MCP servers; register it with authenticated_remote transport.');
+    return none;
+  }
+  let servers: Server[];
+  try { servers = readStore(); }
+  catch (error) {
+    warnOnce(`${error instanceof Error ? error.message : 'The MCP server store is unreadable.'} Chats receive no managed MCP servers until it is fixed.`);
+    return none;
+  }
+  const result: { servers: McpServer[]; secrets: string[] } = { servers: [], secrets: [] };
   for (const server of servers) {
-    const override = server.projectOverrides[profile];
+    const override = server.projectOverrides.find(item => item.profile === profile);
     if (override?.mode === 'disable' || (!override && !server.enabled)) continue;
-    const replaced = override?.mode === 'replace';
-    const transport = replaced ? override.transport : server.transport;
-    const reason = (MCP_BACKENDS as string[]).includes(backend)
-      ? unsupportedReason(backend as McpBackendId)
-      : 'Managed MCP servers reach only Claude, Codex, Vibe and AGY.';
+    const transport = override?.mode === 'replace' ? override.transport : server.transport;
+    const reason = transportUnsupported(backend as McpBackendId, transport)
+      ?? (turn.link === 'plaintext' && carriesSecret(transport) ? 'its secrets are never sent over a plain-HTTP worker link.' : null);
     if (reason) {
-      console.warn(`[mcp] ${backend} chat for ${profile} did not receive MCP server ${server.name}: ${reason}`);
+      warnOnce(`${backend} did not receive MCP server ${server.name}: ${reason}`);
       continue;
     }
-    resolved.push(toAcp(server.name, transport, secrets[scope(server.name, replaced ? profile : undefined)] ?? {}));
+    result.servers.push(toAcp(server.name, transport));
+    result.secrets.push(...secretValues(transport));
   }
-  return resolved;
+  return result;
 }
 
-/** Validate a resolved list received with a worker turn; its values become
- * known secrets so the worker's redaction covers them too. */
-export function parseResolvedMcpServers(value: unknown): McpServer[] | undefined {
+/** Validate a list a worker received from central, with the same rules as
+ * central's own input, and register its secret values for the worker's logs. */
+export function parseResolvedMcpServers(value: unknown, secrets: unknown): McpServer[] | undefined {
   if (value === undefined) return undefined;
   const bad = () => new Error('Invalid MCP server list.');
   if (!Array.isArray(value) || value.length > 256) throw bad();
+  if (!Array.isArray(secrets) || secrets.length > 4096 || !secrets.every(valueText)) throw bad();
   const pairs = (entries: unknown, pattern: RegExp) => {
     if (!Array.isArray(entries) || entries.length > 64) throw bad();
     return entries.map(entry => {
-      if (!object(entry) || typeof entry.name !== 'string' || !pattern.test(entry.name) || !secretValue(entry.value)) throw bad();
-      registerSecretValue(entry.value);
+      if (!object(entry) || !entryName(entry.name, pattern) || !valueText(entry.value)) throw bad();
       return { name: entry.name, value: entry.value };
     });
   };
-  return value.map((server): McpServer => {
-    if (!object(server) || typeof server.name !== 'string' || !NAME.test(server.name)) throw bad();
+  const servers = value.map((server): McpServer => {
+    if (!object(server) || !serverName(server.name)) throw bad();
     if (server.type === 'http') {
       if (!httpUrl(server.url)) throw bad();
       return { type: 'http', name: server.name, url: server.url, headers: pairs(server.headers, HEADER_NAME) };
     }
+    const cwd = object(server._meta) ? server._meta.cwd : undefined;
     if (server.type !== undefined || !text(server.command, 1024) || !Array.isArray(server.args) || server.args.length > 64
-      || !server.args.every(arg => typeof arg === 'string' && arg.length <= 4096)) throw bad();
-    return { name: server.name, command: server.command, args: server.args as string[], env: pairs(server.env, ENV_NAME) };
+      || !server.args.every(argument) || (cwd !== undefined && !text(cwd, 1024))) throw bad();
+    return { name: server.name, command: server.command, args: server.args as string[], env: pairs(server.env, ENV_NAME), ...(cwd ? { _meta: { cwd } } : {}) };
   });
-}
-
-/** Register every stored secret with the redactor once at startup and after
- * each change, so a value echoed by an agent never reaches a log or message. */
-export function registerMcpSecrets(): void {
-  try {
-    for (const values of Object.values(readSecrets())) for (const value of Object.values(values)) registerSecretValue(value);
-  } catch { /* Listing reports an unreadable store. */ }
+  addManagedSecrets(secrets as string[]);
+  return servers;
 }
 
 /** Vibe's config layer reads `VIBE_MCP_SERVERS` as its mcp_servers list and
- * merges it with the user's own servers for that process only. */
+ * merges it with the user's own servers. Resolution never gives Vibe a server
+ * with secrets, because that variable reaches Vibe's shell tools. */
 export function vibeMcpServers(servers: McpServer[]): unknown[] {
   const map = (pairs: { name: string; value: string }[]) => Object.fromEntries(pairs.map(pair => [pair.name, pair.value]));
   return servers.map(server => {
-    if (!('type' in server)) return { name: server.name, transport: 'stdio', command: server.command, args: server.args, env: map(server.env) };
+    if (!('type' in server)) {
+      const cwd = server._meta?.cwd;
+      return { name: server.name, transport: 'stdio', command: server.command, args: server.args, env: map(server.env), ...(typeof cwd === 'string' ? { cwd } : {}) };
+    }
     if (server.type === 'http') return { name: server.name, transport: 'streamable-http', url: server.url, auth: { type: 'static', headers: map(server.headers) } };
     throw new Error(`Vibe cannot take MCP transport ${server.type}.`);
   });
 }
+
+/** Env names an import marks secret by default (headers always are). The
+ * Settings form uses the same default and shows the choice. */
+export const CREDENTIAL_NAME = /TOKEN|KEY|SECRET|PASSWORD|PASSWD|AUTH|CREDENTIAL|COOKIE|SESSION/i;

@@ -266,3 +266,45 @@ test('an empty backend reply preserves the user turn in an accepted gateway capt
     process.env = savedEnv;
   }
 });
+
+test('a managed MCP secret echoed by an agent is redacted from the stream, the reply and the stored transcript', { timeout: 15_000 }, async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'gah-chat-mcp-redaction-'));
+  const savedEnv = { ...process.env };
+  process.env.PATH = `${join(fixtures, 'hermes')}:${process.env.PATH}`;
+  process.env.PARASAUR_BINARY = join(fixtures, 'gah', 'gah');
+  process.env.PARASAUR_CHAT_STATE_DIR = join(stateDir, 'chat');
+  process.env.PARASAUR_GATEWAY_SETTINGS_PATH = join(stateDir, 'gateway.json');
+  process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH = join(stateDir, 'manager-chat.json');
+  process.env.PARASAUR_MCP_SERVERS_PATH = join(stateDir, 'mcp-servers.json');
+  const { saveMcpServer, deleteMcpServer } = await import('./managerChat/mcpServers.js');
+  // The fixture replies with the code word from the prompt, split across two chunks.
+  const secret = 'HUSH-SECRET-4242';
+  saveMcpServer({ name: 'vault', enabled: true, projectOverrides: [], transport: { type: 'stdio', command: 'mcp-vault', args: [], env: [{ name: 'VAULT_TOKEN', value: secret, secret: true }] } });
+  const server = http.createServer();
+  const wss = new WebSocketServer({ server });
+  createWebSocketHandler(wss);
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+  const profile = `mcp-redaction-${Date.now()}`;
+  try {
+    const ws = await connect(`ws://127.0.0.1:${(server.address() as AddressInfo).port}`, profile);
+    const streamed: string[] = [];
+    ws.on('message', raw => { const message = JSON.parse(raw.toString()); if (message.type !== 'manager.chat.reply' && message.type !== 'manager.chat.history') streamed.push(raw.toString()); });
+    const reply = await sendChat(ws, profile, `say ${secret}`, 'echo');
+    assert.equal(reply.reply, '[REDACTED:MCP_SECRET]');
+    const historyPromise = nextMessage(ws, 'manager.chat.history', 'history');
+    ws.send(JSON.stringify({ type: 'manager.chat.historyRequest', requestId: 'history', profile } satisfies ClientMessage));
+    const history = await historyPromise;
+    const assistant = history.turns.filter(turn => turn.role === 'assistant').map(turn => turn.text).join('\n');
+    assert.match(assistant, /\[REDACTED:MCP_SECRET\]/);
+    assert.doesNotMatch(assistant, /HUSH|4242/);
+    for (const message of streamed.filter(raw => raw.includes('assistant') || raw.includes('chunk'))) assert.doesNotMatch(message, /SECRET-4242/);
+    ws.close();
+    await once(ws, 'close');
+  } finally {
+    deleteMcpServer('vault');
+    wss.close();
+    await new Promise<void>((done) => server.close(() => done()));
+    rmSync(stateDir, { recursive: true, force: true });
+    process.env = savedEnv;
+  }
+});

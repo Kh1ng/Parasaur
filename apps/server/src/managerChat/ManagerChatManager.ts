@@ -66,6 +66,7 @@ import { resolveChatProject } from '../projectCatalog.js';
 import { createWorkspace, getSession, sessionBranchName, storeSession } from './chatSessions.js';
 import type { ManagerAdapter } from './registry.js';
 import { resolveMcpServers } from './mcpServers.js';
+import { redactManagedSecrets, redactPermission, redactTurnStreams } from './redactText.js';
 import { chatTitleInput, helperFallback, recordHelperUsage, runHelperTask, type HelperTaskResult } from './helperTasks.js';
 
 // Serializes turns per profile -- without this, two concurrent messages for
@@ -130,6 +131,9 @@ let permissionPublisher: PermissionPublish | undefined;
 export interface ManagerChatTurnHooks {
   onPermission?: PermissionPublish;
   wakeRetry?: boolean;
+  /** The owner (not a paired device, GitLab identity, Telegram or a wake)
+   * sent this turn. Only such turns start managed MCP servers. */
+  ownerInitiated?: boolean;
 }
 
 /** Durable live state changed; clients refetch the authoritative fold. */
@@ -689,6 +693,8 @@ export interface RunTurnContext {
   reasoningEffort?: string | null;
   route?: ChatRoute;
   sessionId?: string;
+  /** See ManagerChatTurnHooks.ownerInitiated; absent means no MCP servers. */
+  ownerInitiated?: boolean;
 }
 
 export async function runTurn(
@@ -787,17 +793,27 @@ export async function runTurn(
             });
           }
         }
+        const mcp = resolveMcpServers(profile, backendId, {
+          ownerInitiated: context.ownerInitiated === true,
+          link: !context.route?.remote ? 'local'
+            : !context.route.remote.linkIdentifies ? 'unauthenticated'
+            : context.route.remote.linkKind === 'lan' ? 'plaintext' : 'encrypted'
+        });
+        // Agent output is scrubbed of managed MCP secrets here, before it is
+        // streamed, journaled or stored, whether the agent ran locally or on a worker.
+        const redacted = redactTurnStreams({ onChunk, onToolResult, onToolCall });
         const r = await adapter.runTurn({ key: context.key, profile }, {
           prompt: attemptPrompt,
           history,
-          onChunk,
-          onToolResult,
+          ...redacted.streams,
           cwd: context.cwd,
           model,
           reasoningEffort,
-          mcpServers: resolveMcpServers(profile, backendId),
-          onToolCall,
-          requestPermission: (request) => new Promise<string>((resolve, reject) => {
+          // Always a list: a turn without servers must not reuse a session that has them.
+          mcpServers: mcp.servers,
+          mcpSecrets: mcp.secrets,
+          requestPermission: (unredacted) => new Promise<string>((resolve, reject) => {
+            const request = redactPermission(unredacted);
             // One live permission at a time per turn: the backend blocks
             // until the human answers, the turn is cancelled, or the
             // timeout cancels fail-closed.
@@ -869,8 +885,11 @@ export async function runTurn(
               }
             });
           })
+        }).catch((error: unknown) => {
+          if (error instanceof Error) error.message = redactManagedSecrets(error.message);
+          throw error;
         });
-        return r;
+        return redacted.finish(r);
       };
       const nodeId = context.route?.nodeId ?? localChatNodeId();
       try {
@@ -1357,7 +1376,7 @@ export function sendManagerChatMessage(
           detectPreview(text);
         },
         active,
-        { key, sessionId, backend: sessionContext.backend, backendInstance: sessionContext.backendInstance, cwd: sessionContext.cwd, worktree: sessionContext.worktree, model: sessionContext.model, reasoningEffort: sessionContext.reasoningEffort, route: sessionContext.route },
+        { key, sessionId, backend: sessionContext.backend, backendInstance: sessionContext.backendInstance, cwd: sessionContext.cwd, worktree: sessionContext.worktree, model: sessionContext.model, reasoningEffort: sessionContext.reasoningEffort, route: sessionContext.route, ownerInitiated: hooks.ownerInitiated === true },
         onToolCall
       );
       // A cancel is a barrier for the queue: once we've sent session/cancel

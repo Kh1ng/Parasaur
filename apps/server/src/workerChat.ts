@@ -137,8 +137,13 @@ export function createWorkerChatRouter(deps: {
         return void res.status(400).json({ error: 'Invalid worker turn.' });
       }
       let mcpServers: ReturnType<typeof parseResolvedMcpServers>;
-      try { mcpServers = parseResolvedMcpServers(body.action === 'run' ? body.mcpServers : undefined); }
+      try { mcpServers = parseResolvedMcpServers(body.action === 'run' ? body.mcpServers : undefined, body.mcpSecrets ?? []); }
       catch { return void res.status(400).json({ error: 'Invalid worker turn.' }); }
+      // A managed server is a command this worker will run. Accept one only
+      // with central's credential, never through the local-caller exemption.
+      if (mcpServers?.length && !(res.locals.authPrincipal?.kind === 'owner' && req.headers.authorization?.startsWith('Bearer '))) {
+        return void res.status(403).json({ error: 'Managed MCP servers are accepted only from central over an authenticated link.' });
+      }
       if (['cancel', 'steer', 'permission'].includes(body.action)) {
         const execution = active.get(body.requestId);
         if (!execution || execution.key !== key) return void res.status(409).json({ error: 'No matching worker turn is active.' });
@@ -298,6 +303,7 @@ export function createWorkerChatRouter(deps: {
         void adapter.cancelTurn(key).catch(() => undefined);
       };
       res.once('close', disconnect);
+      if (mcpServers?.length) emit({ type: 'mcp', count: mcpServers.length });
       try {
         const run = Promise.resolve().then(() => adapter.runTurn({ key, profile: body.profile }, {
           prompt: body.prompt, history: body.history, cwd, model: settings.model, reasoningEffort: settings.reasoningEffort, mcpServers,

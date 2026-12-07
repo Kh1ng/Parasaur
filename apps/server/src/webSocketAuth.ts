@@ -32,6 +32,12 @@ export function webSocketAccessValid(ws: WebSocket): boolean {
   return false;
 }
 
+/** The owner: a coordinator-token or trusted local client, never a paired
+ * device, GitLab identity or trusted-LAN compatibility browser. */
+export function webSocketIsOwner(ws: WebSocket): boolean {
+  return webSocketAccessValid(ws) && !deviceClients.has(ws) && !gitLabClients.has(ws) && !compatibilityClients.has(ws);
+}
+
 /** Compatibility browsers may manage local chat, but cannot invoke the fleet coordinator. */
 export function requiresFleetAuthentication(ws: WebSocket, messageType: string): boolean {
   return compatibilityClients.has(ws) && messageType.startsWith('session.');

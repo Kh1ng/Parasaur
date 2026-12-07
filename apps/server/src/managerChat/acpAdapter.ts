@@ -24,6 +24,7 @@ import type { ChatTranscriptTurn, ChatUsage } from '@git-agent-harness/contracts
 import type { PermissionAsk } from './permissionPolicy.js';
 import { agentChildEnv } from './childEnv.js';
 import { terminateProcessTree } from '../gahCli.js';
+import { createSecretStreamRedactor, redactManagedSecrets } from './redactText.js';
 
 export interface ManagerCommandInfo {
   name: string;
@@ -327,8 +328,8 @@ function appendStderrTail(current: Buffer, chunk: Buffer | string): Buffer {
 }
 
 function childDiagnostics(state: ProfileConnection): string {
-  const stderr = state.stderrTail
-    .toString('utf8')
+  // An MCP server that fails to start can print its own credential.
+  const stderr = redactManagedSecrets(state.stderrTail.toString('utf8'))
     .replace(/\s+/g, ' ')
     .trim()
     .slice(-ACP_STDERR_RENDER_CHARS);
@@ -582,10 +583,12 @@ export function createAcpBackend(
       ready: Promise.resolve(),
       activePrompt: null
     };
+    const stderrLog = createSecretStreamRedactor();
     child.stderr.on('data', (chunk: Buffer | string) => {
       state.stderrTail = appendStderrTail(state.stderrTail, chunk);
-      process.stderr.write(chunk);
+      process.stderr.write(stderrLog.push(chunk.toString()));
     });
+    child.stderr.on('end', () => process.stderr.write(stderrLog.flush()));
     // A command that cannot be started (not installed, not executable) is
     // reported as an 'error' event with no 'exit'. Without a listener Node
     // rethrows it and takes the whole server down, so turn it into a failed
@@ -631,6 +634,13 @@ export function createAcpBackend(
     const stopStartup = () => { child.kill(); };
     signal.addEventListener('abort', stopStartup, { once: true });
     try { await state.ready; signal.throwIfAborted(); }
+    catch (error) {
+      // A connection whose session never started is never reused: the next
+      // turn starts again rather than falling back to an older session.
+      if (connections.get(gahProfile) === state) connections.delete(gahProfile);
+      if (child.pid) void terminateProcessTree(child.pid, child);
+      throw error;
+    }
     finally { signal.removeEventListener('abort', stopStartup); }
     return state;
   }
@@ -678,14 +688,16 @@ export function createAcpBackend(
     }
   ): Promise<{ reply: string; model: string | null; usage: ChatUsage | null }> {
     const { key: gahProfile } = conversation;
-    const state = await connect(conversation, input.cwd, input.mcpServers);
-    // ACP fixes MCP servers at session/new. A changed list (or a connection a
-    // model listing opened without one) starts a fresh session; the history
-    // replay below restores the conversation into it.
+    let state = await connect(conversation, input.cwd, input.mcpServers);
+    // ACP fixes MCP servers at session/new, and an old session's stdio servers
+    // keep their credentials for as long as its agent runs. A changed list (or
+    // a connection a model listing opened without one) therefore retires the
+    // whole agent process tree and connects again with the new list, which is
+    // recorded only by a connection whose session started. The history replay
+    // below restores the conversation.
     if (input.mcpServers && JSON.stringify(input.mcpServers) !== JSON.stringify(state.mcpServers)) {
-      state.mcpServers = input.mcpServers;
-      await startSession(state, true);
-      state.knownHistory = [];
+      await releaseConversation(gahProfile);
+      state = await connect(conversation, input.cwd, input.mcpServers);
     }
     if (input.model && input.model !== state.currentModelId && state.models.some((m) => m.id === input.model)) {
       await selectModel(state, input.model);
@@ -891,6 +903,15 @@ export function createAcpBackend(
     if (connections.get(key) === state) connections.delete(key);
   }
 
+  /** Retire idle agents that hold managed MCP servers, e.g. after the owner
+   * changes or removes one; their next turn reconnects with the new list. */
+  function releaseIdleMcpSessions(): void {
+    for (const [key, state] of connections) {
+      if (state.mcpServers.length === 0 || state.activePrompt) continue;
+      void releaseConversation(key).catch((error) => console.error(`[mcp] ${label} could not retire an idle agent: ${error instanceof Error ? error.message : String(error)}`));
+    }
+  }
+
   function dispose(): void {
     for (const pending of starting.values()) pending.controller.abort(new Error('Agent startup cancelled.'));
     starting.clear();
@@ -904,5 +925,5 @@ export function createAcpBackend(
     connections.clear();
   }
 
-  return { runTurn, listCommands, listModels, setModel, setReasoningEffort, steerTurn, cancelTurn, releaseConversation, dispose, invalidateModels };
+  return { runTurn, listCommands, listModels, setModel, setReasoningEffort, steerTurn, cancelTurn, releaseConversation, releaseIdleMcpSessions, dispose, invalidateModels };
 }
