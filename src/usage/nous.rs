@@ -14,7 +14,7 @@ pub fn refresh() -> Result<QuotaObservationRecord> {
             .filter(|key| !key.is_empty()),
         native_access_token,
         fetch_account,
-        OffsetDateTime::now_utc(),
+        crate::clock::now_utc(),
     )
 }
 
@@ -23,7 +23,7 @@ pub(crate) fn refresh_key(key: &str) -> Result<QuotaObservationRecord> {
     if key.is_empty() || key.len() > 8192 || key.chars().any(char::is_control) {
         bail!("invalid Nous credential");
     }
-    parse_named(&fetch_account(key)?, OffsetDateTime::now_utc())
+    parse_named(&fetch_account(key)?, crate::clock::now_utc())
 }
 
 fn parse_named(input: &[u8], now: OffsetDateTime) -> Result<QuotaObservationRecord> {
@@ -149,7 +149,7 @@ fn native_token_from_command(mut command: Command, timeout: std::time::Duration)
     if !output.status.success() || output.stdout.len() > 16384 {
         bail!("auth_required: Hermes Nous renewal failed; check native sign-in");
     }
-    native_token_from_output(&output.stdout, OffsetDateTime::now_utc())
+    native_token_from_output(&output.stdout, crate::clock::now_utc())
 }
 
 fn native_token_from_output(output: &[u8], now: OffsetDateTime) -> Result<String> {

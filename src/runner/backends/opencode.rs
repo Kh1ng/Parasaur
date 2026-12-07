@@ -57,6 +57,7 @@ pub(crate) fn run_with_executable(
 ) -> Result<RunResult> {
     let log_path = session_dir.join("backend-output.log");
     write_redacted_task(session_dir, task)?;
+    // Host time matches filesystem mtimes used to identify files created by this invocation.
     let started_at = std::time::SystemTime::now();
     // OpenCode emits provider-side failures (including the observed Hy3
     // rate-limit response) to this internal log, not reliably to stdout or

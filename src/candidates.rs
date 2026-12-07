@@ -73,6 +73,7 @@ fn load_scout(path: Option<&str>) -> Result<Option<ScoutArtifact>> {
 
 fn unique_dir(root: &Path) -> Result<PathBuf> {
     for attempt in 0..1000u32 {
+        // Host time keeps independent run-directory names unique when a test clock is frozen.
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let candidate = root.join(format!("{}-{}", stamp, attempt));
         if fs::create_dir(&candidate).is_ok() {

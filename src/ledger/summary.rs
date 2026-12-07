@@ -42,7 +42,9 @@ use crate::config;
 use anyhow::Result;
 use serde::Serialize;
 use std::collections::BTreeMap;
-use time::{Duration, OffsetDateTime};
+use time::Duration;
+#[cfg(test)]
+use time::OffsetDateTime;
 
 /// TICKET-071: stable machine-readable aggregate ledger data. Shared by
 /// both the human-readable and `--json` output paths so they can never
@@ -1250,7 +1252,7 @@ pub fn usage_summary_for_backend(
     session_id: Option<&str>,
 ) -> Result<BackendUsageSummary> {
     let entries = read_entries(cfg)?;
-    let cutoff = (OffsetDateTime::now_utc() - time::Duration::days(7))
+    let cutoff = (crate::clock::now_utc() - time::Duration::days(7))
         .format(&Rfc3339)
         .unwrap_or_default();
     let mut out = BackendUsageSummary::default();

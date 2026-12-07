@@ -88,6 +88,7 @@ fn handle_connection(stream: std::net::TcpStream) -> Result<()> {
                             // Handle ping
                             let response = json!({
                                 "type": "server.ping",
+                                // This timestamp is returned to clients as the server's wall-clock time.
                                 "timestamp": chrono::Utc::now().timestamp_millis()
                             });
                             websocket.send(tungstenite::Message::Text(response.to_string()))?;

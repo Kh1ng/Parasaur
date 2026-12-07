@@ -29,6 +29,7 @@ pub(crate) fn run_with_executable(
 ) -> Result<RunResult> {
     let log_path = session_dir.join("backend-output.log");
     write_redacted_task(session_dir, task)?;
+    // Host time matches filesystem mtimes used to identify files created by this invocation.
     let started_at = std::time::SystemTime::now();
     // Vibe can retain old session directories for the same worktree. Capture
     // them before launch so a reused or concurrently-updated metadata file is

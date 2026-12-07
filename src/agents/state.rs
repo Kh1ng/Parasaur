@@ -66,13 +66,13 @@ impl UpdateRecord {
             after: None,
             status: Status::Running,
             pid: std::process::id(),
-            started_at: chrono::Utc::now().to_rfc3339(),
+            started_at: crate::clock::now_chrono().to_rfc3339(),
             finished_at: None,
             error: None,
         }
     }
     pub(super) fn finish(&mut self, result: &Result<String>) {
-        self.finished_at = Some(chrono::Utc::now().to_rfc3339());
+        self.finished_at = Some(crate::clock::now_chrono().to_rfc3339());
         match result {
             Ok(version) => {
                 self.status = Status::Success;

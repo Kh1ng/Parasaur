@@ -78,10 +78,12 @@ impl ReviewUsageCapture {
                 }
             }
             Some(BackendKind::Vibe) => Self::Vibe {
+                // Host time matches filesystem mtimes used to identify files created by this invocation.
                 started_at: SystemTime::now(),
                 sessions_before: vibe::snapshot_vibe_session_metadata_paths(env_vars),
             },
             Some(BackendKind::Opencode) => Self::OpenCode {
+                // Host time matches filesystem mtimes used to identify files created by this invocation.
                 started_at: SystemTime::now(),
             },
             Some(BackendKind::Openhands) | Some(BackendKind::Hermes) | None => Self::None,

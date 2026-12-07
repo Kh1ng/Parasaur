@@ -92,12 +92,12 @@ fn token_from_file(directory: &Path, now: OffsetDateTime) -> Result<String> {
 }
 
 pub fn refresh() -> Result<Vec<QuotaObservationRecord>> {
-    let token = native_access_token(OffsetDateTime::now_utc())?;
+    let token = native_access_token(crate::clock::now_utc())?;
     refresh_token(&token)
 }
 
 pub(crate) fn refresh_directory(directory: &Path) -> Result<Vec<QuotaObservationRecord>> {
-    let token = token_from_directory(Some(directory), OffsetDateTime::now_utc())?;
+    let token = token_from_directory(Some(directory), crate::clock::now_utc())?;
     refresh_token(&token)
 }
 
@@ -131,7 +131,7 @@ pub(crate) fn refresh_token(token: &str) -> Result<Vec<QuotaObservationRecord>> 
         }
         bail!("Claude OAuth usage request failed (check native login access)");
     }
-    parse(&output.stdout, OffsetDateTime::now_utc())
+    parse(&output.stdout, crate::clock::now_utc())
 }
 
 /// The usage endpoint answers a token without `user:profile` scope with a
