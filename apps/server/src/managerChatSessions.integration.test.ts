@@ -14,6 +14,7 @@ import { createWebSocketHandler } from './wsServer.js';
 import { previewProxy } from './managerChat/previewProxy.js';
 import { createServer } from './server.js';
 import { delayPermissionWrite } from './permissionWriteHold.js';
+import { getSession } from './managerChat/chatSessions.js';
 
 const fixtures = resolve(dirname(fileURLToPath(import.meta.url)), '../tests/fixtures');
 
@@ -169,6 +170,16 @@ test('a chat session runs its turn inside its worktree and archives safely', { t
       type: 'manager.chat.historyRequest', requestId: 'history', profile, sessionId: session.id
     } satisfies ClientMessage);
     assert.ok(history.turns.some((turn) => turn.text === session.worktreePath), 'history from the session log');
+
+    // Quoted diff context reaches the agent but never the fallback title.
+    const quoted = await request(ws, 'manager.chat.sessionCreated', 'create-quoted', {
+      type: 'manager.chat.sessionCreate', requestId: 'create-quoted', profile
+    } satisfies ClientMessage);
+    await request(ws, 'manager.chat.reply', 'turn-quoted', {
+      type: 'manager.chat.send', requestId: 'turn-quoted', profile, message: 'report cwd', quotedContext: 'QUOTED_FILE_CONTENT', sessionId: quoted.session.id
+    } satisfies ClientMessage);
+    assert.equal(getSession(profile, quoted.session.id, { stateDir: join(stateDir, 'chat') })?.title, 'report cwd');
+    assert.match(readFileSync(join(stateDir, 'chat', `project-${profile}`, `session-${quoted.session.id}`, 'session.jsonl'), 'utf8'), /report cwd\\n\\nQUOTED_FILE_CONTENT/);
 
     // Uncommitted work is preserved as a patch on archive; branch survives.
     writeFileSync(join(session.worktreePath!, 'uncommitted.txt'), 'in flight\n');

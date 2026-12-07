@@ -1,6 +1,6 @@
 import { Component, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ChevronDown, ChevronRight, Columns, Eye, EyeOff, FileDiff, MessageSquarePlus, Rows, X } from 'lucide-react';
-import { diffFileStats, parseUnifiedDiff, type DiffFile, type DiffLine } from '../lib/diff.js';
+import { diffFileStats, parseUnifiedDiff, type DiffFile, type DiffHunk, type DiffLine } from '../lib/diff.js';
 import { formatLineRange, type DiffLineSelection } from '../lib/diffComments.js';
 
 export interface DiffViewProps {
@@ -13,8 +13,7 @@ export interface DiffViewProps {
   onSelectLines?: (selection: DiffLineSelection | null) => void;
   /** Files with more content lines than this start collapsed. Default 400. */
   collapseThreshold?: number;
-  /** Cap on total rendered rows across all files; more files load on
-   * demand. Default 2000. */
+  /** Fixed cap on rendered content rows; longer diffs are paged. Default 2000. */
   maxRenderedRows?: number;
   /** Server-side `git diff -w` state; the toggle refetches via
    * onToggleWhitespace. When no handler is given the toggle is hidden. */
@@ -41,54 +40,59 @@ interface RowEntry {
   line: DiffLine;
 }
 
-interface SplitRow {
-  left: DiffLine | null;
-  right: DiffLine | null;
+/** One content row; a following "\\ No newline" marker rides along as
+ * decoration, so it never takes a row slot of its own. */
+interface Row {
+  line: DiffLine;
+  hunk: DiffHunk;
+  metas: DiffLine[];
 }
 
-/** Pairs removed/added lines into aligned rows for the split layout. */
-function toSplitRows(lines: DiffLine[]): SplitRow[] {
-  const rows: SplitRow[] = [];
-  let i = 0;
-  while (i < lines.length) {
-    const line = lines[i];
-    if (line.type === 'del') {
-      let delEnd = i;
-      while (delEnd < lines.length && lines[delEnd].type === 'del') delEnd += 1;
-      let addEnd = delEnd;
-      while (addEnd < lines.length && lines[addEnd].type === 'add') addEnd += 1;
-      const dels = lines.slice(i, delEnd);
-      const adds = lines.slice(delEnd, addEnd);
-      for (let m = 0; m < Math.max(dels.length, adds.length); m += 1) rows.push({ left: dels[m] ?? null, right: adds[m] ?? null });
-      i = addEnd;
-    } else if (line.type === 'add') {
-      rows.push({ left: null, right: line });
-      i += 1;
-    } else {
-      rows.push({ left: line, right: line });
-      i += 1;
+function fileRows(file: DiffFile): Row[] {
+  const rows: Row[] = [];
+  for (const hunk of file.hunks) {
+    for (const line of hunk.lines) {
+      if (line.type === 'meta') rows.at(-1)?.metas.push(line);
+      else rows.push({ line, hunk, metas: [] });
     }
   }
   return rows;
 }
 
-/** One selectable entry per rendered row button, in display order. */
-function fileEntries(file: DiffFile, layout: 'unified' | 'split'): RowEntry[] {
-  const entries: RowEntry[] = [];
-  for (const hunk of file.hunks) {
-    for (const line of hunk.lines) {
-      if (line.type === 'meta') continue;
-      // Unified: del rows select on the old side, everything else on new.
-      // Split: del/context rows own the left (old) button, add rows the
-      // right (new) button -- one button per row either way.
-      const splitSide = line.type === 'add' ? 'new' : 'old';
-      const side = layout === 'split' ? splitSide : line.type === 'del' ? 'old' : 'new';
-      const number = side === 'old' ? line.oldLine : line.newLine;
-      if (number === null) continue;
-      entries.push({ key: `${file.path}|${side}|${number}`, path: file.path, side, number, line });
+interface SplitRow {
+  left: Row | null;
+  right: Row | null;
+}
+
+/** Pairs removed/added rows into aligned rows for the split layout. */
+function toSplitRows(rows: Row[]): SplitRow[] {
+  const result: SplitRow[] = [];
+  let i = 0;
+  while (i < rows.length) {
+    if (rows[i].line.type === 'del') {
+      let delEnd = i;
+      while (delEnd < rows.length && rows[delEnd].line.type === 'del') delEnd += 1;
+      let addEnd = delEnd;
+      while (addEnd < rows.length && rows[addEnd].line.type === 'add') addEnd += 1;
+      for (let m = 0; m < Math.max(delEnd - i, addEnd - delEnd); m += 1) {
+        result.push({ left: i + m < delEnd ? rows[i + m] : null, right: delEnd + m < addEnd ? rows[delEnd + m] : null });
+      }
+      i = addEnd;
+    } else {
+      result.push(rows[i].line.type === 'add' ? { left: null, right: rows[i] } : { left: rows[i], right: rows[i] });
+      i += 1;
     }
   }
-  return entries;
+  return result;
+}
+
+/** The selectable entry for a row: unified selects removed rows on the old
+ * side and everything else on the new side; split gives removed and context
+ * rows the left (old) button and added rows the right (new) one. */
+function rowEntry(path: string, line: DiffLine, layout: 'unified' | 'split'): RowEntry {
+  const side = layout === 'split' ? (line.type === 'add' ? 'new' : 'old') : line.type === 'del' ? 'old' : 'new';
+  const number = (side === 'old' ? line.oldLine : line.newLine) ?? 0;
+  return { key: `${path}|${side}|${number}`, path, side, number, line };
 }
 
 function lineClass(line: DiffLine | null): string {
@@ -103,6 +107,19 @@ function markerClass(line: DiffLine | null): string {
   if (line.type === 'add') return 'text-good';
   if (line.type === 'del') return 'text-critical';
   return 'text-muted';
+}
+
+/** Marker and text of a row. A CR line ending is shown as a visible glyph on
+ * changed rows, so a line-ending-only change is not two identical lines. */
+function lineText(line: DiffLine): ReactNode {
+  const cr = line.text.endsWith('\r');
+  return (
+    <>
+      <span className={`mr-1 inline-block w-3 select-none ${markerClass(line)}`}>{marker(line)}</span>
+      <span className="text-primary">{cr ? line.text.slice(0, -1) : line.text}</span>
+      {cr && line.type !== 'context' && <span className="select-none text-muted" title="CRLF line ending">␍</span>}
+    </>
+  );
 }
 
 function marker(line: DiffLine | null): string {
@@ -151,27 +168,34 @@ function buildSelection(file: DiffFile, selection: Selection): DiffLineSelection
 interface FilePlan {
   file: DiffFile;
   collapsed: boolean;
-  /** Rows actually rendered for this file (may be less than its total). */
-  renderRows: number;
-  /** Not rendered at all because the row budget was exhausted. */
-  skipped: boolean;
+  /** Rows of this file on the current page. */
+  rows: Row[];
 }
 
-/** Derives collapse + row budget during render: a fixed DOM row limit across
- * all files, applied even to the first file, with per-file truncation. */
-function planFiles(files: DiffFile[], expanded: Set<string>, rowBudget: number, collapseThreshold: number): FilePlan[] {
-  let used = 0;
-  return files.map((file) => {
-    const stats = diffFileStats(file);
-    if (stats.total > collapseThreshold && !expanded.has(file.path)) {
-      return { file, collapsed: true, renderRows: 0, skipped: false };
-    }
-    const allowed = Math.max(0, rowBudget - used);
-    if (allowed <= 0 && stats.total > 0) return { file, collapsed: false, renderRows: 0, skipped: true };
-    const renderRows = Math.min(stats.total, allowed);
-    used += renderRows;
-    return { file, collapsed: false, renderRows, skipped: false };
+/** Pages content rows across all files with a fixed DOM limit. Collapsed
+ * and raw files take no rows; a file without rows sits on the page where
+ * its position in the row stream falls. */
+function planPage(files: DiffFile[], allRows: Row[][], expanded: Set<string>, page: number, pageRows: number, collapseThreshold: number) {
+  const positions: { file: DiffFile; collapsed: boolean; rows: Row[]; start: number }[] = [];
+  let total = 0;
+  files.forEach((file, index) => {
+    const collapsed = allRows[index].length > collapseThreshold && !expanded.has(file.path);
+    const rows = collapsed || file.raw !== null ? [] : allRows[index];
+    positions.push({ file, collapsed, rows, start: total });
+    total += rows.length;
   });
+  const pageCount = Math.max(1, Math.ceil(total / pageRows));
+  const current = Math.min(page, pageCount - 1);
+  const from = current * pageRows;
+  const to = from + pageRows;
+  const plans: FilePlan[] = [];
+  for (const { file, collapsed, rows, start } of positions) {
+    const visible = rows.length > 0
+      ? start < to && start + rows.length > from
+      : Math.min(Math.floor(start / pageRows), pageCount - 1) === current;
+    if (visible) plans.push({ file, collapsed, rows: rows.slice(Math.max(0, from - start), to - start) });
+  }
+  return { plans, total, page: current, pageCount, from };
 }
 
 /** Renders the raw patch if the viewer itself ever throws, so a diff is
@@ -220,7 +244,7 @@ export function DiffView({
 }: DiffViewProps) {
   const [layout, setLayout] = useState<'unified' | 'split'>('unified');
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
-  const [rowBudget, setRowBudget] = useState(maxRenderedRows);
+  const [page, setPage] = useState(0);
   const [selection, setSelection] = useState<Selection | null>(null);
   const [activeKey, setActiveKey] = useState<string | null>(null);
   const buttonRefs = useRef(new Map<string, HTMLButtonElement>());
@@ -231,22 +255,21 @@ export function DiffView({
   // stale selection so nothing from the previous target stays selectable.
   useEffect(() => {
     setExpanded(new Set());
-    setRowBudget(maxRenderedRows);
+    setPage(0);
     setSelection(null);
     setActiveKey(null);
-  }, [patch, hideWhitespace, maxRenderedRows]);
+  }, [patch, hideWhitespace]);
 
   const selectable = onSelectLines !== undefined;
 
+  const allRows = useMemo(() => files.map(fileRows), [files]);
   const plan = useMemo(
-    () => planFiles(files, expanded, rowBudget, collapseThreshold),
-    [files, expanded, rowBudget, collapseThreshold]
+    () => planPage(files, allRows, expanded, page, maxRenderedRows, collapseThreshold),
+    [files, allRows, expanded, page, maxRenderedRows, collapseThreshold]
   );
-  // Keyboard navigation only targets mounted buttons: rendered, non-collapsed
-  // files, capped at their rendered row count.
+  // Keyboard navigation targets exactly the mounted row buttons.
   const navEntries = useMemo(
-    () => plan.filter((entry) => !entry.collapsed && !entry.skipped)
-      .flatMap((entry) => fileEntries(entry.file, layout).slice(0, entry.renderRows)),
+    () => plan.plans.flatMap(({ file, rows }) => rows.map((row) => rowEntry(file.path, row.line, layout))),
     [plan, layout]
   );
 
@@ -307,74 +330,54 @@ export function DiffView({
     <span className="w-10 shrink-0 select-none px-1 text-right tabular-nums text-muted">{value ?? ''}</span>
   );
 
-  const renderUnifiedLine = (line: DiffLine, entry: RowEntry | undefined, lineIndex: number) => {
-    const selected = entry ? isSelected(entry) : false;
+  const metaRows = (metas: DiffLine[]) => metas.map((meta, index) => (
+    <div key={index} className="italic text-muted pl-[5.5rem]">{meta.text}</div>
+  ));
+
+  const renderUnifiedRow = (path: string, row: Row) => {
+    const { line } = row;
+    const entry = rowEntry(path, line, 'unified');
     return (
-      <div key={lineIndex} className={`grid grid-cols-[2.5rem_2.5rem_minmax(0,1fr)] ${lineClass(line)}`}>
-        {entry && selectable && entry.side === 'old' ? gutterButton(entry) : plainGutter(line.oldLine)}
-        {entry && selectable && entry.side === 'new' ? gutterButton(entry) : plainGutter(line.newLine)}
-        <span className={`whitespace-pre-wrap break-all px-2 ${selected ? 'bg-accent/20' : ''}`}>
-          <span className={`mr-1 inline-block w-3 select-none ${markerClass(line)}`}>{marker(line)}</span>
-          <span className={line.type === 'meta' ? 'italic text-muted' : 'text-primary'}>{line.text}</span>
-        </span>
+      <div key={entry.key}>
+        <div className={`grid grid-cols-[2.5rem_2.5rem_minmax(0,1fr)] ${lineClass(line)}`}>
+          {selectable && entry.side === 'old' ? gutterButton(entry) : plainGutter(line.oldLine)}
+          {selectable && entry.side === 'new' ? gutterButton(entry) : plainGutter(line.newLine)}
+          <span className={`whitespace-pre-wrap break-all px-2 ${isSelected(entry) ? 'bg-accent/20' : ''}`}>{lineText(line)}</span>
+        </div>
+        {metaRows(row.metas)}
       </div>
     );
   };
 
-  const renderSplitRow = (row: SplitRow, rowIndex: number, byLine: Map<DiffLine, RowEntry>) => {
-    const leftEntry = row.left ? byLine.get(row.left) : undefined;
-    const rightEntry = row.right && row.left !== row.right ? byLine.get(row.right) : undefined;
+  const renderSplitCell = (path: string, row: Row | null, side: 'old' | 'new') => {
+    // One button per row: removed and context rows on the left, added on the right.
+    const entry = row && (side === 'old') === (row.line.type !== 'add') ? rowEntry(path, row.line, 'split') : null;
     return (
-      <div key={rowIndex} className="grid grid-cols-2 divide-x divide-subtle">
-        <div className={`grid grid-cols-[2.5rem_minmax(0,1fr)] ${lineClass(row.left)}`}>
-          {selectable && leftEntry ? gutterButton(leftEntry) : plainGutter(row.left?.oldLine ?? null)}
-          <span className={`whitespace-pre-wrap break-all px-2 ${leftEntry && isSelected(leftEntry) ? 'bg-accent/20' : ''}`}>
-            {row.left && (<><span className={`mr-1 inline-block w-3 select-none ${markerClass(row.left)}`}>{marker(row.left)}</span>
-              <span className="text-primary">{row.left.text}</span></>)}
-          </span>
+      <div className={lineClass(row?.line ?? null)}>
+        <div className="grid grid-cols-[2.5rem_minmax(0,1fr)]">
+          {selectable && entry ? gutterButton(entry) : plainGutter((side === 'old' ? row?.line.oldLine : row?.line.newLine) ?? null)}
+          <span className={`whitespace-pre-wrap break-all px-2 ${entry && isSelected(entry) ? 'bg-accent/20' : ''}`}>{row && lineText(row.line)}</span>
         </div>
-        <div className={`grid grid-cols-[2.5rem_minmax(0,1fr)] ${lineClass(row.right)}`}>
-          {selectable && rightEntry ? gutterButton(rightEntry) : plainGutter(row.right?.newLine ?? null)}
-          <span className={`whitespace-pre-wrap break-all px-2 ${rightEntry && isSelected(rightEntry) ? 'bg-accent/20' : ''}`}>
-            {row.right && row.left !== row.right && (<><span className={`mr-1 inline-block w-3 select-none ${markerClass(row.right)}`}>{marker(row.right)}</span>
-              <span className="text-primary">{row.right.text}</span></>)}
-          </span>
-        </div>
+        {row && metaRows(row.metas)}
       </div>
     );
   };
 
-  const skippedCount = plan.filter((entry) => entry.skipped).length;
-  const usedRows = plan.reduce((sum, entry) => sum + entry.renderRows, 0);
   const sections: ReactNode[] = [];
-
-  for (const entry of plan) {
-    if (entry.skipped) continue;
-    const { file, collapsed: isCollapsed, renderRows } = entry;
+  for (const { file, collapsed: isCollapsed, rows } of plan.plans) {
     const stats = diffFileStats(file);
-    const byLine = new Map(fileEntries(file, layout).map((candidate) => [candidate.line, candidate] as const));
     const selectedHere = selection?.path === file.path ? buildSelection(file, selection) : null;
-    // Render at most renderRows content lines across the file's hunks.
-    let remaining = renderRows;
-    const bodyHunks: ReactNode[] = [];
-    for (const hunk of file.hunks) {
-      if (remaining <= 0) break;
-      const lines = hunk.lines.slice(0, remaining);
-      remaining -= lines.filter((line) => line.type !== 'meta').length;
-      bodyHunks.push(
-        <div key={hunk.header}>
-          <div className="bg-overlay/5 px-3 py-0.5 text-muted">{hunk.header}</div>
-          {layout === 'unified'
-            ? lines.map((line, lineIndex) => renderUnifiedLine(line, byLine.get(line), lineIndex))
-            : toSplitRows(lines).map((row, rowIndex) => renderSplitRow(row, rowIndex, byLine))}
-        </div>
-      );
+    // Group the page's rows by hunk; a hunk continued from the previous page
+    // repeats its header.
+    const groups: { hunk: DiffHunk; rows: Row[] }[] = [];
+    for (const row of rows) {
+      if (groups.at(-1)?.hunk !== row.hunk) groups.push({ hunk: row.hunk, rows: [] });
+      groups.at(-1)!.rows.push(row);
     }
-    const truncatedInFile = renderRows < stats.total;
     sections.push(
       <section key={file.path} className="mb-2 overflow-hidden rounded-md border border-subtle">
         <header className="flex flex-wrap items-center gap-2 border-b border-subtle bg-raised px-3 py-1.5">
-          <button type="button" className="text-muted hover:text-primary" disabled={stats.total <= collapseThreshold}
+          <button type="button" className="text-muted hover:text-primary" disabled={!stats || stats.total <= collapseThreshold}
             aria-label={isCollapsed ? `Expand ${file.path}` : `Collapse ${file.path}`}
             aria-expanded={!isCollapsed}
             onClick={() => setExpanded((current) => {
@@ -385,10 +388,10 @@ export function DiffView({
             {isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
           </button>
           <FileDiff size={13} className="shrink-0 text-muted" />
-          <span className="min-w-0 flex-1 break-all text-primary">{file.path}</span>
+          <span className="min-w-0 flex-1 whitespace-pre-wrap break-all text-primary">{file.path}</span>
           <span className={`shrink-0 ${statusClass(file.status)}`}>{file.status}</span>
-          <span className="shrink-0 tabular-nums text-good">+{stats.added}</span>
-          <span className="shrink-0 tabular-nums text-critical">-{stats.deleted}</span>
+          {stats && <span className="shrink-0 tabular-nums text-good">+{stats.added}</span>}
+          {stats && <span className="shrink-0 tabular-nums text-critical">-{stats.deleted}</span>}
           {file.note && <span className="shrink-0 italic text-muted">{file.note}</span>}
           {selectable && selectedHere && (
             <>
@@ -403,33 +406,35 @@ export function DiffView({
             </>
           )}
         </header>
-        {!isCollapsed && (
-          <div className="overflow-x-auto py-1">
-            {file.raw !== null ? (
-              <pre className="whitespace-pre-wrap break-all px-3 py-1 text-secondary">{file.raw}</pre>
-            ) : (
-              <>
-                {bodyHunks}
-                {truncatedInFile && (
-                  <button type="button" className="block px-3 py-1 text-left text-muted hover:text-primary"
-                    onClick={() => setRowBudget((budget) => budget + maxRenderedRows)}>
-                    Show all {stats.total} lines in {file.path} ({renderRows}/{stats.total} shown)
-                  </button>
-                )}
-              </>
-            )}
-          </div>
-        )}
-        {isCollapsed && (
+        {isCollapsed ? (
           <button type="button" className="block w-full px-3 py-2 text-left text-muted hover:text-primary"
             onClick={() => setExpanded((current) => new Set(current).add(file.path))}>
-            Show all {stats.total} lines in {file.path}
+            Show all {stats?.total} lines in {file.path}
           </button>
+        ) : file.raw !== null ? (
+          <pre className="overflow-x-auto whitespace-pre-wrap break-all px-3 py-1 text-secondary">{file.raw}</pre>
+        ) : groups.length > 0 && (
+          <div className="overflow-x-auto py-1">
+            {groups.map(({ hunk, rows: hunkRows }) => (
+              <div key={hunk.header + hunk.oldStart}>
+                <div className="bg-overlay/5 px-3 py-0.5 text-muted">{hunk.header}</div>
+                {layout === 'unified'
+                  ? hunkRows.map((row) => renderUnifiedRow(file.path, row))
+                  : toSplitRows(hunkRows).map((pair, index) => (
+                    <div key={index} className="grid grid-cols-2 divide-x divide-subtle">
+                      {renderSplitCell(file.path, pair.left, 'old')}
+                      {renderSplitCell(file.path, pair.right, 'new')}
+                    </div>
+                  ))}
+              </div>
+            ))}
+          </div>
         )}
       </section>
     );
   }
 
+  const shownTo = Math.min(plan.total, plan.from + maxRenderedRows);
   return (
     <div className={`text-[11px] font-mono ${className}`}>
       {showControls && (
@@ -459,10 +464,14 @@ export function DiffView({
       {files.length === 0
         ? <p className="text-xs text-muted">{emptyMessage}</p>
         : sections}
-      {skippedCount > 0 && (
-        <button type="button" className="btn-secondary !px-2 !py-1 text-[11px]" onClick={() => setRowBudget((budget) => budget + maxRenderedRows)}>
-          Show {skippedCount} more file{skippedCount === 1 ? '' : 's'} ({usedRows}/{rowBudget} rows rendered)
-        </button>
+      {plan.pageCount > 1 && (
+        <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted">
+          <span>Rows {plan.from + 1}–{shownTo} of {plan.total}</span>
+          <button type="button" className="btn-secondary !px-2 !py-1 text-[11px]" disabled={plan.page === 0}
+            onClick={() => { setPage(plan.page - 1); setActiveKey(null); }}>Previous rows</button>
+          <button type="button" className="btn-secondary !px-2 !py-1 text-[11px]" disabled={plan.page >= plan.pageCount - 1}
+            onClick={() => { setPage(plan.page + 1); setActiveKey(null); }}>Next rows</button>
+        </div>
       )}
     </div>
   );

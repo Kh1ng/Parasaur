@@ -509,7 +509,9 @@ async function handleSendCommand(ws: WebSocket, message: Extract<ClientMessage, 
 
 async function handleManagerChatSend(ws: WebSocket, message: Extract<ClientMessage, { type: 'manager.chat.send' }>, requestId: string) {
   try {
-    const { turn, cancelled } = await sendManagerChatMessage(message.profile, message.message, requestId, message.sessionId, undefined, message.nodeId);
+    const context = typeof message.quotedContext === 'string' ? message.quotedContext : '';
+    if (context.length > 32_000) throw new Error('Quoted diff context is too long.');
+    const { turn, cancelled } = await sendManagerChatMessage(message.profile, context ? `${message.message}\n\n${context}` : message.message, requestId, message.sessionId, undefined, message.nodeId, { titleText: message.message });
 
     // Send a reply for both outcomes: a cancelled turn reports its partial
     // text plus `cancelled: true` so the client can resolve its in-flight

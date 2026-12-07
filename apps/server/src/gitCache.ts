@@ -3,7 +3,7 @@
  * with an in-memory TTL cache so that UI surfaces render instantly on
  * repeat and never hammer the provider.
  */
-import { execFile, spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { lstatSync, realpathSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -17,25 +17,16 @@ const SUBPROCESS_TIMEOUT_MS = 10_000;
 const MAX_OUTPUT_BYTES = 5 * 1024 * 1024;
 // Bounds for the /api/git/diff patch: one request deadline, a cap on
 // untracked files, a per-file size cap (checked with lstat before spawning),
-// and a total patch cap kept under the worker transport's 2 MB JSON limit.
-const DIFF_DEADLINE_MS = 15_000;
+// and a total patch cap.
+const DIFF_DEADLINE_MS = 20_000;
 const MAX_DIFF_UNTRACKED_FILES = 200;
 const MAX_DIFF_FILE_BYTES = 512 * 1024;
-const MAX_DIFF_PATCH_BYTES = 1_500_000;
-// The serialized JSON reply (patch escaping can double backslash runs) must
-// stay under the worker transport's 2 MB cap with headroom, so budget by
-// UTF-8 bytes of the JSON encoding, not patch characters.
-const MAX_DIFF_REPLY_BYTES = 1_900_000;
-// End-to-end deadline for one diff request, applied from the route.
-export const DIFF_ROUTE_DEADLINE_MS = 20_000;
-
-function envelopeBytes(text: string): number {
-  return Buffer.byteLength(JSON.stringify(text), 'utf8');
-}
+const MAX_DIFF_PATCH_BYTES = 2_000_000;
 
 // A read-only diff must never take index.lock in the agent's worktree
-// (a concurrent `git add`/`commit` would otherwise fail).
-const GIT_READ_ENV = { ...process.env, GIT_OPTIONAL_LOCKS: '0' };
+// (a concurrent `git add`/`commit` would otherwise fail). Built per call so
+// the PATH in effect at call time finds git.
+const gitReadEnv = () => ({ ...process.env, GIT_OPTIONAL_LOCKS: '0' });
 
 interface GitStatusResult {
   branch: string;
@@ -75,55 +66,55 @@ export type GitWorktreeReview = Omit<GitReviewState,
   'ownerNodeId' | 'ownerNodeName' | 'provider' | 'providerLabel' | 'existing'>;
 
 function gitInDir(cwd: string, args: string[]): { ok: boolean; out: string; err: string } {
-  const result = spawnSync('git', args, { cwd, encoding: 'utf8', timeout: SUBPROCESS_TIMEOUT_MS, maxBuffer: MAX_OUTPUT_BYTES, env: GIT_READ_ENV });
+  const result = spawnSync('git', args, { cwd, encoding: 'utf8', timeout: SUBPROCESS_TIMEOUT_MS, maxBuffer: MAX_OUTPUT_BYTES, env: gitReadEnv() });
   return { ok: result.status === 0, out: result.stdout ?? '', err: result.stderr ?? '' };
 }
 
-/** Async git call for diff-sized output. A process that hits its time or
- * buffer limit is reported as failed and its partial output is dropped,
- * never appended. `okExitCodes` covers `git diff --no-index`, which exits 1
- * when the compared files differ. */
-async function gitAsync(cwd: string, args: string[], deadlineMs: number, okExitCodes: readonly number[] = [0]): Promise<{ ok: boolean; out: string; failed: boolean }> {
-  const remaining = Math.max(1, deadlineMs - Date.now());
-  try {
-    const options = {
-      cwd,
-      encoding: 'utf8' as const,
-      timeout: Math.min(SUBPROCESS_TIMEOUT_MS, remaining),
-      maxBuffer: MAX_DIFF_PATCH_BYTES,
-      env: GIT_READ_ENV,
-      // Own process group so a timeout kills git's whole tree, not just the
-      // direct child.
-      detached: true
+/** Async git call for diff-sized output, in its own process group. On the
+ * deadline or the output cap the whole group is killed (git and anything it
+ * started) and the call fails; partial output is never returned.
+ * `okExitCodes` covers `git diff --no-index`, which exits 1 when the files
+ * differ. */
+function gitAsync(cwd: string, args: string[], deadline: number, okExitCodes: readonly number[] = [0]): Promise<{ ok: boolean; out: string }> {
+  return new Promise((resolve) => {
+    const child = spawn('git', args, { cwd, env: gitReadEnv(), detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let settled = false;
+    const finish = (ok: boolean, kill: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (kill && child.pid) {
+        try { process.kill(-child.pid, 'SIGKILL'); } catch { /* group already gone */ }
+      }
+      resolve(ok ? { ok, out: Buffer.concat(chunks).toString('utf8') } : { ok, out: '' });
     };
-    const { stdout } = await execFileAsync('git', args, options as unknown as import('node:child_process').ExecFileOptionsWithStringEncoding);
-    return { ok: true, out: stdout ?? '', failed: false };
-  } catch (error) {
-    const exitCode = (error as { code?: unknown }).code;
-    const stdout = (error as { stdout?: unknown }).stdout;
-    if (typeof exitCode === 'number' && okExitCodes.includes(exitCode) && typeof stdout === 'string') {
-      return { ok: true, out: stdout, failed: false };
-    }
-    const pid = (error as { pid?: unknown }).pid;
-    if (typeof pid === 'number' && pid > 0) {
-      try { process.kill(-pid, 'SIGKILL'); } catch { /* group already gone */ }
-    }
-    return { ok: false, out: '', failed: true };
-  }
+    const timer = setTimeout(() => finish(false, true), Math.max(1, Math.min(SUBPROCESS_TIMEOUT_MS, deadline - Date.now())));
+    child.stdout.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > MAX_DIFF_PATCH_BYTES) finish(false, true);
+      else chunks.push(chunk);
+    });
+    child.on('error', () => finish(false, true));
+    // 'close' waits for stdout to close, so a descendant still holding it
+    // keeps the call open until the deadline kills the group.
+    child.on('close', (code) => finish(code !== null && okExitCodes.includes(code), false));
+  });
 }
 
 /** Diff args shared by the helper and viewer paths: no external diff or
- * text converters, raw (unquoted) non-ASCII paths. */
+ * text converters, raw (unquoted) non-ASCII paths, fixed a/ b/ prefixes.
+ * The viewer compares HEAD with the worktree through `diff-index`: porcelain
+ * `git diff` refreshes and rewrites the index even with GIT_OPTIONAL_LOCKS=0. */
+const diffArgs = (command: 'diff' | 'diff-index' = 'diff') => ['-c', 'core.quotePath=false', '--literal-pathspecs', command, '-p', '--no-ext-diff', '--no-textconv', '--no-color', '--src-prefix=a/', '--dst-prefix=b/'];
+
 function trackedDiffArgs(whitespace: string[], ref: string, files: string[]): string[] {
-  return ['-c', 'core.quotePath=false', '--literal-pathspecs', 'diff', '--no-ext-diff', '--no-textconv', '--no-color', ...whitespace, ref, '--', ...files];
+  return [...diffArgs(), ...whitespace, ref, '--', ...files];
 }
 
 function untrackedDiffArgs(whitespace: string[], path: string): string[] {
-  return ['-c', 'core.quotePath=false', '--literal-pathspecs', 'diff', '--no-ext-diff', '--no-textconv', '--no-color', ...whitespace, '--no-index', '--', '/dev/null', path];
-}
-
-function branchDiffArgs(whitespace: string[], ref: string): string[] {
-  return ['-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-textconv', '--no-color', ...whitespace, `${ref}...HEAD`];
+  return [...diffArgs(), ...whitespace, '--no-index', '--', '/dev/null', path];
 }
 
 function gitOutput(cwd: string, args: string[]): string {
@@ -150,28 +141,6 @@ function changedFiles(cwd: string) {
   };
 }
 
-/** Async variant of changedFiles for the diff path: the whole prelude of a
- * diff request is async so a slow git never blocks the event loop. */
-async function changedFilesAsync(cwd: string, deadline: number) {
-  const [stagedR, unstagedR, untrackedR] = await Promise.all([
-    gitAsync(cwd, ['diff', '--cached', '--name-only', '-z', '--no-renames'], deadline),
-    gitAsync(cwd, ['diff', '--name-only', '-z', '--no-renames'], deadline),
-    gitAsync(cwd, ['ls-files', '--others', '--exclude-standard', '-z'], deadline)
-  ]);
-  if (stagedR.failed || unstagedR.failed || untrackedR.failed) throw new Error('git change listing failed or timed out');
-  const staged = new Set(nulList(stagedR.out));
-  const unstaged = new Set(nulList(unstagedR.out));
-  const untracked = new Set(nulList(untrackedR.out));
-  const paths = [...new Set([...staged, ...unstaged, ...untracked])].sort();
-  return {
-    paths,
-    staged,
-    unstaged,
-    untracked,
-    files: paths.map(path => ({ path, staged: staged.has(path), unstaged: unstaged.has(path), untracked: untracked.has(path) }))
-  };
-}
-
 function selectedChanges(cwd: string, files: string[]) {
   const selected = [...new Set(files)];
   if (selected.length === 0 || selected.some(path => !path || /[\0\r\n]/.test(path))) throw new Error('Select at least one valid changed file');
@@ -182,7 +151,7 @@ function selectedChanges(cwd: string, files: string[]) {
 
 /** The repo's sensitive-path rule, shared by helper input and diff reads:
  * credential and key material is never included in a patch. */
-export function helperSafePath(path: string): boolean {
+function helperSafePath(path: string): boolean {
   const name = path.split('/').at(-1) ?? path;
   const ordinarySource = /\.(?:[cm]?[jt]sx?|css|s[ac]ss|less|html?|mdx?|vue|svelte)$/i.test(name);
   return !/^\.env(?:\.|$)/i.test(name)
@@ -217,7 +186,7 @@ export function getSelectedChangesPatch(cwd: string, files: string[]): string {
 export interface DiffOptions {
   /** Pass -w to git: whitespace-only changes are omitted from the patch. */
   whitespace?: boolean;
-  /** Absolute ms deadline for the whole diff request, set by the route. */
+  /** Absolute ms deadline for the whole diff request. */
   deadline?: number;
 }
 
@@ -231,21 +200,13 @@ export class GitDiffClientError extends Error {
   }
 }
 
-export interface WorktreeDiffResult {
+export interface DiffResult {
   /** Null on a detached HEAD. */
   branch: string | null;
   patch: string;
   /** True when the file/byte/time budget cut the patch short. */
   truncated: boolean;
   /** Changed files omitted by the sensitive-path rule; content never read. */
-  hiddenFiles: string[];
-}
-
-export interface BranchDiffResult {
-  branch: string;
-  base: string;
-  patch: string;
-  truncated: boolean;
   hiddenFiles: string[];
 }
 
@@ -257,77 +218,83 @@ function untrackedFileSize(cwd: string, path: string): number | null {
     const full = join(cwd, path);
     const stats = lstatSync(full);
     const target = stats.isSymbolicLink() ? statSync(full) : stats;
-    if (!target.isFile()) return null;
-    return target.size;
+    return target.isFile() ? target.size : null;
   } catch {
     return null;
   }
 }
 
-function hiddenNames(paths: string[]): string[] {
-  return paths.filter((path) => !helperSafePath(path)).slice(0, 100).map((path) => path.slice(0, 300));
+/** Changed tracked paths of `range`, split by the sensitive-path rule. With
+ * `diff-index` a file whose stat changed but whose content did not is listed
+ * too; it yields no patch, and a protected one is named as hidden. Rename
+ * and copy pairs are found with the same detection (-C) the patch uses, and
+ * a pair with either endpoint protected is withheld whole, so a protected
+ * file's content can never appear under its visible partner's name. */
+async function splitChangedPaths(cwd: string, command: 'diff' | 'diff-index', range: string, deadline: number): Promise<{ safe: string[]; hidden: string[] }> {
+  const listed = await gitAsync(cwd, ['-c', 'core.quotePath=false', command, '--name-status', '-z', '-C', range], deadline);
+  if (!listed.ok) throw new Error('git change listing failed or timed out');
+  const tokens = nulList(listed.out);
+  const safe: string[] = [];
+  const hidden: string[] = [];
+  for (let i = 0; i < tokens.length;) {
+    const paths = tokens.slice(i + 1, i + (/^[RC]/.test(tokens[i]) ? 3 : 2));
+    i += paths.length + 1;
+    (paths.every(helperSafePath) ? safe : hidden).push(...paths);
+  }
+  return { safe, hidden };
+}
+
+const hiddenNames = (paths: string[]) => paths.slice(0, 100).map((path) => path.slice(0, 300));
+
+/** Patch of the safe tracked paths of `range`, with the same rename and
+ * copy detection as the listing. */
+async function safeRangeDiff(cwd: string, command: 'diff' | 'diff-index', range: string, ws: string[], deadline: number) {
+  const { safe, hidden } = await splitChangedPaths(cwd, command, range, deadline);
+  const result = safe.length > 0 ? await gitAsync(cwd, [...diffArgs(command), ...ws, '-C', range, '--', ...safe], deadline) : { ok: true, out: '' };
+  return { patch: result.out, truncated: !result.ok, hidden };
 }
 
 /** Full uncommitted diff of a checkout: tracked changes against HEAD plus
- * untracked files as new-file diffs. Fully async with one request deadline
- * and budgeted output so one request can never stall the event loop;
- * read-only, never stages anything. Chunks are joined without a separator
- * (each chunk already ends in a newline) so the browser parser sees no
- * phantom blank line between files. */
-export async function getWorktreeDiff(cwd: string, opts: DiffOptions = {}): Promise<WorktreeDiffResult> {
+ * untracked files as new-file diffs. Async with one request deadline and a
+ * total byte budget; read-only, never stages anything. Chunks are joined
+ * without a separator (each already ends in a newline). */
+export async function getWorktreeDiff(cwd: string, opts: DiffOptions = {}): Promise<DiffResult> {
   const deadline = opts.deadline ?? Date.now() + DIFF_DEADLINE_MS;
   const ws = opts.whitespace ? ['-w'] : [];
   const branchResult = await gitAsync(cwd, ['branch', '--show-current'], deadline);
-  const branch = branchResult.failed ? null : branchResult.out.trim() || null;
-  const changes = await changedFilesAsync(cwd, deadline);
-  const hidden = hiddenNames(changes.paths);
-  const readable = changes.paths.filter((path) => helperSafePath(path));
-  const tracked = readable.filter((path) => !changes.untracked.has(path));
-  const untracked = readable.filter((path) => changes.untracked.has(path));
+  const branch = branchResult.out.trim() || null;
+  const tracked = await safeRangeDiff(cwd, 'diff-index', 'HEAD', ws, deadline);
+  const listed = await gitAsync(cwd, ['-c', 'core.quotePath=false', 'ls-files', '--others', '--exclude-standard', '-z'], deadline);
+  if (!listed.ok) throw new Error('git change listing failed or timed out');
+  const untracked = nulList(listed.out);
+  const hidden = [...tracked.hidden, ...untracked.filter((path) => !helperSafePath(path))];
 
-  let truncated = false;
-  let replyBytes = 0;
-  const chunks: string[] = [];
-  // Budget by UTF-8 bytes of the serialized JSON chunk, not characters:
-  // escaping can roughly double backslash-heavy content.
-  const addChunk = (out: string): boolean => {
-    if (!out) return true;
-    const cost = envelopeBytes(out);
-    if (replyBytes + cost > MAX_DIFF_REPLY_BYTES) {
-      truncated = true;
-      return false;
-    }
-    replyBytes += cost;
-    chunks.push(out);
-    return true;
-  };
-
-  if (tracked.length > 0) {
-    const result = await gitAsync(cwd, trackedDiffArgs(ws, 'HEAD', tracked), deadline);
-    if (result.failed) truncated = true;
-    else if (!addChunk(result.out)) truncated = true;
-  }
-  let untrackedSeen = 0;
-  for (const path of untracked) {
-    if (untrackedSeen >= MAX_DIFF_UNTRACKED_FILES || Date.now() > deadline) {
+  let truncated = tracked.truncated;
+  let bytes = Buffer.byteLength(tracked.patch);
+  const chunks = [tracked.patch];
+  let read = 0;
+  for (const path of untracked.filter(helperSafePath)) {
+    if (read >= MAX_DIFF_UNTRACKED_FILES || Date.now() > deadline) {
       truncated = true;
       break;
     }
     const size = untrackedFileSize(cwd, path);
     if (size === null || size > MAX_DIFF_FILE_BYTES) {
-      // Not a regular file (or unreadable/oversized): skipped, never read.
+      // Not a regular file, unreadable or oversized: skipped, never read.
       truncated = true;
       continue;
     }
     const result = await gitAsync(cwd, untrackedDiffArgs(ws, path), deadline, [0, 1]);
-    if (result.failed) {
+    read += 1;
+    const cost = Buffer.byteLength(result.out);
+    if (!result.ok || bytes + cost > MAX_DIFF_PATCH_BYTES) {
       truncated = true;
       continue;
     }
-    untrackedSeen += 1;
-    if (!addChunk(result.out)) break;
+    bytes += cost;
+    chunks.push(result.out);
   }
-  return { branch, patch: chunks.join(''), truncated, hiddenFiles: hidden };
+  return { branch, patch: chunks.join(''), truncated, hiddenFiles: hiddenNames(hidden) };
 }
 
 /** Async reviewBase for the diff path. */
@@ -354,28 +321,16 @@ async function reviewBaseAsync(cwd: string, requested: string | undefined, deadl
   return { base, ref };
 }
 
-/** Committed branch diff against the review base. The sensitive-path filter
- * applies to the committed comparison too: changed paths are enumerated
- * first (with --no-renames a rename lists both endpoints, so both are
- * filtered) and only permitted files enter the patch. Async and budgeted;
- * never fetches, stages, or pushes. */
-export async function getBranchDiff(cwd: string, requestedBase?: string, opts: DiffOptions = {}): Promise<BranchDiffResult> {
+/** Committed branch diff against the review base, filtered like the
+ * worktree diff. Never fetches, stages, or pushes. */
+export async function getBranchDiff(cwd: string, requestedBase?: string, opts: DiffOptions = {}): Promise<DiffResult & { base: string }> {
   const deadline = opts.deadline ?? Date.now() + DIFF_DEADLINE_MS;
   const branchResult = await gitAsync(cwd, ['branch', '--show-current'], deadline);
   const branch = branchResult.out.trim();
   if (!branch) throw new GitDiffClientError('A named branch is required');
   const { base, ref } = await reviewBaseAsync(cwd, requestedBase, deadline);
-  const ws = opts.whitespace ? ['-w'] : [];
-  const changedResult = await gitAsync(cwd, ['diff', '--name-only', '-z', '--no-renames', `${ref}...HEAD`], deadline);
-  if (changedResult.failed) return { branch, base, patch: '', truncated: true, hiddenFiles: [] };
-  const changed = nulList(changedResult.out);
-  const hiddenFiles = hiddenNames(changed);
-  const safe = changed.filter((path) => helperSafePath(path));
-  if (safe.length === 0) return { branch, base, patch: '', truncated: false, hiddenFiles };
-  const result = await gitAsync(cwd, trackedDiffArgs(ws, `${ref}...HEAD`, safe), deadline);
-  if (result.failed) return { branch, base, patch: '', truncated: true, hiddenFiles };
-  const truncated = envelopeBytes(result.out) > MAX_DIFF_REPLY_BYTES;
-  return { branch, base, patch: truncated ? '' : result.out, truncated, hiddenFiles };
+  const diff = await safeRangeDiff(cwd, 'diff', `${ref}...HEAD`, opts.whitespace ? ['-w'] : [], deadline);
+  return { branch, base, patch: diff.patch, truncated: diff.truncated, hiddenFiles: hiddenNames(diff.hidden) };
 }
 
 /** Committed diff for helper input, excluding credential and environment files. */
@@ -396,7 +351,7 @@ export function getReviewHelperPatch(cwd: string, requestedBase?: string): strin
 function reviewBase(cwd: string, requested?: string): { base: string; ref: string } {
   let base = requested?.trim().replace(/^origin\//, '') ?? '';
   if (base) {
-    if (!gitInDir(cwd, ['check-ref-format', '--branch', base]).ok) throw new GitDiffClientError('Invalid base branch');
+    if (!gitInDir(cwd, ['check-ref-format', '--branch', base]).ok) throw new Error('Invalid base branch');
   } else {
     const symbolic = gitInDir(cwd, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD']);
     base = symbolic.ok ? symbolic.out.trim().replace(/^origin\//, '') : '';
@@ -408,7 +363,7 @@ function reviewBase(cwd: string, requested?: string): { base: string; ref: strin
   }
   const remote = `refs/remotes/origin/${base}`;
   const ref = gitInDir(cwd, ['rev-parse', '--verify', '--quiet', remote]).ok ? remote : base;
-  if (!gitInDir(cwd, ['rev-parse', '--verify', '--quiet', ref]).ok) throw new GitDiffClientError(`Base branch '${base}' is unavailable locally`);
+  if (!gitInDir(cwd, ['rev-parse', '--verify', '--quiet', ref]).ok) throw new Error(`Base branch '${base}' is unavailable locally`);
   return { base, ref };
 }
 
@@ -443,7 +398,7 @@ export async function getGitReviewState(cwd: string, requestedBase?: string, opt
     files: changes.files,
     commits,
     changedFiles: nulList(gitOutput(cwd, ['diff', '--name-only', '-z', '--no-renames', `${ref}...HEAD`])).sort(),
-    patch: gitOutput(cwd, branchDiffArgs(opts.whitespace ? ['-w'] : [], ref))
+    patch: gitOutput(cwd, [...diffArgs(), ...(opts.whitespace ? ['-w'] : []), `${ref}...HEAD`])
   };
 }
 

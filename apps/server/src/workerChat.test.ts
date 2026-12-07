@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import express from 'express';
@@ -11,7 +11,7 @@ import type { ManagerAdapter } from './managerChat/registry.js';
 import { createWorkerChatRouter } from './workerChat.js';
 import { workerChatConnection } from './remoteChat.js';
 import { RegistryService } from './registryService.js';
-import { createSession, getSession } from './managerChat/chatSessions.js';
+import { getSession } from './managerChat/chatSessions.js';
 import { COORDINATOR_SCHEMA_DIGEST } from './coordinatorIdentity.js';
 
 test('remote agent runs only in the worker profile and streams permission, steering, cancellation and replies', async (t) => {
@@ -198,83 +198,4 @@ test('worker picker and turn entry points preserve the explicit profile and full
     { key: 'work#s1', profile: 'work' },
     { key: 'team#prod', profile: 'team#prod' }
   ]);
-});
-
-test('worker git-diff action serves both modes, rejects unknown modes, and reports worktree-less sessions read-only', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'gah-worker-gitdiff-router-'));
-  const cwd = join(root, 'checkout');
-  mkdirSync(cwd);
-  execFileSync('git', ['init', '--quiet', '--initial-branch=main'], { cwd });
-  execFileSync('git', ['-C', cwd, 'config', 'user.email', 't@t']);
-  execFileSync('git', ['-C', cwd, 'config', 'user.name', 't']);
-  writeFileSync(join(cwd, 'base.txt'), 'base\n');
-  execFileSync('git', ['-C', cwd, 'add', '.']);
-  execFileSync('git', ['-C', cwd, 'commit', '--quiet', '-m', 'init']);
-  const origin = join(root, 'origin.git');
-  execFileSync('git', ['init', '--quiet', '--bare', '--initial-branch=main', origin]);
-  execFileSync('git', ['-C', cwd, 'remote', 'add', 'origin', origin]);
-  execFileSync('git', ['-C', cwd, 'push', '-q', '-u', 'origin', 'main']);
-  execFileSync('git', ['-C', cwd, 'switch', '-q', '-c', 'feat/diff']);
-  writeFileSync(join(cwd, 'committed.txt'), 'in branch\n');
-  execFileSync('git', ['-C', cwd, 'add', 'committed.txt']);
-  execFileSync('git', ['-C', cwd, 'commit', '--quiet', '-m', 'branch change']);
-  writeFileSync(join(cwd, 'dirty.txt'), 'uncommitted\n');
-  writeFileSync(join(cwd, '.env.local'), 'SECRET=1\n');
-
-  const profile: ProfileSummary = { ...JSON.parse(readFileSync(new URL('../tests/fixtures/gah/responses/profile-list.json', import.meta.url), 'utf8'))[0], name: 'demo', local_path: cwd, worktree_base: '' };
-  assert.ok(profile.web_url);
-  const app = express();
-  app.use(express.json());
-  app.use('/api/worker-chat', createWorkerChatRouter({ node: { role: 'worker', central_url: 'https://central.test' }, nodeId: 'worker', profiles: async () => [profile], adapter: () => { throw new Error('no turns in this test'); }, sessions: { stateDir: join(root, 'state') } }));
-  const server = createServer(app);
-  t.after(async () => {
-    server.closeAllConnections();
-    await new Promise<void>(resolve => server.close(() => resolve()));
-    rmSync(root, { recursive: true, force: true });
-  });
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  const address = server.address();
-  assert.ok(address && typeof address !== 'string');
-  const url = `http://127.0.0.1:${address.port}`;
-  const post = (body: Record<string, unknown>) => fetch(`${url}/api/worker-chat`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ nodeId: 'worker', profile: 'demo', repo: profile.repo, provider: profile.provider, origin: new URL(profile.web_url!).origin, ...body })
-  });
-
-  const worktree = await post({ action: 'git-diff', mode: 'worktree' });
-  assert.equal(worktree.status, 200);
-  const worktreeBody = await worktree.json() as { mode: string; branch: string; patch: string; truncated: boolean; hiddenFiles: string[] };
-  assert.equal(worktreeBody.mode, 'worktree');
-  assert.equal(worktreeBody.branch, 'feat/diff');
-  assert.match(worktreeBody.patch, /dirty\.txt/);
-  assert.doesNotMatch(worktreeBody.patch, /SECRET/);
-  assert.deepEqual(worktreeBody.hiddenFiles, ['.env.local']);
-
-  const base = await post({ action: 'git-diff', mode: 'base' });
-  assert.equal(base.status, 200);
-  const baseBody = await base.json() as { mode: string; base: string; patch: string };
-  assert.equal(baseBody.mode, 'base');
-  assert.equal(baseBody.base, 'main');
-  assert.match(baseBody.patch, /committed\.txt/);
-  assert.doesNotMatch(baseBody.patch, /dirty\.txt/);
-
-  // Unknown modes are rejected, never treated as 'worktree'.
-  const badMode = await post({ action: 'git-diff', mode: 'everything' });
-  assert.equal(badMode.status, 400);
-
-  // A worktree-less (read-only) session reports readOnly instead of erroring.
-  const session = await createSession({ profile: 'demo', profileInfo: { repo_id: 'repo', local_path: cwd, worktree_base: '' }, backend: 'claude', worktree: false }, { stateDir: join(root, 'state') });
-  assert.equal(session.worktreePath, null);
-  const readOnly = await post({ action: 'git-diff', mode: 'worktree', sessionId: session.id });
-  assert.equal(readOnly.status, 200);
-  assert.deepEqual(await readOnly.json(), { mode: 'worktree', branch: session.branch, base: null, patch: '', readOnly: true });
-
-  // An unknown session is a 404, not the profile checkout.
-  const unknown = await post({ action: 'git-diff', mode: 'worktree', sessionId: 'does-not-exist' });
-  assert.equal(unknown.status, 404);
-
-  // An invalid base is a client error, not a 500.
-  const badBase = await post({ action: 'git-diff', mode: 'base', base: '--upload-pack=x' });
-  assert.equal(badBase.status, 400);
 });

@@ -129,6 +129,9 @@ let permissionPublisher: PermissionPublish | undefined;
 export interface ManagerChatTurnHooks {
   onPermission?: PermissionPublish;
   wakeRetry?: boolean;
+  /** The user's own text when `message` also carries quoted context; the
+   * fallback title is derived from it alone. */
+  titleText?: string;
 }
 
 /** Durable live state changed; clients refetch the authoritative fold. */
@@ -1091,11 +1094,12 @@ export function sendManagerChatMessage(
       session = updateSession(profile, sessionId, { backend: original.backend, backendInstance: original.backendInstance, model: original.model, reasoningEffort: original.reasoningEffort, quotaHandoff: null }, chatSessionStoreOptions);
     }
     const route = await chatRoute(profile, nodeId ?? session.nodeId, session.backend);
-    if (!session.title && !message.trim().startsWith('/')) {
-      const fallbackTitle = chatTitleFromText(message);
+    const titleText = hooks.titleText ?? message;
+    if (!session.title && !titleText.trim().startsWith('/')) {
+      const fallbackTitle = chatTitleFromText(titleText);
       if (fallbackTitle) {
         session = updateSession(profile, sessionId, { title: fallbackTitle }, chatSessionStoreOptions);
-        void generateChatTitle(profile, sessionId, session, message, route, fallbackTitle)
+        void generateChatTitle(profile, sessionId, session, titleText, route, fallbackTitle)
           .catch(error => console.error('[managerChat] helper title failed:', error));
       }
     }

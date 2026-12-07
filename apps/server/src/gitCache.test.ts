@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test, describe } from 'node:test';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { commitGitChanges, getBranchDiff, getGitReviewState, getGitStatusCached, getGitWorktreesCached, getReviewChangesForHelper, getReviewHelperPatch, getSelectedChangesForHelper, getSelectedChangesPatch, getWorktreeDiff, GitDiffClientError, parseWorktreeList } from './gitCache.js';
@@ -366,25 +366,23 @@ describe('getBranchDiff', () => {
     assert.ok(hiddenFiles.includes('.env'), 'rename target endpoint filtered');
   });
 
-  test('budgets by serialized reply bytes: backslash-heavy patch under the char cap is truncated, not 502', async () => {
+  test('a patch over the byte cap is reported truncated, never partially returned', async () => {
     const origin = mkdtempSync(join(tmpdir(), 'gah-gitdiff-envelope-origin-'));
     execFileSync('git', ['init', '--bare', '--initial-branch=main', origin]);
     const dir = initRepo();
     execFileSync('git', ['-C', dir, 'remote', 'add', 'origin', origin]);
     execFileSync('git', ['-C', dir, 'push', '-u', 'origin', 'main']);
     execFileSync('git', ['-C', dir, 'switch', '-c', 'feature/envelope']);
-    // 1.3M backslashes: ~1.3 MB patch (under the 1.5 MB process cap) but
-    // ~2.6 MB once JSON-escaped -- over the 2 MB transport limit.
     writeFileSync(join(dir, 'heavy.txt'), 'x'.repeat(100) + '\n');
     execFileSync('git', ['-C', dir, 'add', 'heavy.txt']);
     execFileSync('git', ['-C', dir, 'commit', '-m', 'add heavy']);
-    writeFileSync(join(dir, 'heavy.txt'), 'x'.repeat(100) + '\\'.repeat(1_300_000) + '\n');
+    writeFileSync(join(dir, 'heavy.txt'), 'x'.repeat(100) + '\\'.repeat(2_100_000) + '\n');
     execFileSync('git', ['-C', dir, 'add', 'heavy.txt']);
     execFileSync('git', ['-C', dir, 'commit', '-m', 'heavy change']);
 
     const { patch, truncated } = await getBranchDiff(dir);
     assert.equal(truncated, true);
-    assert.equal(patch, '', 'oversized envelope is dropped whole, never sent');
+    assert.equal(patch, '', 'an oversized patch is dropped whole');
   });
 
   test('an expired request deadline aborts the diff instead of running every git call', async () => {
@@ -415,4 +413,102 @@ describe('getBranchDiff', () => {
     assert.equal(ok.truncated, false);
     assert.match(ok.patch, /small\.txt/);
   });
+});
+
+describe('diff withholds renames and copies that touch a sensitive path', () => {
+  const git = (dir: string, ...args: string[]) => execFileSync('git', ['-C', dir, ...args]);
+  // Both directions, with each source committed on the base: a protected
+  // file renamed to a visible name, and a visible file renamed to a
+  // protected name. The visible endpoint must not carry the content.
+  const seed = (dir: string) => {
+    writeFileSync(join(dir, '.env.source'), 'SECRET_FROM_SOURCE=1\nline two\nline three\n');
+    writeFileSync(join(dir, 'visible-old.txt'), 'SECRET_INTO_TARGET=1\nline two\nline three\n');
+    writeFileSync(join(dir, 'plain.txt'), 'plain\n');
+    git(dir, 'add', '-A');
+    git(dir, 'commit', '-m', 'seed on base');
+  };
+  const rename = (dir: string) => {
+    git(dir, 'mv', '.env.source', 'visible-new.txt');
+    git(dir, 'mv', 'visible-old.txt', '.env.target');
+    writeFileSync(join(dir, 'plain.txt'), 'plain edited\n');
+    git(dir, 'add', '-A');
+  };
+  const check = ({ patch, hiddenFiles }: { patch: string; hiddenFiles: string[] }) => {
+    assert.doesNotMatch(patch, /SECRET_/);
+    assert.doesNotMatch(patch, /visible-(new|old)|\.env/);
+    assert.match(patch, /\+plain edited/);
+    assert.deepEqual([...hiddenFiles].sort(), ['.env.source', '.env.target', 'visible-new.txt', 'visible-old.txt']);
+  };
+
+  test('base mode', async () => {
+    const origin = mkdtempSync(join(tmpdir(), 'gah-gitdiff-rename-origin-'));
+    execFileSync('git', ['init', '--bare', '--initial-branch=main', origin]);
+    const dir = initRepo();
+    seed(dir);
+    git(dir, 'remote', 'add', 'origin', origin);
+    git(dir, 'push', '-u', 'origin', 'main');
+    git(dir, 'switch', '-c', 'feature/rename');
+    rename(dir);
+    git(dir, 'commit', '-m', 'renames');
+    check(await getBranchDiff(dir));
+  });
+
+  test('worktree mode (staged renames)', async () => {
+    const dir = initRepo();
+    seed(dir);
+    rename(dir);
+    check(await getWorktreeDiff(dir));
+  });
+});
+
+test('a timed-out diff kills the whole git process group', { skip: process.platform === 'win32' }, async () => {
+  const bin = mkdtempSync(join(tmpdir(), 'gah-fake-git-'));
+  const pidFile = join(bin, 'child.pid');
+  // A git double that leaves a background descendant and then hangs.
+  writeFileSync(join(bin, 'git'), `#!/bin/sh\nsleep 30 &\necho $! > "${pidFile}"\nsleep 30\n`, { mode: 0o755 });
+  const repo = initRepo();
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${bin}:${savedPath}`;
+  try {
+    const started = Date.now();
+    await assert.rejects(getWorktreeDiff(repo, { deadline: Date.now() + 300 }));
+    assert.ok(Date.now() - started < 5000, 'returns at the deadline');
+  } finally {
+    process.env.PATH = savedPath;
+  }
+  const pid = Number(readFileSync(pidFile, 'utf8'));
+  assert.ok(pid > 0);
+  let alive = true;
+  for (let i = 0; i < 50 && alive; i += 1) {
+    try { process.kill(pid, 0); await new Promise((r) => setTimeout(r, 20)); } catch { alive = false; }
+  }
+  assert.equal(alive, false, 'the background descendant was killed');
+});
+
+test('a diff read runs no external diff or text converter and never rewrites the index', async () => {
+  const dir = initRepo();
+  const marker = join(dir, '.git', 'hook-ran');
+  const hook = join(dir, '.git', 'hook.sh');
+  writeFileSync(hook, `#!/bin/sh\ntouch "${marker}"\necho CONVERTED\n`, { mode: 0o755 });
+  execFileSync('git', ['-C', dir, 'config', 'diff.external', hook]);
+  execFileSync('git', ['-C', dir, 'config', 'diff.conv.textconv', hook]);
+  writeFileSync(join(dir, '.gitattributes'), '*.txt diff=conv\n');
+  writeFileSync(join(dir, 'a.txt'), 'old\n');
+  writeFileSync(join(dir, 'same.txt'), 'same\n');
+  execFileSync('git', ['-C', dir, 'add', '-A']);
+  execFileSync('git', ['-C', dir, 'commit', '-m', 'seed']);
+  writeFileSync(join(dir, 'a.txt'), 'new\n');
+  writeFileSync(join(dir, 'b.txt'), 'untracked\n');
+  // A stale stat entry that a locking `git diff` would refresh and rewrite.
+  utimesSync(join(dir, 'same.txt'), new Date(), new Date(Date.now() + 60_000));
+  const index = join(dir, '.git', 'index');
+  const before = statSync(index);
+
+  const { patch } = await getWorktreeDiff(dir);
+  assert.match(patch, /-old\n\+new/);
+  assert.match(patch, /\+untracked/);
+  assert.doesNotMatch(patch, /CONVERTED/);
+  assert.throws(() => statSync(marker), 'neither hook ran');
+  const after = statSync(index);
+  assert.deepEqual([after.ino, after.mtimeMs], [before.ino, before.mtimeMs], 'the index was not rewritten');
 });

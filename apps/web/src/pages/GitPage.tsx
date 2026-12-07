@@ -48,20 +48,23 @@ export function GitPage() {
   const [diffError, setDiffError] = useState<string | null>(null);
   const [diffWhitespace, setDiffWhitespace] = useState(false);
   const diffRequest = useRef(0);
+  const ownerNodeId = status?.ownerNodeId;
   useEffect(() => {
-    // A project switch must not leave the previous checkout's patch visible,
-    // and a delayed reply for the old project must not repopulate it.
+    // A project or owning-node switch must not leave the previous checkout's
+    // patch visible, and a delayed reply for it must not repopulate it.
     diffRequest.current += 1;
     setDiff(null);
     setDiffError(null);
+    setDiffLoading(false);
+    setDiffOpen(false);
     setDiffWhitespace(false);
-  }, [profile]);
+  }, [profile, ownerNodeId]);
   const loadDiff = async (whitespace = diffWhitespace) => {
     const mine = ++diffRequest.current;
     setDiffLoading(true);
     setDiffError(null);
     try {
-      const result = await gahApi.getGitDiff(profile, { mode: 'worktree', nodeId: status?.ownerNodeId, whitespace });
+      const result = await gahApi.getGitDiff(profile, { mode: 'worktree', nodeId: ownerNodeId, whitespace });
       if (mine !== diffRequest.current) return;
       setDiff(result);
     } catch (e) {
@@ -190,7 +193,7 @@ export function GitPage() {
               )}
               {diff && (
                 <DiffViewSafe
-                  key={`${profile}|${status?.ownerNodeId ?? ''}|worktree|${diffWhitespace}`}
+                  key={`${profile}|${ownerNodeId ?? ''}|${diffWhitespace}`}
                   patch={diff.patch}
                   emptyMessage="No uncommitted changes."
                   className="max-h-[32rem] overflow-y-auto"

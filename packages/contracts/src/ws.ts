@@ -501,6 +501,10 @@ export type ClientMessage =
       requestId: string;
       profile: string;
       message: string;
+      /** Labeled repository text quoted from the diff viewer. The server
+       * appends it to `message` for the agent; the session title comes from
+       * `message` alone. */
+      quotedContext?: string;
       /** WP2 sessions: target session within the profile. Omitted (or
        * 'default') addresses the profile's legacy single conversation. */
       sessionId?: string;

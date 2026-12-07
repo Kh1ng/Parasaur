@@ -2,12 +2,15 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createServer, initializeSkillBank } from './server.js';
 import { chooseDefaultProfile } from './defaultProfile.js';
-import { resetCachedCoordinatorIdentity } from './coordinatorIdentity.js';
+import { getCoordinatorIdentity, resetCachedCoordinatorIdentity } from './coordinatorIdentity.js';
+import { configureChatRouting } from './chatRouting.js';
+import { RegistryService } from './registryService.js';
+import { addRemoteProject } from './projectCatalog.js';
 import type { ConfigProfileSummary, DoctorSnapshot, ProfileSummary, SettingsConfigProfileSummary } from '@git-agent-harness/contracts';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -73,6 +76,7 @@ test('process-starting routes are rate-limited while sibling reads are not', asy
     assert.equal(limited.status, 429);
     assert.equal((await limited.json() as { error: string }).error, 'rate_limited');
     assert.equal((await fetch(`${base}/api/dispatch`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).status, 429, 'the bucket is shared across process routes');
+    assert.equal((await fetch(`${base}/api/git/diff?mode=worktree`)).status, 429, 'the git diff read shares the bucket');
     assert.notEqual((await fetch(`${base}/api/manager-chat/sessions?profile=missing-profile`)).status, 429, 'GET on the same path is not limited');
     assert.notEqual((await fetch(`${base}/api/manager-chat/sessions/all`)).status, 429, 'GET on a sibling path is not limited');
   });
@@ -1056,6 +1060,28 @@ test('GET /api/git/diff validates mode and scope and serves both diff modes', { 
     // The read-only session must not have read the profile checkout's dirty state.
     const prPatch = (await (await diff(`&mode=worktree&sessionId=${session.id}`)).json() as { patch: string }).patch;
     assert.equal(prPatch, '');
+
+    // A session whose worktree was pruned reads as read-only; the read never
+    // recreates the worktree.
+    const pruned = await createSession({ profile, profileInfo, backend: 'codex' }, { stateDir: join(root, 'chat') });
+    assert.ok(pruned.worktreePath);
+    execFileSync('git', ['-C', checkout, 'worktree', 'remove', '--force', pruned.worktreePath]);
+    const prunedRead = await diff(`&mode=worktree&sessionId=${pruned.id}`);
+    assert.equal(prunedRead.status, 200);
+    assert.equal((await prunedRead.json() as { readOnly?: boolean }).readOnly, true);
+    assert.equal(existsSync(pruned.worktreePath), false, 'the diff read did not recreate the worktree');
+
+    // A chat on another node gets a stable 409; the worker is never asked
+    // (its advertised URL is unreachable, so any request would be a 502).
+    process.env.PARASAUR_PROJECT_CATALOG_PATH = join(root, 'projects.json');
+    const registry = new RegistryService(join(root, 'registry.json'));
+    configureChatRouting(registry);
+    const central = getCoordinatorIdentity();
+    registry.registerNode({ node_id: 'far', display_name: 'far', advertised_url: 'http://127.0.0.1:9', version: central.version, schema_digest: central.schema_digest, transport_mode: 'loopback', secret_ref: 'env:COORDINATOR_TOKEN', profiles: [profile], last_observed_at: new Date().toISOString(), last_observed_state: 'healthy' });
+    const project = addRemoteProject('far', JSON.parse(readFileSync(profileListPath, 'utf8'))[0]);
+    const remote = await fetch(`${baseUrl}/api/git/diff?profile=${encodeURIComponent(project.chat_profile)}&nodeId=far&mode=worktree`);
+    assert.equal(remote.status, 409);
+    assert.deepEqual(await remote.json(), { error: 'git_diff_remote_unavailable', message: 'Diff is not available for chats on another node yet.' });
   } finally {
     await new Promise<void>((done) => server.close(() => done()));
     process.env = savedEnv;

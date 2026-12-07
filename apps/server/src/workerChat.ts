@@ -5,9 +5,8 @@ import { randomUUID } from 'node:crypto';
 import type { ChatTranscriptTurn, HelperRoutePreference, HelperTaskKind, NodeRoleStatus, ProfileSummary } from '@git-agent-harness/contracts';
 import { runProfileList, runSubscriptionRoutes, runQuotaFailure } from './gahCli.js';
 import { releaseManagerConversation, resolveInstanceAdapter, type ManagerAdapter } from './managerChat/registry.js';
-import { archiveSession, chatKey, createSession, getSession, peekSessionCwd, publishWorkspace, refreshWorkspace, resolveSessionCwd, restoreSession, touchSession, updateSession, type ChatSessionStoreOptions } from './managerChat/chatSessions.js';
-import { commitGitChanges, DIFF_ROUTE_DEADLINE_MS, getBranchDiff, getGitReviewState, getGitStatusCached, getReviewChangesForHelper, getSelectedChangesForHelper, getWorktreeDiff, GitDiffClientError } from './gitCache.js';
-import type { GitDiffResult } from '@git-agent-harness/contracts';
+import { archiveSession, chatKey, createSession, getSession, publishWorkspace, refreshWorkspace, resolveSessionCwd, restoreSession, touchSession, updateSession, type ChatSessionStoreOptions } from './managerChat/chatSessions.js';
+import { commitGitChanges, getGitReviewState, getGitStatusCached, getReviewChangesForHelper, getSelectedChangesForHelper } from './gitCache.js';
 import { findOpenPullRequest, publishPullRequest, updatePullRequest } from './gitPullRequest.js';
 
 import { isUsageLimitError } from './managerChat/acpAdapter.js';
@@ -46,7 +45,7 @@ export function createWorkerChatRouter(deps: {
     if (!body || typeof body.profile !== 'string' || !body.profile || typeof body.action !== 'string') {
       return void res.status(400).json({ error: 'A profile and worker chat action are required.' });
     }
-    const actions = ['accounts', 'quota-routes', 'quota-failure', 'create', 'prepare', 'handoff', 'archive', 'restore', 'models', 'set-model', 'set-effort', 'commands', 'run', 'cancel', 'steer', 'permission', 'git-status', 'git-review', 'git-diff', 'git-commit', 'git-publish', 'git-update', 'helper-task'];
+    const actions = ['accounts', 'quota-routes', 'quota-failure', 'create', 'prepare', 'handoff', 'archive', 'restore', 'models', 'set-model', 'set-effort', 'commands', 'run', 'cancel', 'steer', 'permission', 'git-status', 'git-review', 'git-commit', 'git-publish', 'git-update', 'helper-task'];
     if (!actions.includes(body.action)) return void res.status(400).json({ error: 'Unknown worker chat action.' });
     const sessionId = body.sessionId;
     if (sessionId !== undefined && (typeof sessionId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(sessionId))) {
@@ -154,37 +153,6 @@ export function createWorkerChatRouter(deps: {
         }
         return void res.json({ success: true });
       }
-      if (body.action === 'git-diff') {
-        // Read-only inspection: strict mode, never rematerializes a pruned
-        // worktree (peekSessionCwd), and a worktree-less session reports
-        // read-only instead of erroring so central can pass it through.
-        if (body.mode !== 'worktree' && body.mode !== 'base') return void res.status(400).json({ error: "mode must be 'worktree' or 'base'" });
-        const whitespace = body.whitespace === true;
-        // One end-to-end deadline for the whole request.
-        const deadline = Date.now() + DIFF_ROUTE_DEADLINE_MS;
-        const run = async (cwd: string) => {
-          if (body.mode === 'worktree') {
-            const diff = await getWorktreeDiff(cwd, { whitespace, deadline });
-            return { mode: 'worktree', branch: diff.branch, base: null, patch: diff.patch, truncated: diff.truncated, hiddenFiles: diff.hiddenFiles, whitespace } satisfies GitDiffResult;
-          }
-          const diff = await getBranchDiff(cwd, typeof body.base === 'string' ? body.base : undefined, { whitespace, deadline });
-          return { mode: 'base', branch: diff.branch, base: diff.base, patch: diff.patch, truncated: diff.truncated, hiddenFiles: diff.hiddenFiles, whitespace } satisfies GitDiffResult;
-        };
-        try {
-          if (sessionId) {
-            const peeked = await peekSessionCwd(body.profile, sessionId, profile, deps.sessions);
-            if (!peeked) return void res.status(404).json({ error: 'Chat session not found' });
-            if (peeked.kind === 'read-only') {
-              return void res.json({ mode: body.mode, branch: peeked.branch, base: null, patch: '', readOnly: true } satisfies GitDiffResult);
-            }
-            return void res.json(await run(peeked.cwd));
-          }
-          return void res.json(await run(profile.local_path));
-        } catch (error) {
-          if (error instanceof GitDiffClientError) return void res.status(400).json({ error: error.message });
-          throw error;
-        }
-      }
       if (body.action.startsWith('git-')) {
         let cwd = profile.local_path;
         if (sessionId) {
@@ -195,7 +163,7 @@ export function createWorkerChatRouter(deps: {
         }
         if (body.action === 'git-status') return void res.json(await getGitStatusCached(body.profile, cwd, sessionId));
         if (body.action === 'git-review') {
-          const state = await getGitReviewState(cwd, typeof body.base === 'string' ? body.base : undefined, { whitespace: body.whitespace === true });
+          const state = await getGitReviewState(cwd, typeof body.base === 'string' ? body.base : undefined);
           if (!['github', 'gitlab'].includes(profile.provider)) return void res.status(400).json({ error: 'Unsupported repository provider' });
           return void res.json({
             ...state,

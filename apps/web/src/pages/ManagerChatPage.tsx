@@ -15,7 +15,7 @@ import { ProviderPicker, type ProviderSelection, type ProviderPickerProps } from
 import { ProjectRail } from '../components/ProjectRail.js';
 import { CommitPrDialog } from '../components/CommitPrDialog.js';
 import { SessionDiffPanel } from '../components/SessionDiffPanel.js';
-import { composeOutgoingChatMessage, formatLineRange, shouldClearPendingComments, type DiffComment } from '../lib/diffComments.js';
+import { afterSend, formatDiffComments, formatLineRange, type DiffComment } from '../lib/diffComments.js';
 import { ChatSessionDetailDrawer } from '../components/ChatSessionDetailDrawer.js';
 import { OpenLocalCheckout } from '../components/OpenLocalCheckout.js';
 import { gahApi } from '../api/client.js';
@@ -1368,49 +1368,47 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
         deliveredContextRef.current = signature;
       }
     }
-    // Pending diff comments ride along as a labeled quoted file/line text
-    // block appended to the same message field — no schema change. The
-    // command check uses the original draft, before any context preamble.
+    // Pending diff comments travel as quoted context: the server appends the
+    // block for the agent and titles a new session from the draft alone. A
+    // slash command (checked on the draft, before any preamble) carries none.
     const isCommand = text.startsWith('/');
-    const composed = composeOutgoingChatMessage(message, activeComments, isCommand);
-    message = composed.message;
+    const { block, included } = isCommand ? { block: '', included: 0 } : formatDiffComments(activeComments);
+    const shown = block ? `${message}\n\n${block}` : message;
     const requestId = generateRequestId();
     setTurns((prev) => [...prev, {
       role: 'user',
-      text: message,
+      text: shown,
       ...(turnBusy ? { steeringRequestId: requestId } : {})
     }]);
-    if (isCommand && activeComments.length > 0) {
-      setTurns((prev) => [...prev, {
-        role: 'system',
-        text: `Sent as a command without ${activeComments.length} pending diff comment${activeComments.length === 1 ? '' : 's'}; they stay attached to the next regular message.`
-      }]);
-    }
     setDraft('');
     setPaletteOpen(false);
+    let sent: boolean;
     if (turnBusy) {
       steeringRequestIds.current.add(requestId);
-      const sent = sendMessage({
+      sent = sendMessage({
         type: 'manager.chat.steer',
         requestId,
         profile,
-        message,
+        message: shown,
         ...(sessionId ? { sessionId } : {})
       });
-      // Clear only comments that were actually sent on an enqueued message.
-      if (shouldClearPendingComments(composed, sent)) setPendingComments(null);
-      return;
+    } else {
+      setPendingRequest({ id: requestId, profile, nodeId: chosenNode, nodeName: selectedNode?.displayName });
+      sent = sendMessage({
+        type: 'manager.chat.send',
+        requestId,
+        profile,
+        nodeId: chosenNode,
+        message,
+        ...(block ? { quotedContext: block } : {}),
+        ...(sessionId ? { sessionId } : {})
+      });
     }
-    setPendingRequest({ id: requestId, profile, nodeId: chosenNode, nodeName: selectedNode?.displayName });
-    const sent = sendMessage({
-      type: 'manager.chat.send',
-      requestId,
-      profile,
-      nodeId: chosenNode,
-      message,
-      ...(sessionId ? { sessionId } : {})
-    });
-    if (shouldClearPendingComments(composed, sent)) setPendingComments(null);
+    // Only comments that went out on an enqueued message are cleared; the
+    // rest stay pending and the user is told.
+    const { remaining, notice } = afterSend(activeComments, included, sent, isCommand);
+    if (remaining.length !== activeComments.length) setPendingComments(remaining.length ? { key: checkoutKey, items: remaining } : null);
+    if (notice) setTurns((prev) => [...prev, { role: 'system', text: notice }]);
   };
 
   const handleCancel = () => {
@@ -1701,9 +1699,12 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
                 <button
                   type="button"
                   onClick={() => { setDiffOpen((open) => !open); closeTools(); }}
+                  disabled={remoteSession}
                   className="chat-menu-item"
                   aria-expanded={diffOpen}
-                  title="Show this session's diff; select lines to leave a comment on them"
+                  title={remoteSession
+                    ? 'The diff is not available for chats on another node yet.'
+                    : "Show this session's diff; select lines to leave a comment on them"}
                 >
                   <FileDiff size={14} aria-hidden="true" /> Diff
                 </button>
@@ -2096,7 +2097,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
         </div>
         </div>
 
-        {diffOpen && currentProfileInfo && (
+        {diffOpen && currentProfileInfo && !remoteSession && (
           <div className="mx-auto mt-2 w-full max-w-3xl shrink-0 overflow-hidden rounded-xl border border-subtle bg-card">
             <SessionDiffPanel
               key={checkoutKey}

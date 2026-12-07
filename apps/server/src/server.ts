@@ -141,13 +141,12 @@ import { usageRollup } from './managerChat/usageRollup.js';
 import { MessagingBridge } from './managerChat/messagingBridge.js';
 import { projectRoutes } from './projectRoutes.js';
 import { chatNodes, chatRoute, configureChatRouting } from './chatRouting.js';
-import { WorkerRequestError } from './remoteChat.js';
 import { cliRouterRouter, type createCliRouterQuotaObserver } from './cliRouter.js';
 import { timed } from './serverTiming.js';
 import type { AuthHealthMonitor, AuthHealthProber } from './authHealth.js';
 import { LoginRepairError, type LoginRepairBroker, type LoginRepairs, type RepairPrincipal } from './loginRepair.js';
 import { createWorkerChatRouter } from './workerChat.js';
-import { getGitStatusCached, getGitBranchesCached, getGitLogCached, getGitWorktreesCached, getGitReviewState, getReviewChangesForHelper, getSelectedChangesForHelper, getWorktreeDiff, getBranchDiff, commitGitChanges, cliInDir, DIFF_ROUTE_DEADLINE_MS, GitDiffClientError } from './gitCache.js';
+import { getGitStatusCached, getGitBranchesCached, getGitLogCached, getGitWorktreesCached, getGitReviewState, getReviewChangesForHelper, getSelectedChangesForHelper, getWorktreeDiff, getBranchDiff, commitGitChanges, cliInDir, GitDiffClientError } from './gitCache.js';
 import { commitMessageInput, helperFallback, linkedIssueNumbers, prSummaryInput, publicSuggestion, readHelperUsage, recordHelperUsage, runHelperTask, type HelperTaskResult } from './managerChat/helperTasks.js';
 import { fetchLinkedChatIssues } from './managerChat/issueChats.js';
 import { createGitLabMergeRequest, findOpenPullRequest, publishPullRequest, updatePullRequest } from './gitPullRequest.js';
@@ -2806,7 +2805,7 @@ export function createServer(
     try {
       const route = await chatRoute(profile, nodeId, undefined, false);
       const review = route.remote
-        ? await route.remote.request<Record<string, unknown>>({ action: 'git-review', sessionId, base, whitespace })
+        ? await route.remote.request<Record<string, unknown>>({ action: 'git-review', sessionId, base })
         : await (async () => {
           const target = await resolveGitTarget(route.profileName, sessionId);
           if (target.kind === 'error') throw new Error(target.error);
@@ -2874,36 +2873,26 @@ export function createServer(
     const sessionId = sessionIdRaw as string | undefined;
     const nodeId = nodeIdRaw as string | undefined;
     const base = baseRaw as string | undefined;
-    // One end-to-end deadline for the whole request (prelude + every git call).
-    const deadline = Date.now() + DIFF_ROUTE_DEADLINE_MS;
     try {
       const route = await chatRoute(profile, nodeId, undefined, false);
+      // ponytail: diffs are read only where the worktree lives; a worker
+      // action for remote sessions is a follow-up.
+      if (route.remote) return res.status(409).json({ error: 'git_diff_remote_unavailable', message: 'Diff is not available for chats on another node yet.' });
+      const target = await resolveGitTargetReadOnly(route.profileName, sessionId);
+      if (target.kind === 'error') return res.status(target.status).json({ error: target.error });
       let result: object;
-      if (route.remote) {
-        result = await route.remote.request<object>({ action: 'git-diff', sessionId, mode, base, whitespace });
+      if (target.kind === 'read-only') {
+        result = { mode, branch: target.branch, base: null, patch: '', readOnly: true };
+      } else if (mode === 'worktree') {
+        result = { mode, base: null, ...await getWorktreeDiff(target.cwd, { whitespace }), whitespace };
       } else {
-        const target = await resolveGitTargetReadOnly(route.profileName, sessionId);
-        if (target.kind === 'error') return res.status(target.status).json({ error: target.error });
-        if (target.kind === 'read-only') {
-          result = { mode, branch: target.branch, base: null, patch: '', readOnly: true };
-        } else if (mode === 'worktree') {
-          const diff = await getWorktreeDiff(target.cwd, { whitespace, deadline });
-          result = { mode, branch: diff.branch, base: null, patch: diff.patch, truncated: diff.truncated, hiddenFiles: diff.hiddenFiles, whitespace };
-        } else {
-          const diff = await getBranchDiff(target.cwd, base, { whitespace, deadline });
-          result = { mode, branch: diff.branch, base: diff.base, patch: diff.patch, truncated: diff.truncated, hiddenFiles: diff.hiddenFiles, whitespace };
-        }
+        result = { mode, ...await getBranchDiff(target.cwd, base, { whitespace }), whitespace };
       }
       const identity = getCoordinatorIdentity(undefined, coordinatorPort);
       res.json({ ...result, ownerNodeId: route.nodeId ?? identity.node_id, ownerNodeName: route.nodeName ?? identity.display_name });
     } catch (error) {
-      // A worker's 4xx is a client error (read-only session, invalid base,
-      // unknown session), not a server fault: pass the status through.
-      if (error instanceof WorkerRequestError && error.status >= 400 && error.status < 500) {
-        return res.status(error.status).json({ error: 'git_diff_failed', message: error.message });
-      }
       if (error instanceof GitDiffClientError) return res.status(400).json({ error: 'git_diff_failed', message: error.message });
-      res.status(502).json({ error: 'Failed to read git diff', message: 'Failed to read git diff' });
+      res.status(502).json({ error: 'git_diff_failed', message: 'Failed to read git diff' });
     }
   });
 

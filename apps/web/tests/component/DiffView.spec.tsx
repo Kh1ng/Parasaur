@@ -1,8 +1,7 @@
 import { expect, test } from '@playwright/experimental-ct-react';
 import React from 'react';
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { DiffViewSafe } from '../../src/components/DiffView.js';
+import { buildRealGitRepo } from '../../src/test-utils/realGitPatches.js';
 import { THEMES } from '../../src/lib/themes.js';
 import type { DiffLineSelection } from '../../src/lib/diffComments.js';
 
@@ -30,7 +29,7 @@ const TWO_HUNK_PATCH = [
   '@@ -1,1 +1,2 @@',
   ' first context',
   '+first new',
-  '@@ -50,2 +50,2 @@',
+  '@@ -50,1 +50,2 @@',
   ' second context',
   '+second new',
   ''
@@ -56,7 +55,7 @@ const RANGE_PATCH = [
   'diff --git a/c.ts b/c.ts',
   '--- a/c.ts',
   '+++ b/c.ts',
-  '@@ -1,5 +1,5 @@',
+  '@@ -1,3 +1,5 @@',
   ' ctx1',
   '+a',
   ' ctx2',
@@ -65,10 +64,6 @@ const RANGE_PATCH = [
   ''
 ].join('\n');
 
-// Real `git diff` output (4 files, 8 hunks, edits at the very start and very
-// end of a.txt). `git diff --numstat` for it: 4/4 a.txt, 3/2 b.txt, 0/2 c.txt,
-// 1/0 d.txt -- 8 additions and 8 deletions in total.
-const REAL_PATCH = readFileSync(fileURLToPath(new URL('./fixtures/real-git.patch', import.meta.url)), 'utf8');
 
 function bigPatch(lines: number): string {
   const body = Array.from({ length: lines }, (_, i) => `+added line ${i + 1}`).join('\n');
@@ -102,27 +97,37 @@ test.describe('DiffView', () => {
     await expect(component.getByRole('button', { name: 'Show whitespace changes' })).toBeVisible();
   });
 
-  test('renders every hunk of a real multi-file git patch with numstat counts', async ({ mount }) => {
+  test('renders a real git patch with git\'s --numstat counts and every edit selectable', async ({ mount }) => {
+    const repo = buildRealGitRepo();
+    const patch = repo.patch();
+    const numstat = [...repo.numstat().values()].filter((counts): counts is [number, number] => counts !== null);
+    repo.cleanup();
     let reported: DiffLineSelection | null = null;
-    const component = await mount(<DiffViewSafe patch={REAL_PATCH} onSelectLines={(selection) => { reported = selection; }} />);
-    // Total added/removed rows match git's own --numstat for this patch.
-    await expect(component.locator('.bg-good\\/10')).toHaveCount(8);
-    await expect(component.locator('.bg-critical\\/10')).toHaveCount(8);
-    // Edits at the very start and the very end of a.txt (first and last hunk)
-    // are both present -- not just the last hunk.
-    await expect(component.getByText('line 1 EDITED AGAIN', { exact: true })).toBeVisible();
-    await expect(component.getByText('line 250 EDITED AGAIN', { exact: true })).toBeVisible();
-    await expect(component.getByText('row 11 CHANGED', { exact: true })).toBeVisible();
-    // A line in the last hunk is selectable and quotes exactly that line.
-    await component.getByRole('button', { name: 'Line 250 (new) in a.txt' }).click();
-    await component.getByRole('button', { name: /Comment on L250/ }).click();
-    expect(reported).toEqual({
-      path: 'a.txt',
-      side: 'new',
-      startLine: 250,
-      endLine: 250,
-      lines: ['+line 250 EDITED AGAIN']
-    });
+    const component = await mount(<DiffViewSafe patch={patch} onSelectLines={(selection) => { reported = selection; }} />);
+    // Rendered added/removed rows add up to git's own --numstat totals.
+    await expect(component.locator('.bg-good\\/10')).toHaveCount(numstat.reduce((sum, [added]) => sum + added, 0));
+    await expect(component.locator('.bg-critical\\/10')).toHaveCount(numstat.reduce((sum, [, removed]) => sum + removed, 0));
+    // First and last edit of a many-hunk file are both present and selectable.
+    await expect(component.getByText('line 1 EDITED', { exact: true })).toBeVisible();
+    await component.getByRole('button', { name: 'Line 301 (new) in many-hunks.txt' }).click();
+    await component.getByRole('button', { name: /Comment on L301/ }).click();
+    expect(reported).toEqual({ path: 'many-hunks.txt', side: 'new', startLine: 301, endLine: 301, lines: ['+line 300 EDITED'] });
+    // A line-ending-only change shows its CR.
+    await expect(component.getByTitle('CRLF line ending')).not.toHaveCount(0);
+  });
+
+  test('an edit next to a no-newline marker stays rendered and reachable at the row cap', async ({ mount, page }) => {
+    const repo = buildRealGitRepo();
+    const patch = repo.git(['diff', '--no-color', 'HEAD~1', 'HEAD', '--', 'no-newline-both.txt']);
+    repo.cleanup();
+    const component = await mount(<DiffViewSafe patch={patch} maxRenderedRows={2} onSelectLines={() => {}} />);
+    await expect(component.getByText('only old', { exact: true })).toBeVisible();
+    await expect(component.getByText('only new', { exact: true })).toBeVisible();
+    await expect(component.getByText('\\ No newline at end of file')).toHaveCount(2);
+    await component.getByRole('button', { name: 'Line 1 (old) in no-newline-both.txt' }).focus();
+    await page.keyboard.press('ArrowDown');
+    await expect(component.getByRole('button', { name: 'Line 1 (new) in no-newline-both.txt' })).toBeFocused();
+    await expect(component.getByRole('button', { name: 'Next rows' })).toHaveCount(0);
   });
 
   test('a removed "-- " line stays in the file and does not rename it', async ({ mount }) => {
@@ -168,35 +173,41 @@ test.describe('DiffView', () => {
     await expect(component.getByText('added line 1500')).toBeVisible();
   });
 
-  test('expanding one large file still respects the total row budget', async ({ mount }) => {
+  test('expanding one large file pages its rows under a fixed row cap', async ({ mount }) => {
     const component = await mount(
       <DiffViewSafe patch={bigPatch(5000)} collapseThreshold={400} maxRenderedRows={2000} onSelectLines={() => {}} />
     );
     await component.getByRole('button', { name: 'Show all 5000 lines in big.txt' }).click();
-    // Not all 5000 rows mount at once: the budget caps them at 2000.
-    await expect(component.locator('button[aria-label^="Line "]')).toHaveCount(2000);
-    await expect(component.getByText('added line 2000', { exact: true })).toBeVisible();
+    const rows = component.locator('button[aria-label^="Line "]');
+    await expect(rows).toHaveCount(2000);
     await expect(component.getByText('added line 2001', { exact: true })).toHaveCount(0);
-    await expect(component.getByRole('button', { name: 'Show all 5000 lines in big.txt (2000/5000 shown)' })).toBeVisible();
+    await expect(component.getByText('Rows 1–2000 of 5000')).toBeVisible();
+    // Paging never raises the number of mounted rows.
+    await component.getByRole('button', { name: 'Next rows' }).click();
+    await expect(rows).toHaveCount(2000);
+    await expect(component.getByText('added line 2001', { exact: true })).toBeVisible();
+    await expect(component.getByText('added line 1', { exact: true })).toHaveCount(0);
+    await component.getByRole('button', { name: 'Next rows' }).click();
+    await expect(rows).toHaveCount(1000);
+    await expect(component.getByText('Rows 4001–5000 of 5000')).toBeVisible();
+    await expect(component.getByRole('button', { name: 'Next rows' })).toBeDisabled();
   });
 
-  test('caps total rendered rows across many files with a show-more control', async ({ mount }) => {
+  test('pages rows across many files', async ({ mount }) => {
     const files = Array.from({ length: 6 }, (_, f) => bigPatch(400).replaceAll('big.txt', `f${f}.txt`)).join('');
     const component = await mount(<DiffViewSafe patch={files} collapseThreshold={400} maxRenderedRows={1000} />);
-    // 2 files of 400 rows fit in the 1000-row budget; f2 is partially rendered,
-    // the rest wait behind the cap instead of rendering 2,400 rows.
     await expect(component.getByText('f0.txt', { exact: true })).toBeVisible();
-    await expect(component.getByText('f1.txt', { exact: true })).toBeVisible();
-    await expect(component.getByRole('button', { name: 'Show all 400 lines in f2.txt (200/400 shown)' })).toBeVisible();
+    await expect(component.getByText('f2.txt', { exact: true })).toBeVisible();
+    await expect(component.getByText('added line 200', { exact: true })).toHaveCount(3);
     await expect(component.getByText('f3.txt', { exact: true })).toHaveCount(0);
-    await expect(component.getByRole('button', { name: 'Show 3 more files (1000/1000 rows rendered)' })).toBeVisible();
-    await component.getByRole('button', { name: /Show 3 more files/ }).click();
-    await expect(component.getByText('f3.txt', { exact: true })).toBeVisible();
+    await expect(component.getByText('Rows 1–1000 of 2400')).toBeVisible();
+    await component.getByRole('button', { name: 'Next rows' }).click();
+    // f2 continues on the next page from its 201st row.
+    await expect(component.getByText('f2.txt', { exact: true })).toBeVisible();
+    await expect(component.getByText('added line 201', { exact: true })).toHaveCount(3);
+    await expect(component.getByText('f0.txt', { exact: true })).toHaveCount(0);
     await expect(component.getByText('f4.txt', { exact: true })).toBeVisible();
     await expect(component.getByText('f5.txt', { exact: true })).toHaveCount(0);
-    await expect(component.getByRole('button', { name: 'Show 1 more file (2000/2000 rows rendered)' })).toBeVisible();
-    await component.getByRole('button', { name: /Show 1 more file/ }).click();
-    await expect(component.getByText('f5.txt', { exact: true })).toBeVisible();
   });
 
   test('selecting a range in the second hunk (split view) quotes that hunk', async ({ mount }) => {
@@ -288,7 +299,7 @@ test.describe('DiffView', () => {
     const component = await mount(
       <DiffViewSafe patch={files} collapseThreshold={400} maxRenderedRows={1000} onSelectLines={() => {}} />
     );
-    // f2 is truncated at 200 rows; f3+ are not mounted at all.
+    // The first page ends at f2's 200th row; f3+ are not mounted.
     const last = component.getByRole('button', { name: 'Line 200 (new) in f2.txt' });
     await last.focus();
     await expect(last).toBeFocused();
