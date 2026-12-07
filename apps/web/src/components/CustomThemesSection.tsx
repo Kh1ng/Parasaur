@@ -1,10 +1,10 @@
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { Check, Copy, Download, Pencil, Plus, AlertTriangle, Trash2, Upload } from 'lucide-react';
 import {
-  AA_CONTRAST_MIN, exportThemeFile, importThemeFile, MAX_CUSTOM_THEMES, MAX_NAME_LENGTH,
-  parseColor, textOnPageContrast, uniqueThemeId,
+  AA_CONTRAST_MIN, contrastWarnings, exportThemeFile, importThemeFile, MAX_CUSTOM_THEMES, MAX_IMPORT_BYTES,
+  MAX_NAME_LENGTH, parseColor, uniqueThemeId,
 } from '../lib/customThemes.js';
-import { applyCustomTheme, applyThemeSelection, BUILTIN_TOKENS, THEMES, THEME_TOKENS, toTriplet, tripletToHex, type CustomTheme, type ThemeToken } from '../lib/themes.js';
+import { applyCustomTheme, applyThemeSelection, BUILTIN_TOKENS, DEFAULT_THEME, isTheme, THEMES, THEME_TOKENS, toTriplet, tripletToHex, type CustomTheme, type ThemeToken } from '../lib/themes.js';
 import { useUiStore } from '../store/uiStore.js';
 
 /** Editable tokens with their UI names. */
@@ -15,6 +15,15 @@ const TOKEN_GROUPS: { title: string; entries: readonly (readonly [ThemeToken, st
   { title: 'Buttons', entries: [['accent', 'Accent'], ['accent-fill', 'Accent fill'], ['on-fill', 'Text on fill'], ['critical-fill', 'Critical fill']] },
   { title: 'Chart series', entries: THEME_TOKENS.slice(18).map((token) => [token, `Series ${Number(token.slice(7))}`] as const) },
 ];
+
+// Fixed colours, independent of the theme being previewed: the editor and the
+// reset control must stay readable (and cancellable) whatever the draft does
+// to the rest of the app, including a white-on-white theme.
+const PANEL_STYLE = { backgroundColor: '#141414', borderColor: '#3a3a3a', color: '#e8e8e2' } as const;
+const PANEL_INPUT_STYLE = { backgroundColor: '#0d0d0d', borderColor: '#4a4a4a', color: '#f2f2ec' } as const;
+const PANEL_PRIMARY_STYLE = { backgroundColor: '#1e62b4', color: '#ffffff' } as const;
+const PANEL_SECONDARY_STYLE = { borderColor: '#4a4a4a', color: '#e8e8e2' } as const;
+const WARNING_STYLE = { color: '#fab219' } as const;
 
 interface Draft {
   theme: CustomTheme;
@@ -31,13 +40,16 @@ function downloadThemeFile(theme: CustomTheme): void {
 }
 
 /** Create, edit, import and export custom themes. Editing applies the draft
- * live so the Settings page itself is the preview. */
+ * live so the Settings page itself is the preview; an imported theme opens
+ * here instead of applying, so nothing reaches the app unreadable without
+ * the contrast warnings in view. */
 export function CustomThemesSection() {
-  const { theme, customThemes, saveCustomThemes, setTheme } = useUiStore();
+  const { theme, customThemes, storageError, saveCustomThemes, setTheme } = useUiStore();
   const [draft, setDraft] = useState<Draft | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [baseId, setBaseId] = useState<string>(`builtin:${THEMES[0].id}`);
-  const fileInputId = useId();
+  const controlsId = useId();
+  const fileInput = useRef<HTMLInputElement>(null);
 
   // The draft is applied live; closing the editor restores the selection.
   useEffect(() => {
@@ -62,25 +74,32 @@ export function CustomThemesSection() {
     setError(null);
     const base = baseTokens();
     const label = `${base.label} copy`.slice(0, MAX_NAME_LENGTH);
+    // The id is provisional: it is recomputed from the store at save time.
     setDraft({ isNew: true, theme: { id: uniqueThemeId(label, customThemes), label, scheme: base.scheme, tokens: base.tokens } });
   }
 
   function importFile(file: File): void {
+    if (file.size > MAX_IMPORT_BYTES) {
+      setError(`File is larger than ${MAX_IMPORT_BYTES} bytes.`);
+      return;
+    }
     file.text().then((text) => {
       const result = importThemeFile(text);
       if ('error' in result) {
         setError(result.error);
         return;
       }
-      if (customThemes.length >= MAX_CUSTOM_THEMES) {
+      // Read the store now, not the list this callback was created with:
+      // themes deleted meanwhile must not come back with the import.
+      const { customThemes: current } = useUiStore.getState();
+      if (current.length >= MAX_CUSTOM_THEMES) {
         setError(`At most ${MAX_CUSTOM_THEMES} custom themes can be stored.`);
         return;
       }
-      const theme: CustomTheme = { ...result.theme, id: uniqueThemeId(result.theme.label, customThemes) };
-      const list = [...customThemes, theme];
-      saveCustomThemes(list);
-      setTheme(theme.id);
       setError(null);
+      // Preview in the editor rather than applying: the contrast warnings
+      // are in view, and nothing is saved until Save.
+      setDraft({ isNew: true, theme: { ...result.theme, id: uniqueThemeId(result.theme.label, current) } });
     }).catch(() => setError('Could not read the file.'));
   }
 
@@ -91,19 +110,23 @@ export function CustomThemesSection() {
       setError('The theme needs a name.');
       return;
     }
-    if (draft.isNew && customThemes.length >= MAX_CUSTOM_THEMES) {
+    const { customThemes: current, saveCustomThemes: commit } = useUiStore.getState();
+    // Compute the id here, from the store as it is now: a draft whose id was
+    // taken while it was open must not be silently dropped by the dedupe.
+    const asNew = draft.isNew || !current.some((entry) => entry.id === draft.theme.id);
+    if (asNew && current.length >= MAX_CUSTOM_THEMES) {
       setError(`At most ${MAX_CUSTOM_THEMES} custom themes can be stored.`);
       return;
     }
-    const saved: CustomTheme = { ...draft.theme, label };
-    const list = draft.isNew ? [...customThemes, saved] : customThemes.map((entry) => (entry.id === saved.id ? saved : entry));
-    saveCustomThemes(list);
+    const saved: CustomTheme = { ...draft.theme, label, id: asNew ? uniqueThemeId(label, current) : draft.theme.id };
+    commit(asNew ? [...current, saved] : current.map((entry) => (entry.id === saved.id ? saved : entry)));
     setDraft(null);
     setError(null);
   }
 
   function deleteTheme(id: string): void {
-    saveCustomThemes(customThemes.filter((entry) => entry.id !== id));
+    const { customThemes: current, saveCustomThemes: commit } = useUiStore.getState();
+    commit(current.filter((entry) => entry.id !== id));
     if (draft?.theme.id === id) setDraft(null);
   }
 
@@ -114,17 +137,17 @@ export function CustomThemesSection() {
     setDraft({ ...draft, theme: { ...draft.theme, tokens: { ...draft.theme.tokens, [token]: toTriplet(rgb) } } });
   }
 
-  const contrast = draft ? textOnPageContrast(draft.theme) : null;
+  const warnings = draft ? contrastWarnings(draft.theme.tokens) : [];
 
   return (
     <div className="mt-4 border-t border-subtle pt-3">
       <h4 className="text-sm font-semibold text-primary">Custom themes</h4>
-      <p className="mt-0.5 text-xs text-muted">Duplicate a theme, edit its colours, or import a Parasaur or VS Code theme file.</p>
+      <p className="mt-0.5 text-xs text-muted">Duplicate a theme, edit its colours, or import a Parasaur or VS Code theme file. Imports open here for review before they are saved.</p>
 
       <div className="mt-2 flex flex-wrap items-center gap-2">
-        <label className="sr-only" htmlFor={`${fileInputId}-base`}>Theme to duplicate</label>
+        <label className="sr-only" htmlFor={`${controlsId}-base`}>Theme to duplicate</label>
         <select
-          id={`${fileInputId}-base`}
+          id={`${controlsId}-base`}
           value={baseId}
           onChange={(event) => setBaseId(event.target.value)}
           className="rounded-md border border-subtle bg-card px-2 py-1.5 text-sm text-primary"
@@ -146,15 +169,18 @@ export function CustomThemesSection() {
           <Plus size={14} aria-hidden="true" />
           Duplicate
         </button>
-        <label
-          htmlFor={fileInputId}
-          className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-subtle px-3 py-1.5 text-sm text-secondary hover:bg-overlay/5"
+        {/* A real button drives the hidden input: the import control is a
+          keyboard tab stop, unlike a display:none file input behind a label. */}
+        <button
+          type="button"
+          onClick={() => fileInput.current?.click()}
+          className="inline-flex items-center gap-1.5 rounded-md border border-subtle px-3 py-1.5 text-sm text-secondary hover:bg-overlay/5"
         >
           <Upload size={14} aria-hidden="true" />
           Import
-        </label>
+        </button>
         <input
-          id={fileInputId}
+          ref={fileInput}
           type="file"
           accept="application/json,.json"
           className="hidden"
@@ -164,22 +190,26 @@ export function CustomThemesSection() {
             event.target.value = '';
           }}
         />
+        {!isTheme(theme) && (
+          // Always readable: solid fill and fixed colours, not theme tokens.
+          <button
+            type="button"
+            onClick={() => setTheme(DEFAULT_THEME)}
+            style={PANEL_PRIMARY_STYLE}
+            className="rounded-md px-3 py-1.5 text-sm"
+          >
+            Use built-in {THEMES[0].label}
+          </button>
+        )}
       </div>
 
-      {error && <p role="alert" className="mt-2 text-sm text-critical">{error}</p>}
+      {(error ?? storageError) && <p role="alert" className="mt-2 text-sm text-critical">{error ?? storageError}</p>}
 
       {customThemes.length > 0 && (
         <ul className="mt-3 space-y-1.5">
           {customThemes.map((custom) => (
             <li key={custom.id} className="flex items-center justify-between gap-2">
-              <button
-                type="button"
-                aria-pressed={theme === custom.id}
-                onClick={() => setTheme(custom.id)}
-                className={`flex-1 truncate rounded-md border px-2 py-1.5 text-left text-sm ${theme === custom.id ? 'border-transparent bg-accent-fill text-on-fill' : 'border-subtle text-secondary hover:bg-overlay/5'}`}
-              >
-                {custom.label}
-              </button>
+              <span className="flex-1 truncate rounded-md border border-subtle px-2 py-1.5 text-sm text-secondary">{custom.label}</span>
               <button type="button" aria-label={`Edit ${custom.label}`} onClick={() => { setError(null); setDraft({ isNew: false, theme: { ...custom, tokens: { ...custom.tokens } } }); }} className="rounded-md border border-subtle p-1.5 text-secondary hover:bg-overlay/5">
                 <Pencil size={14} aria-hidden="true" />
               </button>
@@ -195,59 +225,65 @@ export function CustomThemesSection() {
       )}
 
       {draft && (
-        <div className="mt-3 rounded-md border border-subtle bg-raised p-3">
+        <div className="mt-3 rounded-md border p-3" style={PANEL_STYLE}>
           <div className="flex flex-wrap items-center gap-2">
-            <label className="sr-only" htmlFor={`${fileInputId}-name`}>Theme name</label>
+            <label className="sr-only" htmlFor={`${controlsId}-name`}>Theme name</label>
             <input
-              id={`${fileInputId}-name`}
+              id={`${controlsId}-name`}
               value={draft.theme.label}
               maxLength={MAX_NAME_LENGTH}
               onChange={(event) => setDraft({ ...draft, theme: { ...draft.theme, label: event.target.value } })}
-              className="min-w-0 flex-1 rounded-md border border-subtle bg-card px-2 py-1.5 text-sm text-primary"
+              style={PANEL_INPUT_STYLE}
+              className="min-w-0 flex-1 rounded-md border px-2 py-1.5 text-sm"
             />
-            <label className="sr-only" htmlFor={`${fileInputId}-scheme`}>Scheme</label>
+            <label className="sr-only" htmlFor={`${controlsId}-scheme`}>Scheme</label>
             <select
-              id={`${fileInputId}-scheme`}
+              id={`${controlsId}-scheme`}
               value={draft.theme.scheme}
               onChange={(event) => setDraft({ ...draft, theme: { ...draft.theme, scheme: event.target.value === 'light' ? 'light' : 'dark' } })}
-              className="rounded-md border border-subtle bg-card px-2 py-1.5 text-sm text-primary"
+              style={PANEL_INPUT_STYLE}
+              className="rounded-md border px-2 py-1.5 text-sm"
             >
               <option value="dark">Dark</option>
               <option value="light">Light</option>
             </select>
-            <button type="button" onClick={saveDraft} className="inline-flex items-center gap-1.5 rounded-md bg-accent-fill px-3 py-1.5 text-sm text-on-fill">
+            <button type="button" onClick={saveDraft} style={PANEL_PRIMARY_STYLE} className="inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm">
               <Check size={14} aria-hidden="true" />
               Save
             </button>
-            <button type="button" onClick={() => setDraft(null)} className="rounded-md border border-subtle px-3 py-1.5 text-sm text-secondary hover:bg-overlay/5">
+            <button type="button" onClick={() => setDraft(null)} style={PANEL_SECONDARY_STYLE} className="rounded-md border px-3 py-1.5 text-sm">
               Cancel
             </button>
           </div>
 
-          <p className="mt-2 flex items-center gap-1.5 text-xs text-muted">
+          <p className="mt-2 flex items-center gap-1.5 text-xs">
             <Copy size={12} aria-hidden="true" />
-            Live preview: the app shows this theme while you edit.
+            Live preview: the app shows this theme while you edit. Nothing is saved until Save.
           </p>
-          {contrast !== null && contrast < AA_CONTRAST_MIN && (
-            <p role="alert" className="mt-1 flex items-center gap-1.5 text-xs text-warning">
+          {warnings.map((warning) => (
+            <p key={warning} role="alert" className="mt-1 flex items-center gap-1.5 text-xs" style={WARNING_STYLE}>
               <AlertTriangle size={12} aria-hidden="true" />
-              Primary text on the page is {contrast.toFixed(2)}:1, below the WCAG AA minimum of {AA_CONTRAST_MIN}:1.
+              {warning}
             </p>
+          ))}
+          {warnings.length === 0 && (
+            <p className="mt-1 text-xs">All text pairs meet the {AA_CONTRAST_MIN}:1 WCAG AA minimum.</p>
           )}
 
           {TOKEN_GROUPS.map((group) => (
             <div key={group.title} className="mt-3">
-              <p className="text-xs font-medium text-secondary">{group.title}</p>
+              <p className="text-xs font-medium">{group.title}</p>
               <div className="mt-1 grid grid-cols-2 gap-x-3 gap-y-1.5 sm:grid-cols-3">
                 {group.entries.map(([token, label]) => (
-                  <label key={token} className="flex items-center justify-between gap-2 text-xs text-secondary">
+                  <label key={token} className="flex items-center justify-between gap-2 text-xs">
                     {label}
                     <input
                       type="color"
                       aria-label={`${draft.theme.label}: ${label}`}
                       value={tripletToHex(draft.theme.tokens[token]) ?? '#000000'}
                       onChange={(event) => setColor(token, event.target.value)}
-                      className="h-6 w-8 cursor-pointer rounded border border-subtle bg-transparent p-0.5"
+                      style={{ borderColor: '#4a4a4a' }}
+                      className="h-6 w-8 cursor-pointer rounded border bg-transparent p-0.5"
                     />
                   </label>
                 ))}
