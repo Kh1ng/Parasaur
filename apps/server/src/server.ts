@@ -2392,27 +2392,63 @@ export function createServer(
   // Message-text search over the stored session logs (one store, no copy).
   // Same surface as the other chat routes: authenticated above, and the
   // worker route guard answers 409 on execution workers like chat listing.
-  // Archived chats only match when explicitly asked for. Read-only, so no
-  // mutation limiter; the query/result caps bound the scan instead.
-  app.get('/api/manager-chat/search', async (req, res) => {
-    const query = typeof req.query.q === 'string' ? req.query.q : '';
-    if (!query.trim()) {
-      res.status(400).json({ error: 'Missing required query parameter: q' });
+  // Archived chats only match when explicitly asked for. The scan is
+  // rate-limited and single-flight (one scan at a time; a newer request
+  // aborts the one in flight, and a closed request aborts its own scan), and
+  // the query/result caps inside searchChatMessages bound each scan.
+  const searchLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: 20,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'rate_limited', message: 'Too many searches. Retry in a minute.' }
+  });
+  let activeChatScan: AbortController | null = null;
+  app.get('/api/manager-chat/search', searchLimiter, async (req, res) => {
+    const rawQuery = req.query.q;
+    if (typeof rawQuery !== 'string' || rawQuery.trim() === '') {
+      res.status(400).json({ error: 'invalid_query', message: 'Provide a non-empty q query parameter.' });
       return;
     }
-    if (query.length > MAX_CHAT_SEARCH_QUERY_LENGTH) {
-      res.status(400).json({ error: `Query too long: maximum ${MAX_CHAT_SEARCH_QUERY_LENGTH} characters` });
+    if (rawQuery.length > MAX_CHAT_SEARCH_QUERY_LENGTH) {
+      res.status(400).json({ error: 'invalid_query', message: `q must be at most ${MAX_CHAT_SEARCH_QUERY_LENGTH} characters.` });
       return;
     }
-    const profile = typeof req.query.profile === 'string' && req.query.profile ? req.query.profile : undefined;
+    // An absent profile means all projects; a supplied one must be a single
+    // well-formed name (repeated/empty/over-long values are rejected instead
+    // of silently widening the scan to every project).
+    let profile: string | undefined;
+    if (req.query.profile !== undefined) {
+      const value = req.query.profile;
+      if (typeof value !== 'string' || value.length === 0 || value.length > 128 || value.trim() !== value || /[\x00-\x1f\x7f]/.test(value)) {
+        res.status(400).json({ error: 'invalid_profile', message: 'profile must be a single project name of at most 128 characters.' });
+        return;
+      }
+      profile = value;
+    }
     const includeArchived = req.query.includeArchived === 'true' || req.query.includeArchived === '1';
+    const controller = new AbortController();
+    let clientGone = false;
+    const onClose = () => { clientGone = true; controller.abort(); };
+    req.on('close', onClose);
+    // One scan at a time: a new request supersedes the one in flight.
+    const previous = activeChatScan;
+    activeChatScan = controller;
+    previous?.abort();
     try {
-      res.json(await searchChatMessages(query, { profile, includeArchived }));
+      res.json(await searchChatMessages(rawQuery, { profile, includeArchived, signal: controller.signal }));
     } catch (error) {
-      res.status(502).json({
-        error: 'Failed to search chat history',
-        message: error instanceof Error ? error.message : String(error)
-      });
+      if (clientGone || res.writableEnded) return; // the caller disconnected mid-scan
+      if (controller.signal.aborted) {
+        // Superseded by a newer search on an open connection: answer it.
+        res.status(503).json({ error: 'search_superseded', message: 'Superseded by a newer search.' });
+        return;
+      }
+      // Stable error code, no internals: messages can embed filesystem paths.
+      res.status(502).json({ error: 'search_failed', message: 'Failed to search chat history' });
+    } finally {
+      req.off('close', onClose);
+      if (activeChatScan === controller) activeChatScan = null;
     }
   });
 

@@ -8,7 +8,7 @@
  */
 import { readFileSync } from 'node:fs';
 import type { RecordedUsageReport, RecordedUsageRow } from '@git-agent-harness/contracts';
-import { addUsageMeasurements, emptyUsageMeasurements, observeUsage } from '@git-agent-harness/shared';
+import { addUsageMeasurements, emptyUsageMeasurements, findTextMatches, observeUsage, searchableMessageText, snippetAround } from '@git-agent-harness/shared';
 import { createHash } from 'node:crypto';
 import type { ComputeOutputCatalog, ComputeOutputEntry } from '@git-agent-harness/contracts';
 import { createServer } from 'node:http';
@@ -39,7 +39,9 @@ import type {
   ChatPrSummary,
   ChatPreviewInfo,
   ChatReclaimResult,
+  ChatSearchMatch,
   ChatSearchResponse,
+  ChatSearchResult,
   ChatSessionProjectGroup,
   ChatSessionSummary,
   ChatSessionView,
@@ -176,6 +178,8 @@ export function isMockScenarioName(value: unknown): value is MockScenarioName {
 }
 
 interface ConversationState {
+  profile: string;
+  sessionId: string | null;
   turns: ChatTranscriptTurn[];
   cursor: number;
   streaming: NonNullable<ChatSessionView['streaming']> | null;
@@ -523,8 +527,10 @@ function conversationKey(profile: string, sessionId?: string): string {
   return sessionKey(profile, sessionId ?? 'default');
 }
 
-function freshConversation(): ConversationState {
-  return {
+function freshConversation(profile: string, sessionId: string | null): ConversationState {
+  const conversation: ConversationState = {
+    profile,
+    sessionId,
     turns: [],
     cursor: 0,
     streaming: null,
@@ -533,6 +539,16 @@ function freshConversation(): ConversationState {
     steers: [],
     reconnectResumed: false
   };
+  // Seed the fixture session's conversation with a searchable needle, so the
+  // rail search and find bar have real hits to land on.
+  if (profile === 'fixture' && sessionId === 'mock-session-1') {
+    conversation.turns.push(
+      { role: 'user', text: 'Where did we leave the zebra migration notes?', timestamp: FIXED_NOW, seq: 1 } satisfies ChatTranscriptTurn,
+      { role: 'assistant', text: 'The migration notes are in docs/zebra.md — see the checklist there.', backend: 'codex', model: 'gpt-5.3-codex', usage: null, timestamp: FIXED_NOW + 1, seq: 2 } satisfies ChatTranscriptTurn
+    );
+    conversation.cursor = 2;
+  }
+  return conversation;
 }
 
 function seededSession(): ChatSessionSummary {
@@ -691,7 +707,11 @@ function createState(scenario: MockScenarioName, reset: number, previewOrigin?: 
       [session.id, session],
       ...seededCrossProjectSessions().map((seeded) => [seeded.id, seeded] as const)
     ]),
-    conversations: new Map(),
+    // Seed the fixture session's conversation eagerly so rail message search
+    // has a hit in a chat other than the open default conversation.
+    conversations: new Map<string, ConversationState>([
+      [conversationKey('fixture', 'mock-session-1'), freshConversation('fixture', 'mock-session-1')]
+    ]),
     previews,
     timers: new Set()
   };
@@ -891,7 +911,7 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
     const key = conversationKey(profile, sessionId);
     let conversation = state.conversations.get(key);
     if (!conversation) {
-      conversation = freshConversation();
+      conversation = freshConversation(profile, sessionId ?? null);
       state.conversations.set(key, conversation);
     }
     return conversation;
@@ -1105,7 +1125,9 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
           requestId: message.requestId,
           profile: message.profile,
           ...(message.sessionId ? { sessionId: message.sessionId } : {}),
-          turns: conversation.turns,
+          // Turns carry their stable log position (seq) so search-result
+          // targets can scroll to a message by id, not array index.
+          turns: conversation.turns.map((turn, index) => ({ ...turn, seq: turn.seq ?? index + 1 })),
           cursor: conversation.cursor,
           streaming: conversation.streaming,
           permission: conversation.permission
@@ -2244,8 +2266,42 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
   });
   app.get('/api/manager-chat/search', (req, res) => {
     if (state.scenario === 'rest-error') return jsonError(res, 503, 'Mock REST failure', 'Mock chat search unavailable');
-    const query = bodyString(req.query.q) ?? '';
-    res.json({ query, results: [], truncated: false } satisfies ChatSearchResponse);
+    const query = bodyString(req.query.q);
+    if (!query || !query.trim()) return jsonError(res, 400, 'invalid_query', 'Provide a non-empty q query parameter.');
+    if (query.length > 200) return jsonError(res, 400, 'invalid_query', 'q must be at most 200 characters.');
+    const profile = req.query.profile === undefined ? undefined : bodyString(req.query.profile);
+    if (req.query.profile !== undefined && (!profile || profile.length > 128)) {
+      return jsonError(res, 400, 'invalid_profile', 'profile must be a single project name of at most 128 characters.');
+    }
+    const includeArchived = req.query.includeArchived === 'true' || req.query.includeArchived === '1';
+    // Same searchable-text boundary as the real server: rendered message text
+    // (markdown link destinations are not displayed) and tool-card titles.
+    const needle = query.trim();
+    const results: ChatSearchResult[] = [];
+    for (const conversation of state.conversations.values()) {
+      if (profile !== undefined && conversation.profile !== profile) continue;
+      const session = conversation.sessionId ? state.sessions.get(conversation.sessionId) : undefined;
+      if (!includeArchived && session && session.outcome !== 'live') continue;
+      const matches: ChatSearchMatch[] = [];
+      conversation.turns.forEach((turn, index) => {
+        if (matches.length >= 20) return;
+        const seq = turn.seq ?? index + 1;
+        const text = turn.role === 'tool' && turn.tool ? (turn.tool.title ?? '') : searchableMessageText(turn.text);
+        const [hit] = findTextMatches(text, needle, 1);
+        if (hit) matches.push({ seq, index, snippet: snippetAround(text, hit.index, hit.text.length) });
+      });
+      if (matches.length === 0) continue;
+      results.push({
+        profile: conversation.profile,
+        sessionId: conversation.sessionId ?? 'default',
+        title: session?.title ?? null,
+        branch: session?.branch ?? '',
+        outcome: session?.outcome ?? 'live',
+        matches
+      });
+      if (results.length >= 25) break;
+    }
+    res.json({ query: needle, results, truncated: false } satisfies ChatSearchResponse);
   });
   app.get('/api/manager-chat/sessions/all', (_req, res) => {
     if (state.scenario === 'rest-error') return jsonError(res, 503, 'Mock REST failure', 'Mock session list unavailable');

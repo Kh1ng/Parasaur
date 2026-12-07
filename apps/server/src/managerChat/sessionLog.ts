@@ -19,7 +19,6 @@ import {
   existsSync,
   createWriteStream
 } from 'node:fs';
-import { readFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import type {
   ChatSessionEvent,
@@ -66,6 +65,10 @@ function parseEventLine(line: string): ChatSessionEvent | null {
   }
 }
 
+/** Parse one JSONL log line, skipping malformed ones. Exported so async
+ * scanners can parse in bounded chunks and yield inside a large log. */
+export const parseLogLine = parseEventLine;
+
 /** Read the full log, skipping malformed lines. Returns events in order. */
 export function readLog(profile: string, opts: SessionLogOptions = {}): ChatSessionEvent[] {
   const path = chatLogPath(profile, opts);
@@ -73,8 +76,8 @@ export function readLog(profile: string, opts: SessionLogOptions = {}): ChatSess
   return parseLogText(readFileSync(path, 'utf8'));
 }
 
-/** Parse JSONL log text, skipping malformed lines. Shared by the sync and
- * async readers so both accept exactly the same lines. */
+/** Parse JSONL log text, skipping malformed lines. Shared by the sync reader
+ * and the chunked async scanners so both accept exactly the same lines. */
 export function parseLogText(text: string): ChatSessionEvent[] {
   const events: ChatSessionEvent[] = [];
   for (const line of text.split('\n')) {
@@ -82,19 +85,6 @@ export function parseLogText(text: string): ChatSessionEvent[] {
     if (event) events.push(event);
   }
   return events;
-}
-
-/** Async read of the full log for read-only scans (e.g. chat search) that
- * must not block the event loop on a large history: the file read is off the
- * loop and the caller yields between sessions. Missing log = no events. */
-export async function readLogAsync(profile: string, opts: SessionLogOptions = {}): Promise<ChatSessionEvent[]> {
-  const path = chatLogPath(profile, opts);
-  try {
-    return parseLogText(await readFile(path, 'utf8'));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-    throw error;
-  }
 }
 
 /** Append a batch of events to the log. */
@@ -341,6 +331,10 @@ export function foldSession(
  * consumers like chat search can fold safely. */
 export function foldEvents(events: ChatSessionEvent[]): Omit<ChatSessionView, 'profile'> {
   const turns: ChatTranscriptTurn[] = [];
+  // Tool-call position by call id: the pending event is replaced in place by
+  // its completed/failed update. A Map keeps the fold linear -- a findIndex
+  // scan per tool/call event made folding large logs quadratic.
+  const toolTurnByCallId = new Map<string, number>();
   let streaming: ChatSessionView['streaming'] = null;
   let cursor = events.reduce((highest, event) => Math.max(highest, event.seq), 0);
   let partialText = '';
@@ -357,11 +351,11 @@ export function foldEvents(events: ChatSessionEvent[]): Omit<ChatSessionView, 'p
       case 'turn/end':
         if (openTurn === e.turn) {
           if ((e.reason.kind === 'interrupted' || e.reason.kind === 'cancelled') && partialText) {
-            turns.push({ role: 'assistant', text: partialText, timestamp: e.timestamp });
+            turns.push({ role: 'assistant', text: partialText, timestamp: e.timestamp, seq: e.seq });
             // A deliberate cancel is distinguishable from a crash repair:
             // mark it explicitly in the rendered transcript.
             if (e.reason.kind === 'cancelled') {
-              turns.push({ role: 'system', text: '[cancelled]', timestamp: e.timestamp });
+              turns.push({ role: 'system', text: '[cancelled]', timestamp: e.timestamp, seq: e.seq });
             }
           }
           openTurn = null;
@@ -371,7 +365,7 @@ export function foldEvents(events: ChatSessionEvent[]): Omit<ChatSessionView, 'p
         break;
       case 'user/message':
         if (e.source === 'prompt' || e.source === 'steer') {
-          turns.push({ role: 'user', text: e.text, timestamp: e.timestamp });
+          turns.push({ role: 'user', text: e.text, timestamp: e.timestamp, seq: e.seq });
         }
         break;
       case 'assistant/chunk':
@@ -382,6 +376,7 @@ export function foldEvents(events: ChatSessionEvent[]): Omit<ChatSessionView, 'p
           role: 'assistant',
           text: e.text,
           timestamp: e.timestamp,
+          seq: e.seq,
           backend: e.backend,
           model: e.model,
           usage: e.usage, nodeId: e.nodeId, nodeName: e.nodeName
@@ -391,11 +386,11 @@ export function foldEvents(events: ChatSessionEvent[]): Omit<ChatSessionView, 'p
       case 'tool/call': {
         // Slice 3: latest event per toolCallId wins -- the pending event is
         // replaced in place by its completed/failed update.
-        const existing = turns.findIndex((t) => t.tool?.toolCallId === e.toolCallId);
         const turn: ChatTranscriptTurn = {
           role: 'tool',
           text: e.summary ?? e.title,
           timestamp: e.timestamp,
+          seq: e.seq,
           tool: {
             toolCallId: e.toolCallId,
             name: e.name,
@@ -406,12 +401,16 @@ export function foldEvents(events: ChatSessionEvent[]): Omit<ChatSessionView, 'p
             summary: e.summary
           }
         };
-        if (existing >= 0) turns[existing] = turn;
-        else turns.push(turn);
+        const existing = toolTurnByCallId.get(e.toolCallId);
+        if (existing !== undefined) turns[existing] = turn;
+        else {
+          toolTurnByCallId.set(e.toolCallId, turns.length);
+          turns.push(turn);
+        }
         break;
       }
       case 'permission/request':
-        turns.push({ role: 'system', text: `[permission requested] ${e.title}`, timestamp: e.timestamp });
+        turns.push({ role: 'system', text: `[permission requested] ${e.title}`, timestamp: e.timestamp, seq: e.seq });
         permission = {
           turn: e.turn,
           permissionId: e.permissionId,
@@ -424,40 +423,43 @@ export function foldEvents(events: ChatSessionEvent[]): Omit<ChatSessionView, 'p
         turns.push({
           role: 'system',
           text: permissionDecisionText(e),
-          timestamp: e.timestamp
+          timestamp: e.timestamp,
+          seq: e.seq
         });
         if (permission?.permissionId === e.permissionId) permission = null;
         break;
       case 'tool/result':
-        turns.push({ role: 'system', text: `[${e.name}] ${e.text}`, timestamp: e.timestamp });
+        turns.push({ role: 'system', text: `[${e.name}] ${e.text}`, timestamp: e.timestamp, seq: e.seq });
         break;
       case 'harness/error':
-        turns.push({ role: 'system', text: `[error] ${e.text}`, timestamp: e.timestamp });
+        turns.push({ role: 'system', text: `[error] ${e.text}`, timestamp: e.timestamp, seq: e.seq });
         break;
       case 'human/command':
         if (turns.at(-1)?.role !== 'assistant' || turns.at(-1)?.text !== e.result) {
-          turns.push({ role: 'system', text: `/${e.command} ${e.result}`.trim(), timestamp: e.timestamp });
+          turns.push({ role: 'system', text: `/${e.command} ${e.result}`.trim(), timestamp: e.timestamp, seq: e.seq });
         }
         break;
       case 'handoff':
         turns.push({
           role: 'system',
           text: `[handoff: ${e.from} → ${e.to}] ${e.reason}`,
-          timestamp: e.timestamp
+          timestamp: e.timestamp,
+          seq: e.seq
         });
         break;
       case 'skills/applied':
         turns.push({
           role: 'system',
           text: `[skills · ${e.backend} · ${e.source}] ${e.skills.length > 0 ? e.skills.map((skill) => `${skill.id}@${skill.version}`).join(', ') : 'none'}`,
-          timestamp: e.timestamp
+          timestamp: e.timestamp,
+          seq: e.seq
         });
         break;
       case 'compaction/start':
       case 'compaction/end':
         break;
       case 'compaction/summary':
-        turns.push({ role: 'system', text: `Compacted: ${e.summary}`, timestamp: e.timestamp });
+        turns.push({ role: 'system', text: `Compacted: ${e.summary}`, timestamp: e.timestamp, seq: e.seq });
         break;
     }
   }

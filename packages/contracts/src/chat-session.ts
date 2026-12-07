@@ -280,6 +280,10 @@ export interface ChatTranscriptTurn {
   role: 'user' | 'assistant' | 'system' | 'tool';
   text: string;
   timestamp: number;
+  /** Log position (event seq) of the event that produced this turn. Stable
+   * across compaction and new messages, so search results and scroll targets
+   * can point at a message by seq instead of a shifting array index. */
+  seq?: number;
   nodeId?: string;
   nodeName?: string;
   /** Present on assistant turns: which backend + model produced this reply. */
@@ -386,14 +390,13 @@ export interface ChatSessionProjectGroup {
 
 /** One message-text hit in a chat search (GET /api/manager-chat/search). */
 export interface ChatSearchMatch {
-  /** Position of the message in the chat's rendered transcript (0-based),
-   * so the client can scroll straight to it. */
+  /** Log position (event seq) of the message this hit belongs to -- the
+   * stable identity the client scrolls to. */
+  seq: number;
+  /** Position of the message in the chat's rendered transcript (0-based). */
   index: number;
-  role: ChatTranscriptTurn['role'];
   /** Short context window around this hit, trimmed with ellipses. */
   snippet: string;
-  /** The matched text in its original casing. */
-  match: string;
 }
 
 /** One chat with message-text hits, plus the session identity needed to open it. */

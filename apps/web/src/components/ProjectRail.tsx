@@ -33,8 +33,9 @@ export function ProjectRail({
   sessions: ChatSessionSummary[];
   selectedSessionId: string | null;
   onSelect: (profile: string | null, nodeId?: string) => void;
-  /** Open a chat; `focusMessageIndex` scrolls the conversation to that transcript message. */
-  onSessionSelect: (sessionId: string | null, focusMessageIndex?: number) => void;
+  /** Open a chat; `focusMessage` scrolls the conversation to that transcript
+   * message, identified by its stable log position (seq). */
+  onSessionSelect: (sessionId: string | null, focusMessage?: { seq: number; index: number }) => void;
   sessionsError: boolean;
   onRetrySessions: () => void;
   onProjectAdded: (profile: ProjectSummary) => void;
@@ -73,26 +74,42 @@ export function ProjectRail({
 
   // Message-text search over the stored chat history, debounced per keystroke.
   // Archived chats match too (the same query filters the archive list below).
+  // Results are cleared on every query/project change and a response is only
+  // accepted for the profile it was requested for, so a stale hit can never be
+  // clicked under a different project. The previous request is aborted in the
+  // effect cleanup (the server also keeps a single scan in flight).
   const [messageResults, setMessageResults] = useState<ChatSearchResponse | null>(null);
+  const [messageSearchError, setMessageSearchError] = useState(false);
+  const [searchNonce, setSearchNonce] = useState(0);
   const messageSearchRef = useRef(0);
   useEffect(() => {
     const trimmed = query.trim();
-    if (!trimmed) {
-      messageSearchRef.current += 1;
-      setMessageResults(null);
-      return;
-    }
     const requestId = ++messageSearchRef.current;
+    setMessageResults(null);
+    setMessageSearchError(false);
+    if (!trimmed) return;
+    const controller = new AbortController();
     const timer = setTimeout(() => {
-      gahApi.searchChats(trimmed, { profile: currentProfile, includeArchived: true })
-        .then((response) => { if (messageSearchRef.current === requestId) setMessageResults(response); })
-        .catch(() => { if (messageSearchRef.current === requestId) setMessageResults(null); });
+      gahApi.searchChats(trimmed, { profile: currentProfile, includeArchived: true, signal: controller.signal })
+        .then((response) => {
+          if (messageSearchRef.current !== requestId || controller.signal.aborted) return;
+          setMessageResults(response);
+          setMessageSearchError(false);
+        })
+        .catch(() => {
+          if (messageSearchRef.current !== requestId || controller.signal.aborted) return;
+          setMessageResults(null);
+          setMessageSearchError(true);
+        });
     }, 300);
-    return () => clearTimeout(timer);
-  }, [query, currentProfile]);
-  const openMessageResult = (result: ChatSearchResponse['results'][number], matchIndex?: number) => {
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [query, currentProfile, searchNonce]);
+  const openMessageResult = (result: ChatSearchResponse['results'][number], match?: ChatSearchResponse['results'][number]['matches'][number]) => {
+    // Guard against a stale result from another project: never open a session
+    // id under a profile it was not returned for.
+    if (result.profile !== currentProfile) return;
     // The default conversation has no session id in the rail.
-    onSessionSelect(result.sessionId === 'default' ? null : result.sessionId, matchIndex);
+    onSessionSelect(result.sessionId === 'default' ? null : result.sessionId, match ? { seq: match.seq, index: match.index } : undefined);
   };
 
   const pendingAction = useUiStore((state) => state.pendingAction);
@@ -198,8 +215,13 @@ export function ProjectRail({
           </BoundedCollection>
         </nav>
 
-        {query.trim() !== '' && messageResults && messageResults.results.length > 0 && (
-          <div className="mt-2 border-t border-subtle pt-2" aria-label="Message matches">
+        {query.trim() !== '' && messageSearchError && (
+          <p role="alert" className="mt-2 border-t border-subtle px-2 pt-2 text-[11px] leading-relaxed text-critical">
+            Message search failed. <button type="button" className="underline" onClick={() => setSearchNonce((n) => n + 1)}>Retry</button>
+          </p>
+        )}
+        {query.trim() !== '' && !messageSearchError && messageResults && messageResults.results.length > 0 && (
+          <div className="mt-2 border-t border-subtle pt-2">
             <h4 className="flex items-center gap-1 px-2 pb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">
               <Search size={12} aria-hidden="true" />
               In messages · {messageResults.results.length} {messageResults.results.length === 1 ? 'chat' : 'chats'}
@@ -217,7 +239,7 @@ export function ProjectRail({
                   </button>
                   {result.matches.slice(0, 5).map((match, matchIndex) => (
                     <button key={matchIndex} type="button"
-                      onClick={() => openMessageResult(result, match.index)}
+                      onClick={() => openMessageResult(result, match)}
                       className="block w-full rounded-md px-4 py-1 text-left hover:bg-overlay/5"
                       title="Open this chat at the message">
                       <span className="block truncate text-[11px] text-muted">
@@ -227,6 +249,9 @@ export function ProjectRail({
                       </span>
                     </button>
                   ))}
+                  {result.matches.length > 5 && (
+                    <p className="px-4 py-0.5 text-[11px] text-muted">+{result.matches.length - 5} more in this chat</p>
+                  )}
                 </div>
               ))}
             </nav>
