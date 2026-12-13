@@ -26,6 +26,9 @@ export function workerChatConnection(registry: RegistryService, nodeId: string, 
     assertRegistration();
     if (!response.ok) {
       await response.body?.cancel();
+      if (body.action === 'run-scheduled' && response.status === 400) {
+        throw new Error('Worker rejected scheduled chat. Check its version and task settings.');
+      }
       throw new Error(`Worker chat request failed (${response.status}). Check this node's profile and backend readiness.`);
     }
     return response;
@@ -55,7 +58,8 @@ export function workerChatConnection(registry: RegistryService, nodeId: string, 
           });
           let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
           try {
-            const response = await post({ action: 'run', requestId, backend, backendInstance, sessionId, ...(scheduled ? { scheduled } : {}), prompt: input.prompt, history: input.history, model: input.model, reasoningEffort: input.reasoningEffort }, abort.signal);
+            // Older workers reject the unknown action before starting an agent.
+            const response = await post({ action: scheduled ? 'run-scheduled' : 'run', requestId, backend, backendInstance, sessionId, prompt: input.prompt, history: input.history, model: input.model, reasoningEffort: input.reasoningEffort }, abort.signal);
             if (!response.headers.get('content-type')?.startsWith('application/x-ndjson') || !response.body) throw new Error('Worker does not support chat streaming. Update the worker.');
             reader = response.body.getReader();
             const decoder = new TextDecoder();

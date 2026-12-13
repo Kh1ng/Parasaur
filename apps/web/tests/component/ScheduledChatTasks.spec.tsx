@@ -16,6 +16,12 @@ test('the list refreshes a finished run on its own and says permission requests 
   await page.clock.install();
   await page.routeWebSocket('**/ws*', (socket) => socket.close());
   await page.route('**/api/**', (route) => route.fulfill({ json: { nodes: [], sessions: [] } }));
+  await page.route('**/api/projects', (route) => route.fulfill({ json: [
+    { name: 'remote', display_name: 'Worker project', node_id: 'worker', chat_profile: 'gah-node:worker:remote' }
+  ] }));
+  await page.route('**/api/scheduled-chat-tasks/task-1/run', route => route.fulfill({
+    status: 409, json: { error: 'scheduled_task_too_soon', message: 'Wait before running again.' }
+  }));
   let outcome: 'running' | 'succeeded' = 'running';
   let overlapped = false;
   await page.route('**/api/scheduled-chat-tasks', (route) => {
@@ -41,6 +47,11 @@ test('the list refreshes a finished run on its own and says permission requests 
   outcome = 'succeeded';
   await page.clock.fastForward(15_000);
   await expect(component.getByText('succeeded', { exact: true })).toBeVisible();
+  await component.getByRole('button', { name: 'Run now' }).click();
+  await page.clock.fastForward(15_000);
+  await expect(component.getByRole('alert')).toHaveText('Wait before running again.');
   await component.getByRole('button', { name: 'New scheduled prompt' }).click();
+  await component.getByRole('combobox', { name: 'Project', exact: true }).selectOption('gah-node:worker:remote');
+  await expect(component.getByRole('combobox', { name: 'Project', exact: true })).toHaveValue('gah-node:worker:remote');
   await expect(component.getByText(/unattended tool use/i)).toHaveCount(0);
 });

@@ -690,6 +690,7 @@ export function createAcpBackend(
        * a model picker (e.g. Claude's bridge) throw in selectModel; that's
        * expected and degrades to the backend's default. */
       model?: string | null;
+      scheduledSignal?: AbortSignal;
       /** Structured tool-call stream (slice 3). */
       onToolCall?: (tool: {
         toolCallId: string;
@@ -717,7 +718,8 @@ export function createAcpBackend(
   ): Promise<{ reply: string; model: string | null; usage: ChatUsage | null }> {
     const { key: gahProfile } = conversation;
     const state = await connect(conversation, input.cwd);
-    if (input.model && input.model !== state.currentModelId && state.models.some((m) => m.id === input.model)) {
+    input.scheduledSignal?.throwIfAborted();
+    if (!input.scheduledSignal && input.model && input.model !== state.currentModelId && state.models.some((m) => m.id === input.model)) {
       await selectModel(state, input.model);
     }
     if (
@@ -735,6 +737,17 @@ export function createAcpBackend(
       state.knownHistory = [];
       missingHistory = input.history;
     }
+    input.scheduledSignal?.throwIfAborted();
+    if (input.scheduledSignal && input.model && state.currentModelId !== input.model) {
+      if (!state.models.some(model => model.id === input.model)) {
+        throw new Error(`Scheduled model '${input.model}' is not available in this ${label} session.`);
+      }
+      await selectModel(state, input.model);
+      if (state.currentModelId !== input.model) {
+        throw new Error(`Could not select scheduled model '${input.model}' in this ${label} session.`);
+      }
+    }
+    input.scheduledSignal?.throwIfAborted();
     const slashCommand = commandName(input.prompt) !== null;
     const command = commandName(input.prompt);
     // ponytail: ACP cannot inject roleful history ahead of a native command;

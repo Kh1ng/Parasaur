@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Info, Loader2 } from 'lucide-react';
-import type { ChatNodeInfo, ChatSessionSummary, ProfileSummary, ScheduledChatRunOutcome, ScheduledChatSchedule, ScheduledChatTask, ScheduledChatTaskInput, ScheduledChatTaskList } from '@git-agent-harness/contracts';
+import type { ChatNodeInfo, ChatSessionSummary, ProfileSummary, ProjectSummary, ScheduledChatRunOutcome, ScheduledChatSchedule, ScheduledChatTask, ScheduledChatTaskInput, ScheduledChatTaskList } from '@git-agent-harness/contracts';
 import { gahApi, scheduledChatTasksApi } from '../api/client.js';
 import { useWsReconnectRefresh } from '../hooks/useWsReconnectRefresh.js';
 import { useUiStore } from '../store/uiStore.js';
@@ -81,6 +81,8 @@ export function ScheduledChatTasksSection({ configuredProfiles, onOpenChat }: { 
   const openChatSession = useUiStore((state) => state.openChatSession);
   const [list, setList] = useState<ScheduledChatTaskList | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [catalog, setCatalog] = useState<ProjectSummary[]>([]);
   const [editing, setEditing] = useState<ScheduledChatTask | 'new' | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [saving, setSaving] = useState(false);
@@ -103,6 +105,14 @@ export function ScheduledChatTasksSection({ configuredProfiles, onOpenChat }: { 
   }, []);
   useWsReconnectRefresh(load);
 
+  useEffect(() => {
+    let current = true;
+    gahApi.getProjects().then(projects => { if (current && Array.isArray(projects)) setCatalog(projects); }, () => {});
+    return () => { current = false; };
+  }, []);
+  const projectNames = new Map(configuredProfiles.map(project => [project.name, project.display_name || project.name]));
+  for (const project of catalog) projectNames.set(project.chat_profile, project.display_name || project.name);
+
   const profile = draft?.profile;
   const backend = draft?.backend;
   useEffect(() => {
@@ -114,24 +124,26 @@ export function ScheduledChatTasksSection({ configuredProfiles, onOpenChat }: { 
   }, [profile, backend]);
 
   const act = async (work: () => Promise<unknown>) => {
+    setActionError(null);
     try {
       await work();
-      setError(null);
     } catch (failure) {
-      setError(message(failure));
+      setActionError(message(failure));
     }
     await load();
   };
 
   const startEdit = (task: ScheduledChatTask | 'new') => {
+    setActionError(null);
     setEditing(task);
-    setDraft(draftFrom(task === 'new' ? null : task, configuredProfiles[0]?.name ?? ''));
+    setDraft(draftFrom(task === 'new' ? null : task, projectNames.keys().next().value ?? ''));
   };
 
   const save = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!draft || !editing) return;
     setSaving(true);
+    setActionError(null);
     try {
       if (editing === 'new') await scheduledChatTasksApi.create(inputFrom(draft));
       else await scheduledChatTasksApi.update(editing.id, inputFrom(draft));
@@ -139,7 +151,7 @@ export function ScheduledChatTasksSection({ configuredProfiles, onOpenChat }: { 
       setDraft(null);
       await load();
     } catch (failure) {
-      setError(message(failure));
+      setActionError(message(failure));
     } finally {
       setSaving(false);
     }
@@ -159,12 +171,13 @@ export function ScheduledChatTasksSection({ configuredProfiles, onOpenChat }: { 
           <h3 id="scheduled-tasks-title" className="text-sm font-semibold text-primary">Scheduled prompts</h3>
           <p className="text-xs text-muted mt-1">Sends a prompt to manager chat on a schedule, on the backend and model you pick here. Every permission request in a scheduled run waits for you, even when the chat permission mode is Bypass, and a request left unanswered for 5 minutes cancels the run. A run stops after 60 minutes. Five failed or cancelled runs in a row pause the task.</p>
         </div>
-        {!editing && <button type="button" className="btn-secondary px-3 py-1.5 text-xs" disabled={full || readOnly || configuredProfiles.length === 0} onClick={() => startEdit('new')}>New scheduled prompt</button>}
+        {!editing && <button type="button" className="btn-secondary px-3 py-1.5 text-xs" disabled={full || readOnly || projectNames.size === 0} onClick={() => startEdit('new')}>New scheduled prompt</button>}
       </div>
       {list?.unavailable && <p role="alert" className="text-sm text-critical">{list.unavailable}</p>}
       {!!list?.quarantined && <p role="alert" className="text-sm text-critical">{list.quarantined} stored task{list.quarantined === 1 ? ' is' : 's are'} invalid and will not run. They are kept under "quarantined" in the server's scheduled-chat-tasks.json for repair.</p>}
       {full && <p className="text-xs text-muted">At most {limits?.maxTasks} scheduled prompts. Delete one to add another.</p>}
       {error && <p role="alert" className="text-sm text-critical">{error}</p>}
+      {actionError && <p role="alert" className="text-sm text-critical">{actionError}</p>}
 
       {editing && draft && (
         <form onSubmit={save} className="space-y-3 border border-subtle rounded-md p-3">
@@ -174,7 +187,8 @@ export function ScheduledChatTasksSection({ configuredProfiles, onOpenChat }: { 
           <div className="grid gap-3 sm:grid-cols-2">
             <label className="block text-xs text-secondary">Project
               <select className={inputClass} value={draft.profile} onChange={(event) => set({ profile: event.target.value, target: { kind: 'new' }, nodeId: null })}>
-                {configuredProfiles.map(item => <option key={item.name} value={item.name}>{item.display_name || item.name}</option>)}
+                {!projectNames.has(draft.profile) && <option value={draft.profile}>{draft.profile}</option>}
+                {[...projectNames].map(([id, label]) => <option key={id} value={id}>{label}</option>)}
               </select>
             </label>
             <label className="block text-xs text-secondary">Run in
@@ -248,7 +262,7 @@ export function ScheduledChatTasksSection({ configuredProfiles, onOpenChat }: { 
                     {task.suspendedReason ? <StatusBadge tone="critical" label="Suspended" /> : !task.enabled && <StatusBadge tone="unknown" label="Paused" />}
                   </span>
                 </div>
-                <p className="text-xs text-secondary">{task.profile} · {BACKEND_NAMES[task.backend] ?? task.backend}{task.model ? ` / ${task.model}` : ''} · {task.target.kind === 'new' ? 'new chat each run' : 'continues one chat'} · {describe(task.schedule)}</p>
+                <p className="text-xs text-secondary">{projectNames.get(task.profile) ?? task.profile} · {BACKEND_NAMES[task.backend] ?? task.backend}{task.model ? ` / ${task.model}` : ''} · {task.target.kind === 'new' ? 'new chat each run' : 'continues one chat'} · {describe(task.schedule)}</p>
                 {task.suspendedReason && <p className="text-xs text-critical break-words">{task.suspendedReason}</p>}
                 <p className="text-xs text-muted">Next run: {task.nextRunAt ? <time dateTime={task.nextRunAt}>{new Date(task.nextRunAt).toLocaleString()}</time> : 'none'}
                   {task.retryAt && <> · retry after a failure: <time dateTime={task.retryAt}>{new Date(task.retryAt).toLocaleString()}</time></>}</p>

@@ -61,6 +61,8 @@ export interface ManagerAdapter extends ManagerBackendInfo {
       cwd?: string;
       /** Model override for this conversation (WP2 sessions). */
       model?: string | null;
+      /** Scheduled dispatch must stop on abort and enforce its model pin. */
+      scheduledSignal?: AbortSignal;
       /** Per-session reasoning effort (WP2 sessions); backends without the
        * control ignore it rather than failing the turn. */
       reasoningEffort?: string | null;

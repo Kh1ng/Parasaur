@@ -5,7 +5,7 @@
  */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -13,9 +13,9 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
 import type { ScheduledChatTask } from '@git-agent-harness/contracts';
-import { archiveChatSession, cancelManagerChatTurn, createChatSession, sendManagerChatMessage, updateChatSession } from './ManagerChatManager.js';
-import { loadLog } from './sessionLog.js';
-import { chatSessionStoreOptions, getSession } from './chatSessions.js';
+import { archiveChatSession, cancelManagerChatTurn, createChatSession, respondManagerChatPermission, sendManagerChatMessage, updateChatSession } from './ManagerChatManager.js';
+import { chatLogPath, loadLog } from './sessionLog.js';
+import { chatSessionStoreOptions, getSession, storeSession } from './chatSessions.js';
 import { scheduledChatDeps } from './scheduledChatRunner.js';
 import { createAcpBackend, hermesSpawnSpec } from './acpAdapter.js';
 import { resolveAdapter } from './registry.js';
@@ -146,6 +146,63 @@ test('an unanswered permission request cancels the whole scheduled turn, even un
   assert.equal(result.chat?.title, 'Nightly');
 });
 
+test('scheduled permission approves only a single request', { timeout: 30_000 }, async t => {
+  const chat = await createChatSession(profile, 'claude', null, 'One-time permission test');
+  const once = { optionId: 'once', kind: 'allow_once', name: 'Allow once' };
+  const always = { optionId: 'always', kind: 'allow_always', name: 'Always allow' };
+  const runTurn: typeof claude.runTurn = async (_conversation, input) => {
+    const choice = await input.requestPermission!({ title: 'Read README?', locations: [], options: [once, always] });
+    assert.equal(choice, once.optionId);
+    return { reply: 'done', model: null, usage: null };
+  };
+  t.mock.method(claude, 'runTurn', runTurn);
+  const result = await sendManagerChatMessage(profile, 'hello', undefined, chat.id, undefined, undefined, {
+    onPermission: async event => {
+      assert.deepEqual(event.options, [once]);
+      assert.equal(await respondManagerChatPermission(profile, chat.id, event.permissionId, always.optionId), false);
+      assert.equal(await respondManagerChatPermission(profile, chat.id, event.permissionId, once.optionId), true);
+    },
+    scheduled: { backend: 'claude', model: null, historyLimit: 40, permissionTimeoutMs: 1_000, signal: hooks().signal }
+  });
+  assert.equal(result.cancelled, false);
+});
+
+test('a failed timeout journal write still cancels the scheduled turn', { timeout: 30_000 }, async t => {
+  const chat = await createChatSession(profile, 'claude', null, 'Timeout journal test');
+  const path = chatLogPath(profile, { sessionId: chat.id });
+  const backup = path + '.test-backup';
+  let moved = false;
+  const restore = () => {
+    if (!moved) return;
+    rmSync(path, { recursive: true });
+    renameSync(backup, path);
+    moved = false;
+  };
+  t.after(restore);
+  const logError = t.mock.method(console, 'error', (message: string) => {
+    if (message === '[managerChat] could not record permission timeout:') restore();
+  });
+  const result = await sendManagerChatMessage(profile, ask, undefined, chat.id, undefined, undefined, {
+    onPermission: async () => {
+      renameSync(path, backup);
+      mkdirSync(path);
+      moved = true;
+    },
+    scheduled: { backend: 'claude', model: null, historyLimit: 40, permissionTimeoutMs: 300, signal: hooks().signal }
+  });
+  assert.equal(result.cancelled, true);
+  assert.equal(logError.mock.callCount(), 1);
+  assert.ok(events(chat.id).some(event => event.type === 'turn/end' && event.reason.kind === 'cancelled'));
+});
+
+test('scheduled ACP dispatch refuses a model unavailable in the actual session', { timeout: 30_000 }, async () => {
+  const chat = await createChatSession(profile, 'claude', null, 'Unavailable model test');
+  await assert.rejects(sendManagerChatMessage(profile, 'hello', undefined, chat.id, undefined, undefined, {
+    scheduled: { backend: 'claude', model: 'missing-model', historyLimit: 40, permissionTimeoutMs: 200, signal: hooks().signal }
+  }), /scheduled model.*not available/i);
+  assert.ok(!events(chat.id).some(event => event.type === 'assistant/message'));
+});
+
 test('a continued chat runs on the pinned backend whatever the chat was switched to', { timeout: 30_000 }, async () => {
   const chat = await createChatSession(profile, 'claude');
   // What any paired device can do through ordinary chat controls.
@@ -195,6 +252,22 @@ test('a scheduled run aborted while queued behind another turn never reaches the
   assert.ok(!events(chat.id).some(event => event.type === 'user/message' && event.text.includes('scheduled hello')));
 });
 
+test('a queued scheduled run suspends if the chat moved while it waited', { timeout: 30_000 }, async () => {
+  const chat = await createChatSession(profile, 'claude', null, 'Move while queued');
+  const human = sendManagerChatMessage(profile, 'do a dangerous thing', 'human-turn', chat.id);
+  await until(() => events(chat.id).some(event => event.type === 'permission/request'));
+  const scheduled = sendManagerChatMessage(profile, 'scheduled hello', undefined, chat.id, undefined, undefined, {
+    scheduled: { backend: 'claude', model: null, historyLimit: 40, permissionTimeoutMs: 200, expectedNodeId: chat.nodeId ?? null, signal: hooks().signal }
+  });
+  const refused = assert.rejects(scheduled, { name: 'ScheduledChatTargetError', permanent: true, message: /moved to another node/ });
+  storeSession({ ...getSession(profile, chat.id, chatSessionStoreOptions)!, nodeId: 'new-worker' }, chatSessionStoreOptions);
+  await cancelManagerChatTurn(profile, chat.id);
+  await human;
+  await refused;
+  assert.equal(getSession(profile, chat.id, chatSessionStoreOptions)?.nodeId, 'new-worker');
+  assert.ok(!events(chat.id).some(event => event.type === 'user/message' && event.text.includes('scheduled hello')));
+});
+
 test('a scheduled run blocked in a lookup still ends when aborted', { timeout: 30_000 }, async () => {
   const controller = new AbortController();
   const blocked = scheduledChatDeps({ resolveProject: () => new Promise(() => undefined) }).run(task(), hooks(controller.signal));
@@ -214,7 +287,9 @@ test('retention archives a chat only as its run left it; a renamed or used chat 
   const used = await runOnce();
   updateChatSession(profile, renamed.sessionId, { title: 'Mine now' });
   await sendManagerChatMessage(profile, 'a follow-up', 'user-turn', used.sessionId);
-  const closeTerminal = t.mock.method(terminals, 'closeKey');
+  const closeTerminal = t.mock.method(terminals, 'closeKey', async (_key: string) => {
+    assert.throws(() => updateChatSession(profile, untouched.sessionId, { title: 'Late rename' }), /being archived/);
+  });
   assert.equal(await deps.retire(profile, untouched), 'archived');
   assert.equal(await deps.retire(profile, renamed), 'kept');
   assert.equal(await deps.retire(profile, used), 'kept');

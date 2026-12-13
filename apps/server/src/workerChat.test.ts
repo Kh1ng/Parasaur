@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import express from 'express';
 import type { ProfileSummary } from '@git-agent-harness/contracts';
-import type { ManagerAdapter } from './managerChat/registry.js';
+import { resolveAdapter, type ManagerAdapter } from './managerChat/registry.js';
 import { createWorkerChatRouter } from './workerChat.js';
 import { workerChatConnection } from './remoteChat.js';
 import { RegistryService } from './registryService.js';
@@ -110,6 +110,74 @@ test('remote agent runs only in the worker profile and streams permission, steer
     await connection.request({ action: 'prepare', backend: 'claude', sessionId: 'test-session' });
     assert.throws(() => workerChatConnection(registry, 'worker', 'not-declared', profile), /not registered/);
     await assert.rejects(workerChatConnection(registry, 'worker', 'demo', { ...profile, web_url: 'https://other-gitlab.test/team/repo' }).request({ action: 'prepare', backend: 'claude', sessionId: 'test-session' }), /409/);
+});
+
+test('scheduled dispatch requires a worker that supports it and stops on disconnect during setup', { timeout: 10_000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'gah-worker-scheduled-'));
+  const profile: ProfileSummary = {
+    ...JSON.parse(readFileSync(new URL('../tests/fixtures/gah/responses/profile-list.json', import.meta.url), 'utf8'))[0],
+    name: 'demo', local_path: root
+  };
+  let legacy = true;
+  let entered!: () => void;
+  let resume!: () => void;
+  let closed!: () => void;
+  let completed!: () => void;
+  const setup = new Promise<void>(resolve => { entered = resolve; });
+  const release = new Promise<void>(resolve => { resume = resolve; });
+  const disconnected = new Promise<void>(resolve => { closed = resolve; });
+  const settled = new Promise<void>(resolve => { completed = resolve; });
+  let dispatched = 0;
+  const adapter: ManagerAdapter = {
+    ...resolveAdapter('claude'),
+    async runTurn() {
+      dispatched++;
+      return { reply: 'unexpected dispatch', model: null, usage: null };
+    }
+  };
+  const app = express();
+  app.use(express.json());
+  app.use('/api/worker-chat', (req, res, next) => {
+    if (legacy && req.body.action === 'run-scheduled') return void res.status(400).json({ error: 'Unknown worker chat action.' });
+    if (req.body.action === 'run-scheduled') res.once('close', () => closed());
+    next();
+  });
+  app.use('/api/worker-chat', createWorkerChatRouter({
+    node: { role: 'worker', central_url: 'https://central.test' }, nodeId: 'worker', profiles: async () => [profile],
+    adapter: async (_backend, _profile, _instance, scheduled) => {
+      if (!legacy) assert.equal(scheduled, true);
+      entered();
+      await release;
+      completed();
+      return adapter;
+    }
+  }));
+  const server = createServer(app);
+  t.after(async () => {
+    resume();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    rmSync(root, { recursive: true, force: true });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const registry = new RegistryService(join(root, 'registry.json'));
+  registry.registerNode({ node_id: 'worker', display_name: 'Worker', advertised_url: `http://127.0.0.1:${address.port}`, version: '0.1.0', schema_digest: COORDINATOR_SCHEMA_DIGEST, transport_mode: 'loopback', secret_ref: 'env:WORKER_CHAT_TEST_TOKEN', profiles: ['demo'] });
+  const remote = workerChatConnection(registry, 'worker', 'demo', profile).adapter('claude', undefined, null, true);
+  const send = () => remote.runTurn({ key: 'demo', profile: 'demo' }, { prompt: 'hello', history: [], onChunk() {}, onToolResult() {} });
+  await assert.rejects(send(), /rejected scheduled chat/);
+
+  legacy = false;
+  const turn = assert.rejects(send());
+  await setup;
+  const cancel = assert.rejects(remote.cancelTurn('demo'), /409/);
+  await disconnected;
+  resume();
+  await settled;
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await Promise.all([turn, cancel]);
+  assert.equal(dispatched, 0);
 });
 
 test('a worker opens a worktree-less PR chat in its checkout (#1276)', async (t) => {

@@ -11,8 +11,8 @@
  *   that offers no choice, so nothing falls back to a mutable selection.
  * - A continued chat must still be on the node it was on at save time, and
  *   only recent history replays.
- * - Lookups and preparation stop when the run is aborted, and a turn aborted
- *   before it reaches the provider never reaches it.
+ * - Read-only lookups can stop waiting on abort. In-flight workspace changes
+ *   settle before releasing the chat. An aborted run cannot start a turn.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -81,16 +81,19 @@ export function scheduledChatDeps(options: { permissionTimeoutMs?: number; resol
       try {
         const current = await inspect({ ...task, nodeId: task.target.kind === 'session' ? null : task.nodeId }, hooks.signal);
         if (current.nodeId !== task.nodeId) throw refuse('The chat moved to another node since the task was saved.');
+        hooks.signal.throwIfAborted();
         const sessionId = task.target.kind === 'session'
           ? task.target.sessionId
-          : (await abortable(createChatSession(task.profile, task.backend, task.model, task.name, undefined, task.nodeId ?? undefined), hooks.signal)).id;
+          : (await createChatSession(task.profile, task.backend, task.model, task.name, undefined, task.nodeId ?? undefined)).id;
         hooks.onSession(sessionId);
+        hooks.signal.throwIfAborted();
         let reason: string | undefined;
         const timeoutMs = options.permissionTimeoutMs ?? SCHEDULED_PERMISSION_TIMEOUT_MS;
         const requestId = `scheduled-${randomUUID()}`;
         const result = await sendManagerChatMessage(task.profile, task.prompt, requestId, sessionId, undefined, task.nodeId ?? undefined, {
           scheduled: {
             permissionTimeoutMs: timeoutMs, backend: task.backend, model: task.model, historyLimit: SCHEDULED_HISTORY_LIMIT, signal: hooks.signal,
+            ...(task.target.kind === 'session' ? { expectedNodeId: task.nodeId } : {}),
             onPermissionTimeout: () => { reason = 'A permission request went unanswered, so the run was cancelled.'; }
           }
         }).finally(() => publishChatUpdated(task.profile, sessionId, requestId));
