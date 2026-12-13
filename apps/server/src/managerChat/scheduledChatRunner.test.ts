@@ -17,9 +17,10 @@ import { archiveChatSession, cancelManagerChatTurn, createChatSession, respondMa
 import { chatLogPath, loadLog } from './sessionLog.js';
 import { chatSessionStoreOptions, getSession, storeSession } from './chatSessions.js';
 import { scheduledChatDeps } from './scheduledChatRunner.js';
-import { createAcpBackend, hermesSpawnSpec } from './acpAdapter.js';
+import { claudeSpawnSpec, createAcpBackend, hermesSpawnSpec } from './acpAdapter.js';
 import { resolveAdapter } from './registry.js';
 import { terminalKey, terminals } from '../terminals.js';
+import { checkScheduledClaudePolicy } from './scheduledClaudePolicy.js';
 
 const fixtures = resolve(dirname(fileURLToPath(import.meta.url)), '../../tests/fixtures');
 const profile = 'scheduled-runner';
@@ -29,11 +30,14 @@ let gateway: http.Server;
 const savedEnv = { ...process.env };
 const claude = resolveAdapter('claude');
 const originalClaude = { ...claude };
-const fixtureAcp = createAcpBackend('Claude', () => ({ ...hermesSpawnSpec(), claudeBridge: true }));
+const fixtureAcp = createAcpBackend('Claude', () => ({
+  ...hermesSpawnSpec(), claudeSettingsSdk: join(stateDir, 'fixture-settings.mjs')
+}));
 const ask = 'ask permission {"kind":"edit","path":"README.md"}';
 
 before(async () => {
   stateDir = mkdtempSync(join(tmpdir(), 'gah-scheduled-runner-'));
+  writeFileSync(join(stateDir, 'fixture-settings.mjs'), 'export const resolveSettings = async () => ({ effective: {} });');
   const checkout = join(stateDir, 'checkout');
   execFileSync('mkdir', ['-p', checkout]);
   for (const args of [['init', '--quiet', '--initial-branch=main'], ['config', 'user.email', 'test@gah'], ['config', 'user.name', 'gah test']]) execFileSync('git', args, { cwd: checkout });
@@ -197,6 +201,32 @@ test('a failed timeout journal write still cancels the scheduled turn', { timeou
   assert.ok(events(chat.id).some(event => event.type === 'turn/end' && event.reason.kind === 'cancelled'));
 });
 
+test('scheduled Claude refuses settings that can override supervised permissions', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'gah-scheduled-claude-policy-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const config = join(root, 'config');
+  const cwd = join(root, 'project');
+  mkdirSync(config);
+  mkdirSync(join(cwd, '.claude'), { recursive: true });
+  const env = { PATH: process.env.PATH, HOME: root, CLAUDE_CONFIG_DIR: config };
+  const sdkPath = claudeSpawnSpec().claudeSettingsSdk!;
+  const signal = new AbortController().signal;
+
+  writeFileSync(join(config, 'settings.json'), JSON.stringify({ permissions: { deny: ['Bash'] } }));
+  await checkScheduledClaudePolicy(sdkPath, cwd, env, signal);
+
+  writeFileSync(join(config, 'settings.json'), JSON.stringify({
+    hooks: { PermissionRequest: [{ hooks: [{ type: 'command', command: 'true' }] }] }
+  }));
+  await assert.rejects(checkScheduledClaudePolicy(sdkPath, cwd, env, signal), /requires an approval policy/);
+
+  // OS-managed files belong to the host. Substitute the SDK's returned
+  // policy for this case so the test does not touch any host configuration.
+  const managedSDK = join(root, 'managed.mjs');
+  writeFileSync(managedSDK, 'export const resolveSettings = async () => ({ effective: { allowManagedPermissionRulesOnly: true } });');
+  await assert.rejects(checkScheduledClaudePolicy(managedSDK, cwd, env, signal), /requires an approval policy/);
+});
+
 test('scheduled ACP conversations do not reuse the interactive provider session', { timeout: 30_000 }, async () => {
   const chat = await createChatSession(profile, 'claude', null, 'Separate provider sessions');
   await sendManagerChatMessage(profile, 'report provider session', undefined, chat.id);
@@ -209,7 +239,7 @@ test('scheduled ACP conversations do not reuse the interactive provider session'
   assert.match(replies[0], /^\d+:mock-\d+$/);
   const scheduled = /^(\d+:mock-\d+):default:(.+)$/.exec(replies[1]);
   assert.ok(scheduled);
-  assert.deepEqual(JSON.parse(scheduled[2]), { settings: { permissions: { ask: ['*'] } } });
+  assert.deepEqual(JSON.parse(scheduled[2]), { settings: { permissions: { ask: ['*'] }, disableAllHooks: true } });
   assert.match(replies[2], /^\d+:mock-\d+$/);
   const processes = replies.map(reply => reply.split(':', 1)[0]);
   assert.equal(new Set(processes).size, 3);

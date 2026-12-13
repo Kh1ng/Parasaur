@@ -137,6 +137,8 @@ test('scheduled dispatch requires a worker that supports it and stops on disconn
     }
   };
   let holdConfirmation = false;
+  let closeAfterConfirmation = false;
+  let closeAdmission: (() => void) | undefined;
   let confirming!: () => void;
   let confirmationClosed!: () => void;
   const confirmation = new Promise<void>(resolve => { confirming = resolve; });
@@ -147,6 +149,7 @@ test('scheduled dispatch requires a worker that supports it and stops on disconn
     if (holdConfirmation && req.body.action === 'start-scheduled') {
       res.once('close', confirmationClosed);
       confirming();
+      if (closeAfterConfirmation) closeAdmission?.();
       return;
     }
     if (legacy) {
@@ -155,7 +158,10 @@ test('scheduled dispatch requires a worker that supports it and stops on disconn
       if (req.body.action === 'run-scheduled') legacyLaunches++;
       return void res.status(400).json({ error: 'Unknown worker chat action.' });
     }
-    if (req.body.action === 'prepare-scheduled-turn') res.once('close', () => closed());
+    if (req.body.action === 'prepare-scheduled-turn') {
+      res.once('close', () => closed());
+      closeAdmission = () => res.destroy();
+    }
     next();
   });
   app.use('/api/worker-chat', createWorkerChatRouter({
@@ -218,6 +224,10 @@ test('scheduled dispatch requires a worker that supports it and stops on disconn
   await remote.cancelTurn('demo').catch(() => {});
   await Promise.all([stopping, closedConfirmation]);
   assert.equal(dispatched, 2, 'cancellation aborts an outstanding confirmation request');
+
+  closeAfterConfirmation = true;
+  await assert.rejects(send(), /terminated|disconnected/i);
+  assert.equal(dispatched, 2, 'loss of the ready stream aborts an outstanding confirmation request');
 });
 
 test('a worker opens a worktree-less PR chat in its checkout (#1276)', async (t) => {

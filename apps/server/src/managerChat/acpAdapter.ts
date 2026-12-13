@@ -24,6 +24,7 @@ import type { ChatTranscriptTurn, ChatUsage } from '@git-agent-harness/contracts
 import type { PermissionAsk } from './permissionPolicy.js';
 import { agentChildEnv } from './childEnv.js';
 import { terminateProcessTree } from '../gahCli.js';
+import { checkScheduledClaudePolicy } from './scheduledClaudePolicy.js';
 
 export interface ManagerCommandInfo {
   name: string;
@@ -49,7 +50,7 @@ export interface SpawnSpec {
   command: string;
   args: string[];
   env?: Record<string, string>;
-  claudeBridge?: true;
+  claudeSettingsSdk?: string;
   /** Set by backends with a bundled SDK fallback (#1507): true when this
    * spawn runs the bundled binary because no CLI is installed. Recorded on
    * the connection it starts, so each cached connection reports its own
@@ -254,7 +255,7 @@ interface ProfileConnection {
   client: AcpClient;
   sessionId: string;
   scheduled: boolean;
-  claudeBridge?: true;
+  claudeBridge: boolean;
   /** Working directory for new ACP sessions. The server's cwd for the
    * default per-profile conversation; a session's worktree for session-bound
    * turns (WP2) -- which is what makes a worktree interchangeable between
@@ -457,10 +458,11 @@ export function codexSpawnSpec(runtime?: { executable: string; state_root: strin
 }
 
 export function claudeSpawnSpec(runtime?: { executable: string; state_root: string | null }): SpawnSpec {
+  const bridge = resolveBinScript('@agentclientprotocol/claude-agent-acp');
   return {
     command: 'node',
-    args: [resolveBinScript('@agentclientprotocol/claude-agent-acp')],
-    claudeBridge: true,
+    args: [bridge],
+    claudeSettingsSdk: createRequire(bridge).resolve('@anthropic-ai/claude-agent-sdk'),
     ...(runtime ? { env: {
       CLAUDE_CODE_EXECUTABLE: runtime.executable,
       ...(runtime.state_root ? { HOME: runtime.state_root, CLAUDE_CONFIG_DIR: path.join(runtime.state_root, '.claude') } : {})
@@ -555,7 +557,7 @@ export function createAcpBackend(
       mcpServers: [],
       // Claude evaluates deny, then ask, then allow. Add an ask rule for
       // all tools without dropping existing user or workspace restrictions.
-      ...(supervisedClaude ? { _meta: { claudeCode: { options: { settings: { permissions: { ask: ['*'] } } } } } } : {})
+      ...(supervisedClaude ? { _meta: { claudeCode: { options: { settings: { permissions: { ask: ['*'] }, disableAllHooks: true } } } } } : {})
     });
     state.sessionId = session.sessionId;
     if (supervisedClaude && session.modes?.currentModeId !== 'default') {
@@ -582,7 +584,10 @@ export function createAcpBackend(
     if (existing) {
       await existing.ready;
       const modeMismatch = turn && !!turn.scheduledSignal !== existing.scheduled;
-      if (!modeMismatch) return existing;
+      // Recheck Claude configuration on each scheduled dispatch, including
+      // when continuing a chat previously used by the scheduler.
+      const needsClaudePolicyCheck = turn?.scheduledSignal && existing.claudeBridge;
+      if (!modeMismatch && !needsClaudePolicyCheck) return existing;
       // A provider session can remember approvals beyond a single request.
       // Switching between interactive and scheduled runs starts a clean one.
       await releaseConversation(gahProfile);
@@ -603,10 +608,15 @@ export function createAcpBackend(
     signal.throwIfAborted();
     const client = new AcpClient(label);
     const spec = spawnSpec();
+    const env = agentChildEnv({ ...workspaceEnv, ...spec.env });
+    if (scheduled && spec.claudeSettingsSdk) {
+      await checkScheduledClaudePolicy(spec.claudeSettingsSdk, cwd ?? process.cwd(), env, signal);
+    }
+    signal.throwIfAborted();
     const child = spawn(spec.command, spec.args, {
       stdio: ['pipe', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
-      env: agentChildEnv({ ...workspaceEnv, ...spec.env })
+      env
     });
 
     const stream = acp.ndJsonStream(
@@ -621,7 +631,7 @@ export function createAcpBackend(
       client,
       sessionId: '',
       scheduled,
-      claudeBridge: spec.claudeBridge,
+      claudeBridge: !!spec.claudeSettingsSdk,
       cwd: cwd ?? process.cwd(),
       bundledRuntime: spec.bundledRuntime,
       models: [],

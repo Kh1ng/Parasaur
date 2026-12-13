@@ -54,6 +54,7 @@ export function workerChatConnection(registry: RegistryService, nodeId: string, 
           const abort = new AbortController();
           active = { requestId, abort };
           const timeout = setTimeout(() => abort.abort(), 60 * 60_000);
+          let confirmationTimeout: ReturnType<typeof setTimeout> | undefined;
           timeout.unref?.();
           const unsubscribe = registry.onChange(() => {
             if (registry.getNode(nodeId) !== node) abort.abort();
@@ -69,12 +70,18 @@ export function workerChatConnection(registry: RegistryService, nodeId: string, 
               input.scheduledSignal?.throwIfAborted();
               // Readiness alone cannot start an unattended prompt. Confirm
               // only while central still intends to dispatch it.
-              await command('start-scheduled', { requestId }, abort.signal);
+              confirmationTimeout = setTimeout(() => {
+                abort.abort(new Error('Worker did not confirm scheduled dispatch within 30 seconds.'));
+              }, 30_000);
+              confirmationTimeout.unref?.();
+              void command('start-scheduled', { requestId }, abort.signal)
+                .catch(error => abort.abort(error))
+                .finally(() => clearTimeout(confirmationTimeout));
             }
             const decoder = new TextDecoder();
             let buffer = '';
             while (true) {
-              const part = await reader.read();
+              const part = await reader.read().catch(error => { throw abort.signal.reason ?? error; });
               buffer += decoder.decode(part.value, { stream: !part.done });
               if (buffer.length > 2_000_000) throw new Error('Worker chat event exceeds the supported size.');
               let end: number;
@@ -103,9 +110,10 @@ export function workerChatConnection(registry: RegistryService, nodeId: string, 
             }
           } finally {
             clearTimeout(timeout);
+            clearTimeout(confirmationTimeout);
             unsubscribe();
-            await reader?.cancel().catch(() => undefined);
             abort.abort();
+            await reader?.cancel().catch(() => undefined);
             active = undefined;
           }
         },
