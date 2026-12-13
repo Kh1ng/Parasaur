@@ -29,7 +29,7 @@ let gateway: http.Server;
 const savedEnv = { ...process.env };
 const claude = resolveAdapter('claude');
 const originalClaude = { ...claude };
-const fixtureAcp = createAcpBackend('Claude', hermesSpawnSpec);
+const fixtureAcp = createAcpBackend('Claude', () => ({ ...hermesSpawnSpec(), claudeBridge: true }));
 const ask = 'ask permission {"kind":"edit","path":"README.md"}';
 
 before(async () => {
@@ -151,13 +151,15 @@ test('scheduled permission approves only a single request', { timeout: 30_000 },
   const once = { optionId: 'once', kind: 'allow_once', name: 'Allow once' };
   const always = { optionId: 'always', kind: 'allow_always', name: 'Always allow' };
   const runTurn: typeof claude.runTurn = async (_conversation, input) => {
-    const choice = await input.requestPermission!({ title: 'Read README?', locations: [], options: [once, always] });
-    assert.equal(choice, once.optionId);
+    const first = input.requestPermission!({ title: 'Read README?', locations: [], options: [once, always] });
+    const overlapping = input.requestPermission!({ title: 'Read another file?', locations: [], options: [once, always] });
+    assert.deepEqual(await Promise.all([first, overlapping]), [once.optionId, 'cancelled']);
     return { reply: 'done', model: null, usage: null };
   };
   t.mock.method(claude, 'runTurn', runTurn);
   const result = await sendManagerChatMessage(profile, 'hello', undefined, chat.id, undefined, undefined, {
     onPermission: async event => {
+      assert.equal(event.title, 'Read README?');
       assert.deepEqual(event.options, [once]);
       assert.equal(await respondManagerChatPermission(profile, chat.id, event.permissionId, always.optionId), false);
       assert.equal(await respondManagerChatPermission(profile, chat.id, event.permissionId, once.optionId), true);
@@ -193,6 +195,22 @@ test('a failed timeout journal write still cancels the scheduled turn', { timeou
   assert.equal(result.cancelled, true);
   assert.equal(logError.mock.callCount(), 1);
   assert.ok(events(chat.id).some(event => event.type === 'turn/end' && event.reason.kind === 'cancelled'));
+});
+
+test('scheduled ACP conversations do not reuse the interactive provider session', { timeout: 30_000 }, async () => {
+  const chat = await createChatSession(profile, 'claude', null, 'Separate provider sessions');
+  await sendManagerChatMessage(profile, 'report provider session', undefined, chat.id);
+  await sendManagerChatMessage(profile, 'report provider session', undefined, chat.id, undefined, undefined, {
+    scheduled: { backend: 'claude', model: null, historyLimit: 40, permissionTimeoutMs: 200, signal: hooks().signal }
+  });
+  await sendManagerChatMessage(profile, 'report provider session', undefined, chat.id);
+  const replies = events(chat.id).flatMap(event => event.type === 'assistant/message' ? [event.text] : []);
+  assert.equal(replies.length, 3);
+  assert.match(replies[0], /^\d+:mock-\d+$/);
+  assert.match(replies[1], /^\d+:mock-\d+:default:\[\]$/);
+  assert.match(replies[2], /^\d+:mock-\d+$/);
+  const processes = replies.map(reply => reply.split(':', 1)[0]);
+  assert.equal(new Set(processes).size, 3);
 });
 
 test('scheduled ACP dispatch refuses a model unavailable in the actual session', { timeout: 30_000 }, async () => {

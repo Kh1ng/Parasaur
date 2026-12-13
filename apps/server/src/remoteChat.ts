@@ -48,6 +48,7 @@ export function workerChatConnection(registry: RegistryService, nodeId: string, 
         id: backend, displayName: `${backend} on ${node.display_name}`, implemented: true,
         async runTurn(_key, input) {
           if (active) throw new Error('Worker adapter is already serving a turn.');
+          input.scheduledSignal?.throwIfAborted();
           const requestId = randomUUID();
           const abort = new AbortController();
           active = { requestId, abort };
@@ -62,6 +63,13 @@ export function workerChatConnection(registry: RegistryService, nodeId: string, 
             const response = await post({ action: scheduled ? 'run-scheduled' : 'run', requestId, backend, backendInstance, sessionId, prompt: input.prompt, history: input.history, model: input.model, reasoningEffort: input.reasoningEffort }, abort.signal);
             if (!response.headers.get('content-type')?.startsWith('application/x-ndjson') || !response.body) throw new Error('Worker does not support chat streaming. Update the worker.');
             reader = response.body.getReader();
+            if (scheduled) {
+              abort.signal.throwIfAborted();
+              input.scheduledSignal?.throwIfAborted();
+              // Readiness alone cannot start an unattended prompt. Confirm
+              // only while central still intends to dispatch it.
+              await command('start-scheduled', { requestId });
+            }
             const decoder = new TextDecoder();
             let buffer = '';
             while (true) {
@@ -125,6 +133,7 @@ export function workerChatConnection(registry: RegistryService, nodeId: string, 
         cancelTurn: async () => {
           if (!active) return;
           const turn = active;
+          if (scheduled) turn.abort.abort();
           try { await command('cancel', { requestId: turn.requestId }); }
           finally { turn.abort.abort(); }
         }

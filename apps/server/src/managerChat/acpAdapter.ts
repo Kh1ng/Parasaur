@@ -49,6 +49,7 @@ export interface SpawnSpec {
   command: string;
   args: string[];
   env?: Record<string, string>;
+  claudeBridge?: true;
   /** Set by backends with a bundled SDK fallback (#1507): true when this
    * spawn runs the bundled binary because no CLI is installed. Recorded on
    * the connection it starts, so each cached connection reports its own
@@ -252,6 +253,8 @@ interface ProfileConnection {
   connection: acp.ClientSideConnection;
   client: AcpClient;
   sessionId: string;
+  scheduled: boolean;
+  claudeBridge?: true;
   /** Working directory for new ACP sessions. The server's cwd for the
    * default per-profile conversation; a session's worktree for session-bound
    * turns (WP2) -- which is what makes a worktree interchangeable between
@@ -457,6 +460,7 @@ export function claudeSpawnSpec(runtime?: { executable: string; state_root: stri
   return {
     command: 'node',
     args: [resolveBinScript('@agentclientprotocol/claude-agent-acp')],
+    claudeBridge: true,
     ...(runtime ? { env: {
       CLAUDE_CODE_EXECUTABLE: runtime.executable,
       ...(runtime.state_root ? { HOME: runtime.state_root, CLAUDE_CONFIG_DIR: path.join(runtime.state_root, '.claude') } : {})
@@ -545,8 +549,18 @@ export function createAcpBackend(
     state.client.sessionCostUsd = 0;
     state.client.usageUpdate = null;
     state.client.cumulativeUsage = null;
-    const session = await state.connection.newSession({ cwd: state.cwd, mcpServers: [] });
+    const supervisedClaude = state.scheduled && state.claudeBridge;
+    const session = await state.connection.newSession({
+      cwd: state.cwd,
+      mcpServers: [],
+      // Persisted user and workspace allow rules must not carry into a
+      // scheduled run. Force the bridge's mode as well as the SDK settings.
+      ...(supervisedClaude ? { _meta: { claudeCode: { options: { settingSources: [], allowedTools: [] } } } } : {})
+    });
     state.sessionId = session.sessionId;
+    if (supervisedClaude && session.modes?.currentModeId !== 'default') {
+      await state.connection.setSessionMode({ sessionId: session.sessionId, modeId: 'default' });
+    }
     state.client.configOptions = session.configOptions ?? [];
     updateSessionConfig(state, state.client.configOptions);
     if (previousModel && previousModel !== state.currentModelId && state.models.some((model) => model.id === previousModel)) {
@@ -561,23 +575,29 @@ export function createAcpBackend(
     }
   }
 
-  async function connect(conversation: ManagerConversation, cwd?: string): Promise<ProfileConnection> {
+  async function connect(conversation: ManagerConversation, cwd?: string, turn?: { scheduledSignal?: AbortSignal }): Promise<ProfileConnection> {
     const { key: gahProfile } = conversation;
     const pending = starting.get(gahProfile);
-    if (pending) return pending.promise;
-    const existing = connections.get(gahProfile);
+    const existing = pending ? await pending.promise : connections.get(gahProfile);
     if (existing) {
       await existing.ready;
-      return existing;
+      const modeMismatch = turn && !!turn.scheduledSignal !== existing.scheduled;
+      if (!modeMismatch) return existing;
+      // A provider session can remember approvals beyond a single request.
+      // Switching between interactive and scheduled runs starts a clean one.
+      await releaseConversation(gahProfile);
+      turn?.scheduledSignal?.throwIfAborted();
+      return connect(conversation, cwd, turn);
     }
+    turn?.scheduledSignal?.throwIfAborted();
     const controller = new AbortController();
-    const promise = startConnection(conversation, cwd, controller.signal);
+    const promise = startConnection(conversation, cwd, controller.signal, !!turn?.scheduledSignal);
     starting.set(gahProfile, { controller, promise });
     try { return await promise; }
     finally { if (starting.get(gahProfile)?.promise === promise) starting.delete(gahProfile); }
   }
 
-  async function startConnection(conversation: ManagerConversation, cwd: string | undefined, signal: AbortSignal): Promise<ProfileConnection> {
+  async function startConnection(conversation: ManagerConversation, cwd: string | undefined, signal: AbortSignal, scheduled: boolean): Promise<ProfileConnection> {
     const { key: gahProfile } = conversation;
     const workspaceEnv = await options.environment?.(conversation, signal);
     signal.throwIfAborted();
@@ -600,6 +620,8 @@ export function createAcpBackend(
       connection,
       client,
       sessionId: '',
+      scheduled,
+      claudeBridge: spec.claudeBridge,
       cwd: cwd ?? process.cwd(),
       bundledRuntime: spec.bundledRuntime,
       models: [],
@@ -717,7 +739,7 @@ export function createAcpBackend(
     }
   ): Promise<{ reply: string; model: string | null; usage: ChatUsage | null }> {
     const { key: gahProfile } = conversation;
-    const state = await connect(conversation, input.cwd);
+    const state = await connect(conversation, input.cwd, { scheduledSignal: input.scheduledSignal });
     input.scheduledSignal?.throwIfAborted();
     if (!input.scheduledSignal && input.model && input.model !== state.currentModelId && state.models.some((m) => m.id === input.model)) {
       await selectModel(state, input.model);

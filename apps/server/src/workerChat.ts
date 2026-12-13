@@ -20,6 +20,7 @@ interface ActiveExecution {
   key: string;
   adapter: ManagerAdapter;
   stopping: boolean;
+  startScheduled?: () => void;
   permission?: { id: string; choices: Set<string>; resolve: (choice: string) => void };
   stop: () => void;
 }
@@ -46,7 +47,7 @@ export function createWorkerChatRouter(deps: {
     if (!body || typeof body.profile !== 'string' || !body.profile || typeof body.action !== 'string') {
       return void res.status(400).json({ error: 'A profile and worker chat action are required.' });
     }
-    const actions = ['accounts', 'quota-routes', 'quota-failure', 'create', 'prepare', 'handoff', 'archive', 'restore', 'models', 'set-model', 'set-effort', 'commands', 'run', 'run-scheduled', 'cancel', 'steer', 'permission', 'git-status', 'git-review', 'git-commit', 'git-publish', 'git-update', 'helper-task'];
+    const actions = ['accounts', 'quota-routes', 'quota-failure', 'create', 'prepare', 'handoff', 'archive', 'restore', 'models', 'set-model', 'set-effort', 'commands', 'run', 'run-scheduled', 'start-scheduled', 'cancel', 'steer', 'permission', 'git-status', 'git-review', 'git-commit', 'git-publish', 'git-update', 'helper-task'];
     if (!actions.includes(body.action)) return void res.status(400).json({ error: 'Unknown worker chat action.' });
     const scheduled = body.action === 'run-scheduled';
     const running = body.action === 'run' || scheduled;
@@ -139,11 +140,15 @@ export function createWorkerChatRouter(deps: {
         || body.history.length > 2000 || !body.history.every((turn: ChatTranscriptTurn) => turn && ['user', 'assistant', 'system', 'tool'].includes(turn.role) && typeof turn.text === 'string'))) {
         return void res.status(400).json({ error: 'Invalid worker turn.' });
       }
-      if (['cancel', 'steer', 'permission'].includes(body.action)) {
+      if (['start-scheduled', 'cancel', 'steer', 'permission'].includes(body.action)) {
         const execution = active.get(body.requestId);
         if (!execution || execution.key !== key) return void res.status(409).json({ error: 'No matching worker turn is active.' });
         if (execution.stopping && body.action !== 'cancel') return void res.status(409).json({ error: 'The worker turn is stopping.' });
-        if (body.action === 'cancel') {
+        if (body.action === 'start-scheduled') {
+          if (!execution.startScheduled) return void res.status(409).json({ error: 'No scheduled turn is waiting to start.' });
+          execution.startScheduled();
+          execution.startScheduled = undefined;
+        } else if (body.action === 'cancel') {
           execution.stop();
           void execution.adapter.cancelTurn(key).catch(() => undefined);
         } else if (body.action === 'steer') {
@@ -284,8 +289,10 @@ export function createWorkerChatRouter(deps: {
       let stop!: () => void;
       const stopped = new Promise<never>((_, reject) => { stop = () => reject(new Error('Worker turn stopped.')); });
       const scheduledDispatch = scheduled ? new AbortController() : undefined;
+      let startScheduled: (() => void) | undefined;
+      const readyToRun = scheduled ? new Promise<void>(resolve => { startScheduled = resolve; }) : Promise.resolve();
       const execution: ActiveExecution = {
-        key, adapter, stopping: false,
+        key, adapter, stopping: false, startScheduled,
         stop: () => {
           execution.stopping = true;
           scheduledDispatch?.abort();
@@ -311,20 +318,24 @@ export function createWorkerChatRouter(deps: {
       };
       res.once('close', disconnect);
       try {
-        const run = Promise.resolve().then(() => adapter.runTurn({ key, profile: body.profile }, {
-          prompt: body.prompt, history: body.history, cwd, model: settings.model, reasoningEffort: settings.reasoningEffort,
-          scheduledSignal: scheduledDispatch?.signal,
-          onChunk: text => emit({ type: 'chunk', text }),
-          onToolResult: (name, text) => emit({ type: 'toolResult', name, text }),
-          onToolCall: tool => emit({ type: 'toolCall', tool }),
-          requestPermission: request => new Promise<string>(resolve => {
-            if (execution.stopping) return resolve('cancelled');
-            execution.permission?.resolve('cancelled');
-            const id = randomUUID();
-            execution.permission = { id, choices: new Set(request.options.map(option => option.optionId)), resolve };
-            emit({ type: 'permission', id, request });
-          })
-        }));
+        const run = Promise.race([readyToRun, stopped]).then(() => {
+          if (execution.stopping || res.destroyed) throw new Error('Worker turn stopped.');
+          return adapter.runTurn({ key, profile: body.profile }, {
+            prompt: body.prompt, history: body.history, cwd, model: settings.model, reasoningEffort: settings.reasoningEffort,
+            scheduledSignal: scheduledDispatch?.signal,
+            onChunk: text => emit({ type: 'chunk', text }),
+            onToolResult: (name, text) => emit({ type: 'toolResult', name, text }),
+            onToolCall: tool => emit({ type: 'toolCall', tool }),
+            requestPermission: request => new Promise<string>(resolve => {
+              if (execution.stopping) return resolve('cancelled');
+              if (scheduled && execution.permission) return resolve('cancelled');
+              execution.permission?.resolve('cancelled');
+              const id = randomUUID();
+              execution.permission = { id, choices: new Set(request.options.map(option => option.optionId)), resolve };
+              emit({ type: 'permission', id, request });
+            })
+          });
+        });
         // A cancellation acknowledgement is not proof the process stopped. Keep
         // the workspace fenced until the adapter's actual execution settles.
         const release = () => { if (active.get(body.requestId) === execution) active.delete(body.requestId); };

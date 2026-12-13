@@ -954,14 +954,14 @@ export async function runTurn(
             // One live permission at a time per turn: the backend blocks
             // until the human answers, the turn is cancelled, or the
             // timeout cancels fail-closed.
-            const permissionId = `perm-${active.turnNo}-${Date.now().toString(36)}`;
+            const permissionId = `perm-${randomUUID()}`;
             // Issue #1382: the opt-in bypass applies only to chats served
             // on this machine, and only to ordinary in-worktree actions.
             // The request and its decision are journaled before the
             // backend proceeds, so every auto-approval stays auditable. A
             // Stop at any point, including during either journal write,
             // answers 'cancelled' and is recorded as such.
-            if (active.cancelled) {
+            if (active.cancelled || (active.scheduled && active.pendingPermission)) {
               resolve('cancelled');
               return;
             }

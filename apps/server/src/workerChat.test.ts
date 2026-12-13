@@ -132,7 +132,7 @@ test('scheduled dispatch requires a worker that supports it and stops on disconn
     ...resolveAdapter('claude'),
     async runTurn() {
       dispatched++;
-      return { reply: 'unexpected dispatch', model: null, usage: null };
+      return { reply: 'scheduled reply', model: null, usage: null };
     }
   };
   const app = express();
@@ -178,6 +178,22 @@ test('scheduled dispatch requires a worker that supports it and stops on disconn
   await new Promise<void>(resolve => setImmediate(resolve));
   await Promise.all([turn, cancel]);
   assert.equal(dispatched, 0);
+
+  const requestId = 'confirm-scheduled-test';
+  const ready = await fetch(`http://127.0.0.1:${address.port}/api/worker-chat`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      nodeId: 'worker', action: 'run-scheduled', profile: 'demo', repo: profile.repo,
+      provider: profile.provider, origin: new URL(profile.web_url!).origin,
+      backend: 'claude', requestId, prompt: 'hello', history: []
+    })
+  });
+  assert.equal(ready.status, 200);
+  assert.equal(dispatched, 0, 'a prepared stream must wait for central confirmation');
+  await workerChatConnection(registry, 'worker', 'demo', profile).request({ action: 'start-scheduled', requestId });
+  assert.match(await ready.text(), /scheduled reply/);
+  assert.equal((await send()).reply, 'scheduled reply', 'central confirms a live scheduled request');
+  assert.equal(dispatched, 2);
 });
 
 test('a worker opens a worktree-less PR chat in its checkout (#1276)', async (t) => {

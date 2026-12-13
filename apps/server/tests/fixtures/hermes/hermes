@@ -15,6 +15,8 @@ const sessionModels = new Map();
 // Per-session current reasoning effort (#1032: the thought_level config
 // option). "report effort" prompts get it echoed back.
 const sessionEfforts = new Map();
+const sessionPermissionMode = new Map();
+const sessionSettingSources = new Map();
 
 const MODEL_OPTIONS = [
   { value: 'mock-default', name: 'Mock Default' },
@@ -66,10 +68,26 @@ class MockHermes {
     sessionCwds.set(sessionId, params?.cwd ?? null);
     sessionModels.set(sessionId, 'mock-default');
     sessionEfforts.set(sessionId, 'mock-low');
+    const sources = params?._meta?.claudeCode?.options?.settingSources;
+    if (sources !== undefined) {
+      sessionPermissionMode.set(sessionId, 'bypassPermissions');
+      sessionSettingSources.set(sessionId, sources);
+    }
     return {
       sessionId,
-      configOptions: configOptionsFor(sessionId)
+      configOptions: configOptionsFor(sessionId),
+      ...(sources === undefined ? {} : {
+        modes: {
+          currentModeId: 'bypassPermissions',
+          availableModes: [{ id: 'default', name: 'Manual' }, { id: 'bypassPermissions', name: 'Bypass' }]
+        }
+      })
     };
+  }
+
+  async setSessionMode({ sessionId, modeId }) {
+    sessionPermissionMode.set(sessionId, modeId);
+    return {};
   }
 
   async setSessionConfigOption({ sessionId, configId, value }) {
@@ -174,6 +192,11 @@ class MockHermes {
         ]
       });
       reply = `permission ${response.outcome?.outcome === 'selected' ? response.outcome.optionId : 'cancelled'}`;
+    } else if (/report provider session/i.test(liveText)) {
+      reply = `${process.pid}:${sessionId}`;
+      if (sessionSettingSources.has(sessionId)) {
+        reply += `:${sessionPermissionMode.get(sessionId)}:${JSON.stringify(sessionSettingSources.get(sessionId))}`;
+      }
     } else if (/dangerous thing/i.test(liveText)) {
       // Slice 3: request permission and honor the client's choice. The
       // decision is echoed back so tests assert the round trip.
