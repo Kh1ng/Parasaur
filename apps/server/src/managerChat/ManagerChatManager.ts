@@ -404,6 +404,8 @@ async function archiveChat(
   activeProfiles.add(key);
   archivingSessions.add(key);
   try {
+  // A retention check must pass before the archive touches the terminal.
+  if (onlyIf && !onlyIf(getSession(profile, sessionId, chatSessionStoreOptions))) return null;
   // Opens are refused from here on (archivingSessions). A terminal open
   // already resolving its workspace may be rematerializing the worktree:
   // let it finish so the removal below sees the directory. Then the shell

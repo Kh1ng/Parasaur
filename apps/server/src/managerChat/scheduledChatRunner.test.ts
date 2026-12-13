@@ -19,6 +19,7 @@ import { chatSessionStoreOptions, getSession } from './chatSessions.js';
 import { scheduledChatDeps } from './scheduledChatRunner.js';
 import { createAcpBackend, hermesSpawnSpec } from './acpAdapter.js';
 import { resolveAdapter } from './registry.js';
+import { terminalKey, terminals } from '../terminals.js';
 
 const fixtures = resolve(dirname(fileURLToPath(import.meta.url)), '../../tests/fixtures');
 const profile = 'scheduled-runner';
@@ -201,7 +202,7 @@ test('a scheduled run blocked in a lookup still ends when aborted', { timeout: 3
   assert.equal((await blocked).cancelled, true);
 });
 
-test('retention archives a chat only as its run left it; a renamed or used chat is the user\'s', { timeout: 30_000 }, async () => {
+test('retention archives a chat only as its run left it; a renamed or used chat is the user\'s', { timeout: 30_000 }, async (t) => {
   const deps = scheduledChatDeps();
   const runOnce = async () => {
     let sessionId = '';
@@ -213,9 +214,11 @@ test('retention archives a chat only as its run left it; a renamed or used chat 
   const used = await runOnce();
   updateChatSession(profile, renamed.sessionId, { title: 'Mine now' });
   await sendManagerChatMessage(profile, 'a follow-up', 'user-turn', used.sessionId);
+  const closeTerminal = t.mock.method(terminals, 'closeKey');
   assert.equal(await deps.retire(profile, untouched), 'archived');
   assert.equal(await deps.retire(profile, renamed), 'kept');
   assert.equal(await deps.retire(profile, used), 'kept');
+  assert.deepEqual(closeTerminal.mock.calls.map(call => call.arguments), [[terminalKey(profile, untouched.sessionId)]]);
   const archived = (id: string) => getSession(profile, id, chatSessionStoreOptions)?.archivedAt !== null;
   assert.deepEqual([archived(untouched.sessionId), archived(renamed.sessionId), archived(used.sessionId)], [true, false, false]);
 });
