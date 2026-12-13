@@ -47,9 +47,9 @@ export function createWorkerChatRouter(deps: {
     if (!body || typeof body.profile !== 'string' || !body.profile || typeof body.action !== 'string') {
       return void res.status(400).json({ error: 'A profile and worker chat action are required.' });
     }
-    const actions = ['accounts', 'quota-routes', 'quota-failure', 'create', 'prepare', 'handoff', 'archive', 'restore', 'models', 'set-model', 'set-effort', 'commands', 'run', 'run-scheduled', 'start-scheduled', 'cancel', 'steer', 'permission', 'git-status', 'git-review', 'git-commit', 'git-publish', 'git-update', 'helper-task'];
+    const actions = ['accounts', 'quota-routes', 'quota-failure', 'create', 'prepare', 'handoff', 'archive', 'restore', 'models', 'set-model', 'set-effort', 'commands', 'run', 'prepare-scheduled-turn', 'start-scheduled', 'cancel', 'steer', 'permission', 'git-status', 'git-review', 'git-commit', 'git-publish', 'git-update', 'helper-task'];
     if (!actions.includes(body.action)) return void res.status(400).json({ error: 'Unknown worker chat action.' });
-    const scheduled = body.action === 'run-scheduled';
+    const scheduled = body.action === 'prepare-scheduled-turn';
     const running = body.action === 'run' || scheduled;
     const sessionId = body.sessionId;
     if (sessionId !== undefined && (typeof sessionId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(sessionId))) {
@@ -145,6 +145,7 @@ export function createWorkerChatRouter(deps: {
         if (!execution || execution.key !== key) return void res.status(409).json({ error: 'No matching worker turn is active.' });
         if (execution.stopping && body.action !== 'cancel') return void res.status(409).json({ error: 'The worker turn is stopping.' });
         if (body.action === 'start-scheduled') {
+          if (res.destroyed) return;
           if (!execution.startScheduled) return void res.status(409).json({ error: 'No scheduled turn is waiting to start.' });
           execution.startScheduled();
           execution.startScheduled = undefined;

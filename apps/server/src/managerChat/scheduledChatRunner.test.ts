@@ -207,7 +207,9 @@ test('scheduled ACP conversations do not reuse the interactive provider session'
   const replies = events(chat.id).flatMap(event => event.type === 'assistant/message' ? [event.text] : []);
   assert.equal(replies.length, 3);
   assert.match(replies[0], /^\d+:mock-\d+$/);
-  assert.match(replies[1], /^\d+:mock-\d+:default:\[\]$/);
+  const scheduled = /^(\d+:mock-\d+):default:(.+)$/.exec(replies[1]);
+  assert.ok(scheduled);
+  assert.deepEqual(JSON.parse(scheduled[2]), { settings: { permissions: { ask: ['*'] } } });
   assert.match(replies[2], /^\d+:mock-\d+$/);
   const processes = replies.map(reply => reply.split(':', 1)[0]);
   assert.equal(new Set(processes).size, 3);

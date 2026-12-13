@@ -119,6 +119,7 @@ test('scheduled dispatch requires a worker that supports it and stops on disconn
     name: 'demo', local_path: root
   };
   let legacy = true;
+  let legacyLaunches = 0;
   let entered!: () => void;
   let resume!: () => void;
   let closed!: () => void;
@@ -135,11 +136,26 @@ test('scheduled dispatch requires a worker that supports it and stops on disconn
       return { reply: 'scheduled reply', model: null, usage: null };
     }
   };
+  let holdConfirmation = false;
+  let confirming!: () => void;
+  let confirmationClosed!: () => void;
+  const confirmation = new Promise<void>(resolve => { confirming = resolve; });
+  const closedConfirmation = new Promise<void>(resolve => { confirmationClosed = resolve; });
   const app = express();
   app.use(express.json());
   app.use('/api/worker-chat', (req, res, next) => {
-    if (legacy && req.body.action === 'run-scheduled') return void res.status(400).json({ error: 'Unknown worker chat action.' });
-    if (req.body.action === 'run-scheduled') res.once('close', () => closed());
+    if (holdConfirmation && req.body.action === 'start-scheduled') {
+      res.once('close', confirmationClosed);
+      confirming();
+      return;
+    }
+    if (legacy) {
+      // An intermediate version recognizes run-scheduled and launches
+      // immediately. Only the new admission action is unknown to it.
+      if (req.body.action === 'run-scheduled') legacyLaunches++;
+      return void res.status(400).json({ error: 'Unknown worker chat action.' });
+    }
+    if (req.body.action === 'prepare-scheduled-turn') res.once('close', () => closed());
     next();
   });
   app.use('/api/worker-chat', createWorkerChatRouter({
@@ -167,6 +183,7 @@ test('scheduled dispatch requires a worker that supports it and stops on disconn
   const remote = workerChatConnection(registry, 'worker', 'demo', profile).adapter('claude', undefined, null, true);
   const send = () => remote.runTurn({ key: 'demo', profile: 'demo' }, { prompt: 'hello', history: [], onChunk() {}, onToolResult() {} });
   await assert.rejects(send(), /rejected scheduled chat/);
+  assert.equal(legacyLaunches, 0);
 
   legacy = false;
   const turn = assert.rejects(send());
@@ -183,7 +200,7 @@ test('scheduled dispatch requires a worker that supports it and stops on disconn
   const ready = await fetch(`http://127.0.0.1:${address.port}/api/worker-chat`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      nodeId: 'worker', action: 'run-scheduled', profile: 'demo', repo: profile.repo,
+      nodeId: 'worker', action: 'prepare-scheduled-turn', profile: 'demo', repo: profile.repo,
       provider: profile.provider, origin: new URL(profile.web_url!).origin,
       backend: 'claude', requestId, prompt: 'hello', history: []
     })
@@ -194,6 +211,13 @@ test('scheduled dispatch requires a worker that supports it and stops on disconn
   assert.match(await ready.text(), /scheduled reply/);
   assert.equal((await send()).reply, 'scheduled reply', 'central confirms a live scheduled request');
   assert.equal(dispatched, 2);
+
+  holdConfirmation = true;
+  const stopping = assert.rejects(send());
+  await confirmation;
+  await remote.cancelTurn('demo').catch(() => {});
+  await Promise.all([stopping, closedConfirmation]);
+  assert.equal(dispatched, 2, 'cancellation aborts an outstanding confirmation request');
 });
 
 test('a worker opens a worktree-less PR chat in its checkout (#1276)', async (t) => {

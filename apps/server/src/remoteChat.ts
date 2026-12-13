@@ -26,7 +26,7 @@ export function workerChatConnection(registry: RegistryService, nodeId: string, 
     assertRegistration();
     if (!response.ok) {
       await response.body?.cancel();
-      if (body.action === 'run-scheduled' && response.status === 400) {
+      if (body.action === 'prepare-scheduled-turn' && response.status === 400) {
         throw new Error('Worker rejected scheduled chat. Check its version and task settings.');
       }
       throw new Error(`Worker chat request failed (${response.status}). Check this node's profile and backend readiness.`);
@@ -35,15 +35,16 @@ export function workerChatConnection(registry: RegistryService, nodeId: string, 
   };
   return {
     selectionScope: node,
-    async request<T>(body: Record<string, unknown>): Promise<T> {
-      const response = await post(body, AbortSignal.timeout(30_000));
+    async request<T>(body: Record<string, unknown>, signal = AbortSignal.timeout(30_000)): Promise<T> {
+      const response = await post(body, signal);
       const result = await readWorkerChatReply(response, { ...body, profile });
       assertRegistration();
       return result as T;
     },
     adapter(backend: string, sessionId?: string, backendInstance?: string | null, scheduled = false): ManagerAdapter {
       let active: { requestId: string; abort: AbortController } | undefined;
-      const command = <T>(action: string, extra: Record<string, unknown> = {}) => this.request<T>({ action, backend, backendInstance, sessionId, ...extra });
+      const command = <T>(action: string, extra: Record<string, unknown> = {}, signal?: AbortSignal) =>
+        this.request<T>({ action, backend, backendInstance, sessionId, ...extra }, signal);
       return {
         id: backend, displayName: `${backend} on ${node.display_name}`, implemented: true,
         async runTurn(_key, input) {
@@ -60,7 +61,7 @@ export function workerChatConnection(registry: RegistryService, nodeId: string, 
           let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
           try {
             // Older workers reject the unknown action before starting an agent.
-            const response = await post({ action: scheduled ? 'run-scheduled' : 'run', requestId, backend, backendInstance, sessionId, prompt: input.prompt, history: input.history, model: input.model, reasoningEffort: input.reasoningEffort }, abort.signal);
+            const response = await post({ action: scheduled ? 'prepare-scheduled-turn' : 'run', requestId, backend, backendInstance, sessionId, prompt: input.prompt, history: input.history, model: input.model, reasoningEffort: input.reasoningEffort }, abort.signal);
             if (!response.headers.get('content-type')?.startsWith('application/x-ndjson') || !response.body) throw new Error('Worker does not support chat streaming. Update the worker.');
             reader = response.body.getReader();
             if (scheduled) {
@@ -68,7 +69,7 @@ export function workerChatConnection(registry: RegistryService, nodeId: string, 
               input.scheduledSignal?.throwIfAborted();
               // Readiness alone cannot start an unattended prompt. Confirm
               // only while central still intends to dispatch it.
-              await command('start-scheduled', { requestId });
+              await command('start-scheduled', { requestId }, abort.signal);
             }
             const decoder = new TextDecoder();
             let buffer = '';

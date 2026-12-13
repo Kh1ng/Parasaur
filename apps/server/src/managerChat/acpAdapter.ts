@@ -553,9 +553,9 @@ export function createAcpBackend(
     const session = await state.connection.newSession({
       cwd: state.cwd,
       mcpServers: [],
-      // Persisted user and workspace allow rules must not carry into a
-      // scheduled run. Force the bridge's mode as well as the SDK settings.
-      ...(supervisedClaude ? { _meta: { claudeCode: { options: { settingSources: [], allowedTools: [] } } } } : {})
+      // Claude evaluates deny, then ask, then allow. Add an ask rule for
+      // all tools without dropping existing user or workspace restrictions.
+      ...(supervisedClaude ? { _meta: { claudeCode: { options: { settings: { permissions: { ask: ['*'] } } } } } } : {})
     });
     state.sessionId = session.sessionId;
     if (supervisedClaude && session.modes?.currentModeId !== 'default') {
