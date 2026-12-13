@@ -3,8 +3,11 @@
  * with an in-memory TTL cache so that UI surfaces render instantly on
  * repeat and never hammer the provider.
  */
-import { execFile, spawnSync } from 'node:child_process';
-import { realpathSync } from 'node:fs';
+import { execFile, spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { constants, lstatSync, realpathSync } from 'node:fs';
+import { open } from 'node:fs/promises';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
 import type { GitReviewState } from '@git-agent-harness/contracts';
 import { AsyncTtlCache } from './asyncTtlCache.js';
@@ -14,6 +17,18 @@ const DEFAULT_GIT_CACHE_TTL_MS = 15_000; // 15 seconds TTL for git data
 // must not block a request indefinitely or buffer unbounded output.
 const SUBPROCESS_TIMEOUT_MS = 10_000;
 const MAX_OUTPUT_BYTES = 5 * 1024 * 1024;
+// Bounds for the /api/git/diff patch: one request deadline, a cap on
+// untracked files, a per-file size cap (checked with lstat before spawning),
+// and a total patch cap.
+const DIFF_DEADLINE_MS = 20_000;
+const MAX_DIFF_UNTRACKED_FILES = 200;
+const MAX_DIFF_FILE_BYTES = 512 * 1024;
+const MAX_DIFF_PATCH_BYTES = 2_000_000;
+
+// A read-only diff must never take index.lock in the agent's worktree
+// (a concurrent `git add`/`commit` would otherwise fail). Built per call so
+// the PATH in effect at call time finds git.
+const gitReadEnv = () => ({ ...process.env, GIT_OPTIONAL_LOCKS: '0' });
 
 interface GitStatusResult {
   branch: string;
@@ -53,8 +68,55 @@ export type GitWorktreeReview = Omit<GitReviewState,
   'ownerNodeId' | 'ownerNodeName' | 'provider' | 'providerLabel' | 'existing'>;
 
 function gitInDir(cwd: string, args: string[]): { ok: boolean; out: string; err: string } {
-  const result = spawnSync('git', args, { cwd, encoding: 'utf8', timeout: SUBPROCESS_TIMEOUT_MS, maxBuffer: MAX_OUTPUT_BYTES });
+  const result = spawnSync('git', args, { cwd, encoding: 'utf8', timeout: SUBPROCESS_TIMEOUT_MS, maxBuffer: MAX_OUTPUT_BYTES, env: gitReadEnv() });
   return { ok: result.status === 0, out: result.stdout ?? '', err: result.stderr ?? '' };
+}
+
+/** Async git call for diff-sized output, in its own process group. On the
+ * deadline or the output cap the whole group is killed (git and anything it
+ * started) and the call fails; partial output is never returned.
+ * `okExitCodes` covers `git diff --no-index`, which exits 1 when the files
+ * differ. */
+function gitAsync(cwd: string, args: string[], deadline: number, okExitCodes: readonly number[] = [0], { maxBytes = MAX_DIFF_PATCH_BYTES } = {}): Promise<{ ok: boolean; out: string }> {
+  return new Promise((resolve) => {
+    const child = spawn('git', args, { cwd, env: gitReadEnv(), detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let settled = false;
+    const finish = (ok: boolean, kill: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (kill && child.pid) {
+        try { process.kill(-child.pid, 'SIGKILL'); } catch { /* group already gone */ }
+      }
+      resolve(ok ? { ok, out: Buffer.concat(chunks).toString('utf8') } : { ok, out: '' });
+    };
+    const timer = setTimeout(() => finish(false, true), Math.max(1, Math.min(SUBPROCESS_TIMEOUT_MS, deadline - Date.now())));
+    child.stdout!.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > maxBytes) finish(false, true);
+      else chunks.push(chunk);
+    });
+    child.on('error', () => finish(false, true));
+    // 'close' waits for stdout to close, so a descendant still holding it
+    // keeps the call open until the deadline kills the group.
+    child.on('close', (code) => finish(code !== null && okExitCodes.includes(code), false));
+  });
+}
+
+/** Diff args shared by the helper and viewer paths: no external diff or
+ * text converters, raw (unquoted) non-ASCII paths, fixed a/ b/ prefixes.
+ * The viewer compares HEAD with the worktree through `diff-index`: porcelain
+ * `git diff` refreshes and rewrites the index even with GIT_OPTIONAL_LOCKS=0. */
+const diffArgs = (command: 'diff' | 'diff-index' = 'diff') => ['-c', 'core.quotePath=false', '--literal-pathspecs', command, '-p', '--no-ext-diff', '--no-textconv', '--no-color', '--src-prefix=a/', '--dst-prefix=b/'];
+
+function trackedDiffArgs(whitespace: string[], ref: string, files: string[]): string[] {
+  return [...diffArgs(), ...whitespace, ref, '--', ...files];
+}
+
+function untrackedDiffArgs(whitespace: string[], path: string): string[] {
+  return [...diffArgs(), ...whitespace, '--no-index', '--', '/dev/null', path];
 }
 
 function gitOutput(cwd: string, args: string[]): string {
@@ -89,6 +151,8 @@ function selectedChanges(cwd: string, files: string[]) {
   return { selected, changes };
 }
 
+/** The repo's sensitive-path rule, shared by helper input and diff reads:
+ * credential and key material is never included in a patch. */
 function helperSafePath(path: string): boolean {
   const name = path.split('/').at(-1) ?? path;
   const ordinarySource = /\.(?:[cm]?[jt]sx?|css|s[ac]ss|less|html?|mdx?|vue|svelte)$/i.test(name);
@@ -105,9 +169,9 @@ export function getSelectedChangesForHelper(cwd: string, files: string[]) {
   const safe = selected.filter(helperSafePath);
   const skippedFiles = selected.filter(path => !helperSafePath(path)).slice(0, 100).map(path => path.slice(0, 300));
   const tracked = safe.filter(path => !changes.untracked.has(path));
-  const chunks = tracked.length > 0 ? [gitOutput(cwd, ['--literal-pathspecs', 'diff', '--no-ext-diff', '--no-color', 'HEAD', '--', ...tracked])] : [];
+  const chunks = tracked.length > 0 ? [gitOutput(cwd, trackedDiffArgs([], 'HEAD', tracked))] : [];
   for (const path of safe.filter(candidate => changes.untracked.has(candidate))) {
-    const diff = gitInDir(cwd, ['--literal-pathspecs', 'diff', '--no-ext-diff', '--no-color', '--no-index', '--', '/dev/null', path]);
+    const diff = gitInDir(cwd, untrackedDiffArgs([], path));
     if (diff.ok || diff.out) chunks.push(diff.out);
   }
   return {
@@ -121,13 +185,274 @@ export function getSelectedChangesPatch(cwd: string, files: string[]): string {
   return getSelectedChangesForHelper(cwd, files).patch;
 }
 
+export interface DiffOptions {
+  /** Pass -w to git: whitespace-only changes are omitted from the patch. */
+  whitespace?: boolean;
+  /** Absolute ms deadline for the whole diff request. */
+  deadline?: number;
+}
+
+/** Client errors in diff preparation (invalid/unavailable base, detached HEAD
+ * in base mode): these are 4xx, never 502. Base names may contain any
+ * character (including apostrophes), so errors are typed, not string-matched. */
+export class GitDiffClientError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'GitDiffClientError';
+  }
+}
+
+export interface DiffResult {
+  /** Null on a detached HEAD. */
+  branch: string | null;
+  patch: string;
+  /** True when the file/byte/time budget cut the patch short. */
+  truncated: boolean;
+  /** Changed files withheld by the sensitive-path rule, including copies or moves of protected content. */
+  hiddenFiles: string[];
+}
+
+/** Check the file itself before opening it or passing it to a diff. */
+function regularFileSize(full: string): number | null {
+  try {
+    const stats = lstatSync(full);
+    return stats.isFile() ? stats.size : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Hash a literal worktree filename using Git's blob header and raw bytes.
+ * A file that changes size, cannot be read or runs past the deadline is skipped. */
+async function worktreeBlob(full: string, size: number, algorithm: 'sha1' | 'sha256', deadline: number): Promise<string | null> {
+  try {
+    const file = await open(full, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const stats = await file.stat();
+      if (!stats.isFile() || stats.size !== size) return null;
+      const hash = createHash(algorithm).update(`blob ${size}\0`);
+      const buffer = Buffer.allocUnsafe(Math.min(size, 64 * 1024));
+      let offset = 0;
+      while (offset < size) {
+        if (Date.now() >= deadline) return null;
+        const { bytesRead } = await file.read(buffer, 0, Math.min(buffer.length, size - offset), offset);
+        if (bytesRead === 0) return null;
+        hash.update(buffer.subarray(0, bytesRead));
+        offset += bytesRead;
+      }
+      const after = await file.stat();
+      return after.size === size && after.mtimeMs === stats.mtimeMs ? hash.digest('hex') : null;
+    } finally {
+      await file.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
+const hiddenNames = (paths: string[]) => paths.slice(0, 100).map((path) => path.slice(0, 300));
+// Path listings (ls-tree, ls-files) of a large repository exceed the patch cap.
+const LISTING = { maxBytes: 64 * 1024 * 1024 };
+const zeroSha = (sha: string) => /^0+$/.test(sha);
+
+/** Decides which changed paths of a diff may show content. A path is
+ * withheld when it is protected; when its old or new content is
+ * byte-identical to a protected file in the compared trees, the index or the
+ * worktree; or when git's copy detection (`-C --find-copies-harder`) pairs
+ * it with a protected path. The listing itself runs with rename detection
+ * off, so a protected file always appears under its own name. Identical
+ * content is certain; similar content relies on git's heuristic, which does
+ * not see untracked files. */
+async function withholdProtected(cwd: string, deadline: number, command: 'diff' | 'diff-index', range: string, trees: string[], untracked: string[]) {
+  const fail = () => { throw new Error('git change listing failed or timed out'); };
+  const raw = await gitAsync(cwd, ['-c', 'core.quotePath=false', command, '--raw', '-z', '--no-renames', '--no-abbrev', range], deadline, [0], LISTING);
+  if (!raw.ok) fail();
+  const entries: { path: string; newMode: string; oldSha: string; newSha: string }[] = [];
+  const tokens = nulList(raw.out);
+  for (let i = 0; i + 1 < tokens.length; i += 2) {
+    const [, newMode, oldSha, newSha] = tokens[i].split(' ');
+    entries.push({ path: tokens[i + 1], newMode, oldSha, newSha });
+  }
+
+  // Blobs of every protected file on either side of the diff.
+  const protectedBlobs = new Set<string>();
+  let algorithm: 'sha1' | 'sha256' = entries[0]?.oldSha.length === 64 ? 'sha256' : 'sha1';
+  const listings = [...trees.map((tree) => ['ls-tree', '-r', '-z', '--full-tree', tree]), ...(command === 'diff-index' ? [['ls-files', '-s', '-z']] : [])];
+  for (const args of listings) {
+    const listed = await gitAsync(cwd, ['-c', 'core.quotePath=false', ...args], deadline, [0], LISTING);
+    if (!listed.ok) fail();
+    for (const line of nulList(listed.out)) {
+      const tab = line.indexOf('\t');
+      if (!helperSafePath(line.slice(tab + 1))) {
+        const sha = line.slice(0, tab).split(' ')[args[0] === 'ls-tree' ? 2 : 1];
+        protectedBlobs.add(sha);
+        if (sha.length === 64) algorithm = 'sha256';
+      }
+    }
+  }
+  const withheld = new Set<string>();
+  const skipped = new Set<string>();
+  const paired = await gitAsync(cwd, ['-c', 'core.quotePath=false', command, '--name-status', '-z', '-C', '--find-copies-harder', range], deadline, [0], LISTING);
+  if (!paired.ok) fail();
+  const pairTokens = nulList(paired.out);
+  for (let i = 0; i < pairTokens.length;) {
+    const paths = pairTokens.slice(i + 1, i + (/^[RC]/.test(pairTokens[i]) ? 3 : 2));
+    i += paths.length + 1;
+    if (!paths.every(helperSafePath)) paths.forEach((path) => withheld.add(path));
+  }
+
+  if (command === 'diff-index') {
+    const trackedFiles = entries.filter((entry) => entry.newMode.startsWith('100')).map((entry) => entry.path);
+    const untrackedPaths = new Set(untracked);
+    const paths = [...trackedFiles, ...untracked];
+    const uncheckedProtectedSizes = new Set<number>();
+    let unknownProtectedSize = false;
+    let untrackedReads = 0;
+    // Collect protected blobs first so ordinary files can be checked as they are read.
+    for (const path of [...paths.filter((path) => !helperSafePath(path)), ...paths.filter(helperSafePath)]) {
+      const safe = helperSafePath(path);
+      if (safe && withheld.has(path)) continue;
+      const isUntracked = untrackedPaths.has(path);
+      const withinBudget = Date.now() < deadline && (!isUntracked || untrackedReads < MAX_DIFF_UNTRACKED_FILES);
+      if (safe && (!withinBudget || unknownProtectedSize)) {
+        skipped.add(path);
+        continue;
+      }
+      const full = join(cwd, path);
+      const size = regularFileSize(full);
+      if (size === null) {
+        if (safe) skipped.add(path);
+        else if (!isUntracked) unknownProtectedSize = true;
+        continue;
+      }
+      if (safe && uncheckedProtectedSizes.has(size)) {
+        skipped.add(path);
+        continue;
+      }
+      let sha: string | null = null;
+      if (withinBudget && (!isUntracked || size <= MAX_DIFF_FILE_BYTES)) {
+        if (isUntracked) untrackedReads += 1;
+        sha = await worktreeBlob(full, size, algorithm, deadline);
+      }
+      if (!sha) {
+        skipped.add(path);
+        // An unread protected file could still match another file of the same size.
+        if (!safe) uncheckedProtectedSizes.add(size);
+      } else if (!safe) {
+        protectedBlobs.add(sha);
+      } else if (protectedBlobs.has(sha)) {
+        withheld.add(path);
+      }
+    }
+  }
+
+  const withhold = (path: string, ...shas: (string | undefined)[]) => {
+    if (!helperSafePath(path) || shas.some((sha) => sha && !zeroSha(sha) && protectedBlobs.has(sha))) withheld.add(path);
+  };
+  for (const entry of entries) withhold(entry.path, entry.oldSha, entry.newSha);
+  for (const path of untracked) withhold(path);
+  const mayShow = (path: string) => !withheld.has(path) && !skipped.has(path);
+  return {
+    tracked: entries.map((entry) => entry.path).filter(mayShow),
+    untracked: untracked.filter(mayShow),
+    hidden: [...withheld],
+    truncated: skipped.size > 0
+  };
+}
+
+/** Patch of the permitted tracked paths; copy detection runs only among them. */
+async function trackedPatch(cwd: string, command: 'diff' | 'diff-index', range: string, paths: string[], ws: string[], deadline: number) {
+  const result = paths.length > 0 ? await gitAsync(cwd, [...diffArgs(command), ...ws, '-C', range, '--', ...paths], deadline) : { ok: true, out: '' };
+  return { patch: result.out, truncated: !result.ok };
+}
+
+/** Full uncommitted diff of a checkout: tracked changes against HEAD plus
+ * untracked files as new-file diffs. Async with one request deadline and a
+ * total byte budget; read-only, never stages anything. Chunks are joined
+ * without a separator (each already ends in a newline). */
+export async function getWorktreeDiff(cwd: string, opts: DiffOptions = {}): Promise<DiffResult> {
+  const deadline = opts.deadline ?? Date.now() + DIFF_DEADLINE_MS;
+  const ws = opts.whitespace ? ['-w'] : [];
+  const branchResult = await gitAsync(cwd, ['branch', '--show-current'], deadline);
+  const branch = branchResult.out.trim() || null;
+  const listed = await gitAsync(cwd, ['-c', 'core.quotePath=false', 'ls-files', '--others', '--exclude-standard', '-z'], deadline, [0], LISTING);
+  if (!listed.ok) throw new Error('git change listing failed or timed out');
+  const allowed = await withholdProtected(cwd, deadline, 'diff-index', 'HEAD', ['HEAD'], nulList(listed.out));
+  const tracked = await trackedPatch(cwd, 'diff-index', 'HEAD', allowed.tracked, ws, deadline);
+
+  let truncated = allowed.truncated || tracked.truncated;
+  let bytes = Buffer.byteLength(tracked.patch);
+  const chunks = [tracked.patch];
+  for (const path of allowed.untracked) {
+    if (Date.now() >= deadline) {
+      truncated = true;
+      break;
+    }
+    const size = regularFileSize(join(cwd, path));
+    if (size === null || size > MAX_DIFF_FILE_BYTES) {
+      // Not a regular file, unreadable or oversized: skipped, never read.
+      truncated = true;
+      continue;
+    }
+    const result = await gitAsync(cwd, untrackedDiffArgs(ws, path), deadline, [0, 1]);
+    const cost = Buffer.byteLength(result.out);
+    if (!result.ok || bytes + cost > MAX_DIFF_PATCH_BYTES) {
+      truncated = true;
+      continue;
+    }
+    bytes += cost;
+    chunks.push(result.out);
+  }
+  return { branch, patch: chunks.join(''), truncated, hiddenFiles: hiddenNames(allowed.hidden) };
+}
+
+/** Async reviewBase for the diff path. */
+async function reviewBaseAsync(cwd: string, requested: string | undefined, deadline: number): Promise<{ base: string; ref: string }> {
+  let base = requested?.trim().replace(/^origin\//, '') ?? '';
+  if (base) {
+    const check = await gitAsync(cwd, ['check-ref-format', '--branch', base], deadline);
+    if (!check.ok) throw new GitDiffClientError('Invalid base branch');
+  } else {
+    const symbolic = await gitAsync(cwd, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], deadline);
+    base = symbolic.ok ? symbolic.out.trim().replace(/^origin\//, '') : '';
+    if (!base) {
+      const main = await gitAsync(cwd, ['rev-parse', '--verify', '--quiet', 'refs/remotes/origin/main'], deadline);
+      const master = await gitAsync(cwd, ['rev-parse', '--verify', '--quiet', 'refs/remotes/origin/master'], deadline);
+      const current = await gitAsync(cwd, ['branch', '--show-current'], deadline);
+      base = main.ok ? 'main' : master.ok ? 'master' : current.out.trim();
+    }
+  }
+  const remote = `refs/remotes/origin/${base}`;
+  const remoteCheck = await gitAsync(cwd, ['rev-parse', '--verify', '--quiet', remote], deadline);
+  const ref = remoteCheck.ok ? remote : base;
+  const refCheck = await gitAsync(cwd, ['rev-parse', '--verify', '--quiet', ref], deadline);
+  if (!refCheck.ok) throw new GitDiffClientError(`Base branch '${base}' is unavailable locally`);
+  return { base, ref };
+}
+
+/** Committed branch diff against the review base, filtered like the
+ * worktree diff. Never fetches, stages, or pushes. */
+export async function getBranchDiff(cwd: string, requestedBase?: string, opts: DiffOptions = {}): Promise<DiffResult & { base: string }> {
+  const deadline = opts.deadline ?? Date.now() + DIFF_DEADLINE_MS;
+  const branchResult = await gitAsync(cwd, ['branch', '--show-current'], deadline);
+  const branch = branchResult.out.trim();
+  if (!branch) throw new GitDiffClientError('A named branch is required');
+  const { base, ref } = await reviewBaseAsync(cwd, requestedBase, deadline);
+  const mergeBase = await gitAsync(cwd, ['merge-base', ref, 'HEAD'], deadline);
+  if (!mergeBase.ok) throw new GitDiffClientError(`Branch has no common history with '${base}'`);
+  const range = `${ref}...HEAD`;
+  const allowed = await withholdProtected(cwd, deadline, 'diff', range, [mergeBase.out.trim(), 'HEAD'], []);
+  const diff = await trackedPatch(cwd, 'diff', range, allowed.tracked, opts.whitespace ? ['-w'] : [], deadline);
+  return { branch, base, patch: diff.patch, truncated: diff.truncated, hiddenFiles: hiddenNames(allowed.hidden) };
+}
+
 /** Committed diff for helper input, excluding credential and environment files. */
 export function getReviewChangesForHelper(cwd: string, requestedBase?: string) {
   const { ref } = reviewBase(cwd, requestedBase);
   const changed = nulList(gitOutput(cwd, ['diff', '--name-only', '-z', '--no-renames', `${ref}...HEAD`]));
   const files = changed.filter(helperSafePath);
   return {
-    patch: files.length === 0 ? '' : gitOutput(cwd, ['--literal-pathspecs', 'diff', '--no-ext-diff', '--no-color', `${ref}...HEAD`, '--', ...files]),
+    patch: files.length === 0 ? '' : gitOutput(cwd, trackedDiffArgs([], `${ref}...HEAD`, files)),
     skippedFiles: changed.filter(path => !helperSafePath(path)).slice(0, 100).map(path => path.slice(0, 300))
   };
 }
@@ -157,7 +482,7 @@ function reviewBase(cwd: string, requested?: string): { base: string; ref: strin
 
 /** Returns the committed and uncommitted state that a user must review before
  * committing or publishing. This function never fetches, stages, or pushes. */
-export async function getGitReviewState(cwd: string, requestedBase?: string): Promise<GitWorktreeReview> {
+export async function getGitReviewState(cwd: string, requestedBase?: string, opts: DiffOptions = {}): Promise<GitWorktreeReview> {
   const branch = gitOutput(cwd, ['branch', '--show-current']).trim();
   if (!branch) throw new Error('A named branch is required');
   const { base, ref } = reviewBase(cwd, requestedBase);
@@ -186,7 +511,7 @@ export async function getGitReviewState(cwd: string, requestedBase?: string): Pr
     files: changes.files,
     commits,
     changedFiles: nulList(gitOutput(cwd, ['diff', '--name-only', '-z', '--no-renames', `${ref}...HEAD`])).sort(),
-    patch: gitOutput(cwd, ['diff', '--no-ext-diff', '--no-color', `${ref}...HEAD`])
+    patch: gitOutput(cwd, [...diffArgs(), ...(opts.whitespace ? ['-w'] : []), `${ref}...HEAD`])
   };
 }
 

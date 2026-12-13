@@ -104,5 +104,5 @@ fn pinned_skill_dispatch_records_and_delivers_the_exact_version() {
     assert_eq!(ledger.skills.len(), 2);
     // A missing pin must never silently follow newest.
     std::fs::write(&bank, bank_content("9.0.0").to_string()).unwrap();
-    assert!(crate::skill_bindings::resolve(&cfg.defaults, "test", "codex", None).is_err());
+    assert!(crate::skill_bindings::resolve(&cfg.defaults, "test", "codex", None, None).is_err());
 }

@@ -113,6 +113,7 @@ fn controls_are_ignored_reset_clears_and_existing_gate_wins() {
         "paid_route_approval_revoke",
         "review_hold",
         "review_hold_release",
+        "route_gate_release",
         "fix",
     ] {
         let mut control = e.clone();
@@ -193,6 +194,46 @@ fn transient_dispatch_refusals_never_gate() {
 
 /// Setup worked on the third attempt (the agent launched and then failed),
 /// so the setup failures are not three in a row.
+#[test]
+fn pre_start_route_gates_do_not_count_or_interrupt_setup_attempts() {
+    let setup = failure("setup failed");
+    let prof = profile(Path::new("/tmp"));
+    let release = LedgerEntry::new_route_gate_release("test", &prof, "#1462");
+    for (reason, class) in [
+        (
+            "route_unavailable",
+            crate::ledger::FailureClass::HumanBlocked,
+        ),
+        (
+            "native_handoff_unconfirmed",
+            crate::ledger::FailureClass::HarnessError,
+        ),
+    ] {
+        let mut gate = failure("route refused");
+        gate.set_failure(class, crate::ledger::FailureStage::Route);
+        gate.attempts_started = Some(0);
+        gate.human_required = true;
+        gate.human_required_reason_code = Some(reason.into());
+
+        let active = lookup(std::slice::from_ref(&gate));
+        assert_eq!(active.0, 0, "{reason}");
+        assert_eq!(active.6.as_deref(), Some(reason));
+        let released = lookup(&[gate.clone(), release.clone()]);
+        assert_eq!(released.0, 0, "{reason}");
+        assert!(!released.4, "{reason}");
+
+        let mixed = lookup(&[
+            setup.clone(),
+            setup.clone(),
+            gate,
+            release.clone(),
+            setup.clone(),
+        ]);
+        assert_eq!(mixed.0, 3, "{reason}");
+        assert_eq!(mixed.6.as_deref(), Some("repeated_setup_failure"));
+    }
+}
+
 #[test]
 fn agent_failure_between_setup_failures_resets_the_streak() {
     let setup = failure("insufficient free space on temporary filesystem (/tmp): 9 GiB available");

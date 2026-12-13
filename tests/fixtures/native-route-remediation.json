@@ -1,0 +1,42 @@
+[
+  {
+    "result": "no_automatic_remediation",
+    "profile": "gah",
+    "work_id": "#1723",
+    "reason_code": "route_unavailable",
+    "required_authority": "operator",
+    "safe_actions": [
+      {
+        "kind": "command",
+        "summary": "Release this routing gate without resetting prior attempts or budgets",
+        "command": "gah ledger release-route-gate --profile gah '#1723'"
+      },
+      {
+        "kind": "inspect",
+        "summary": "Inspect the blocked work item and route provenance",
+        "command": "gah ledger work '#1723'"
+      }
+    ],
+    "reason": "No eligible route remains: every candidate already failed a capability check for this work item; correct routing, then release the route gate without resetting attempts"
+  },
+  {
+    "result": "no_automatic_remediation",
+    "profile": "gah",
+    "work_id": "#1723",
+    "reason_code": "native_handoff_unconfirmed",
+    "required_authority": "operator",
+    "safe_actions": [
+      {
+        "kind": "command",
+        "summary": "Release this routing gate without resetting prior attempts or budgets",
+        "command": "gah ledger release-route-gate --profile gah '#1723'"
+      },
+      {
+        "kind": "inspect",
+        "summary": "Inspect the blocked work item and route provenance",
+        "command": "gah ledger work '#1723'"
+      }
+    ],
+    "reason": "The central native handoff remained unconfirmed after repeated retries; inspect the central/worker connection, then release the route gate without resetting attempts"
+  }
+]

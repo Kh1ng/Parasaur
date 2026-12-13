@@ -15,7 +15,7 @@ pub enum UsageUnknownReason {
 /// Durable sinks share this boundary so early dispatch rows and current
 /// attempt records carry a reason for absent usage. Historical rows retain
 /// unknown telemetry rather than acquiring inferred facts during import.
-/// Control/marker rows (`claim`, `clear_attempts`, `review_hold`, approval
+/// Control/marker rows (`claim`, `clear_attempts`, `route_gate_release`, `review_hold`, approval
 /// records, ...) never describe an execution, so they get no inferred reason;
 /// otherwise every dispatch's claim row would be counted as a run that never
 /// started on top of its real completion row.
@@ -308,6 +308,7 @@ mod control_row_tests {
             LedgerEntry::new_clear_attempts("test", &prof, "TICKET-1"),
             LedgerEntry::new_review_hold("test", &prof, "TICKET-1", None),
             LedgerEntry::new_review_hold_release("test", &prof, "TICKET-1"),
+            LedgerEntry::new_route_gate_release("test", &prof, "TICKET-1"),
         ] {
             let normalized = entry.normalized_for_persistence();
             assert_eq!(

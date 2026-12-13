@@ -56,6 +56,7 @@ import {
 import { previewProxy, detectDevPort, loopbackHttpReady } from './previewProxy.js';
 import { runProfileList, runSubscriptionRoutes, runQuotaFailure, type SubscriptionRoute, type QuotaFailure } from '../gahCli.js';
 import { randomUUID } from 'node:crypto';
+import { GAHError } from '@git-agent-harness/shared';
 import type { ChatSessionEvent, ChatTranscriptTurn, ChatUsage, Skill } from '@git-agent-harness/contracts';
 import type { ProfileSummary } from '@git-agent-harness/contracts';
 import { resolveSkillBindings } from '../skillBank.js';
@@ -64,6 +65,7 @@ import { restoreProfileSelections } from './profileSelections.js';
 import { reportChatTurn } from '../authHealth.js';
 import { resolveChatProject } from '../projectCatalog.js';
 import { createWorkspace, getSession, sessionBranchName, storeSession } from './chatSessions.js';
+import { terminalKey, terminals } from '../terminals.js';
 import type { ManagerAdapter, ManagerAttachment } from './registry.js';
 import { CHAT_ATTACHMENT_LIMITS, listChatAttachments, loadChatAttachments, mayUseAttachment, selectReplayAttachments, withAttachmentStoreLock, type ChatAttachmentPrincipal } from './chatAttachments.js';
 import { CHAT_ATTACHMENT_BACKENDS, SCHEDULED_CHAT_BACKENDS, chatAttachmentsUnsupportedMessage } from '@git-agent-harness/contracts';
@@ -131,6 +133,9 @@ let permissionPublisher: PermissionPublish | undefined;
 export interface ManagerChatTurnHooks {
   onPermission?: PermissionPublish;
   wakeRetry?: boolean;
+  /** The user's own text when `message` also carries quoted context; the
+   * fallback title is derived from it alone. */
+  titleText?: string;
   /** The principal sending this message (see webSocketAuth): decides which
    * earlier-turn attachments may replay into the model's context. Absent
    * = the server itself (wakes, internal sends): owner-level access. */
@@ -397,7 +402,15 @@ async function archiveChat(
   if (activeProfiles.has(chatKey(profile, sessionId))) throw new Error('Stop this turn before archiving its workspaces.');
   const key = chatKey(profile, sessionId);
   activeProfiles.add(key);
+  archivingSessions.add(key);
   try {
+  // Opens are refused from here on (archivingSessions). A terminal open
+  // already resolving its workspace may be rematerializing the worktree:
+  // let it finish so the removal below sees the directory. Then the shell
+  // must be gone (not just signalled) before its cwd is snapshot and removed;
+  // closeKey throws, stopping the archive, if it outlives SIGKILL.
+  await terminalResolutions.get(key)?.catch(() => undefined);
+  await terminals.closeKey(terminalKey(profile, sessionId));
   const stored = getSession(profile, sessionId, chatSessionStoreOptions);
   if (onlyIf && !onlyIf(stored)) return null;
   await flushSession(profile);
@@ -425,7 +438,45 @@ async function archiveChat(
     // The worktree goes away; its preview can't be valid anymore.
     await previewProxy.clear(profile, sessionId);
   }
-  } finally { activeProfiles.delete(key); }
+  } finally { activeProfiles.delete(key); archivingSessions.delete(key); }
+}
+
+/** Sessions whose archive is in progress; no terminal may open in them. */
+const archivingSessions = new Set<string>();
+/** In-flight terminal workspace resolutions, which archive waits out. */
+const terminalResolutions = new Map<string, Promise<string>>();
+
+/** Synchronous gate checked again right before a shell spawns, after the
+ * async workspace resolution, so an archive that started meanwhile wins. */
+export function terminalSessionOpenable(profile: string, sessionId: string): boolean {
+  if (archivingSessions.has(chatKey(profile, sessionId))) return false;
+  const stored = getSession(profile, sessionId, chatSessionStoreOptions);
+  return !!stored && stored.archivedAt === null;
+}
+
+/** Directory a terminal opens in: the live session's workspace. Terminals
+ * run only where this server holds the workspace; a session served by
+ * another node fails closed. */
+export function resolveTerminalCwd(profile: string, sessionId: string): Promise<string> {
+  const key = chatKey(profile, sessionId);
+  const stored = getSession(profile, sessionId, chatSessionStoreOptions);
+  if (!stored || !terminalSessionOpenable(profile, sessionId)) return Promise.reject(new GAHError('Chat session is unavailable or archived.', 'TERMINAL_SESSION_UNAVAILABLE'));
+  // ponytail: one in-flight resolution per session; a concurrent open joins it.
+  const existing = terminalResolutions.get(key);
+  if (existing) return existing;
+  const pending = resolveTerminalWorkspace(profile, sessionId, stored).finally(() => terminalResolutions.delete(key));
+  terminalResolutions.set(key, pending);
+  return pending;
+}
+
+async function resolveTerminalWorkspace(profile: string, sessionId: string, stored: NonNullable<ReturnType<typeof getSession>>): Promise<string> {
+  const route = await chatRoute(profile, stored.nodeId, stored.backend, false);
+  if (route.remote) throw new GAHError('This workspace is on another node. Terminals run only on the node that serves this dashboard.', 'TERMINAL_REMOTE_WORKSPACE');
+  const profileInfo = await findProfileInfo(route.profileName);
+  if (!profileInfo) throw new GAHError(`Profile '${profile}' not found`, 'TERMINAL_PROFILE_NOT_FOUND');
+  const resolved = await resolveSessionCwd(profile, sessionId, profileInfo, chatSessionStoreOptions);
+  if (!resolved) throw new GAHError('Chat session is unavailable or archived.', 'TERMINAL_SESSION_UNAVAILABLE');
+  return resolved.cwd;
 }
 
 /** Restores an archived chat session; active and settled sessions retain
@@ -837,7 +888,10 @@ export async function runTurn(
         const reasoningEffort = ownBackend ? context.reasoningEffort : undefined;
         const binding = isSlashCommand
           ? { source: 'canonical' as const, skills: [] }
-          : resolveSkillBindings(profile, backendId, { sessionId: context.sessionId });
+          // #1730: manager chat resolves with the manager role so audience
+          // filtering keeps worker-only skills out; the manager-only
+          // gah-manager skill still applies here.
+          : resolveSkillBindings(profile, backendId, { sessionId: context.sessionId, role: 'manager' });
         const attemptPrompt = applyBoundSkills(prompt, binding.skills);
         if (!isSlashCommand) {
           active.chunkWriter?.append({
@@ -1223,13 +1277,14 @@ export function sendManagerChatMessage(
     // A scheduled turn routes and prepares on its pinned choice, never on what the chat was switched to.
     const pinned = hooks.scheduled ? { ...session, backend: hooks.scheduled.backend, backendInstance: null, model: hooks.scheduled.model, reasoningEffort: null } : session;
     const route = requireAttachmentRoute(await chatRoute(profile, nodeId ?? session.nodeId, pinned.backend), pinned.backend);
-    if (!session.title && !message.trim().startsWith('/')) {
-      const fallbackTitle = chatTitleFromText(message);
+    const titleText = hooks.titleText ?? message;
+    if (!session.title && !titleText.trim().startsWith('/')) {
+      const fallbackTitle = chatTitleFromText(titleText);
       if (fallbackTitle) {
         session = updateSession(profile, sessionId, { title: fallbackTitle }, chatSessionStoreOptions);
         // The title helper can use a separate backend without a permission UI.
         if (!hooks.scheduled) {
-          void generateChatTitle(profile, sessionId, session, message, route, fallbackTitle)
+          void generateChatTitle(profile, sessionId, session, titleText, route, fallbackTitle)
             .catch(error => console.error('[managerChat] helper title failed:', error));
         }
       }

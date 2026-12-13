@@ -5,11 +5,13 @@ import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Skill } from '@git-agent-harness/contracts';
+import { fileURLToPath } from 'node:url';
 import {
   addBinding,
   addCanonicalSkillBinding,
   clearSkillBindings,
   deleteSkill,
+  ensureSkillAudience,
   getSkill,
   listBindings,
   listSkills,
@@ -272,11 +274,12 @@ test('seed from docs makes the doc a first-class record, idempotently', async ()
     const docPath = join(dir, 'gah-manager-skill.md');
     writeFileSync(docPath, '# Role: GAH Manager\n\ncontent here\n', 'utf8');
     try {
-      const seeded = seedSkillFromDocs(docPath, 'docs/gah-manager-skill.md', 'gah-manager', '1.0.0', 'GAH Manager', 'desc', ['hermes']);
+      const seeded = seedSkillFromDocs(docPath, 'docs/gah-manager-skill.md', 'gah-manager', '1.0.0', 'GAH Manager', 'desc', ['hermes'], 'manager');
       assert.equal(seeded?.content, '# Role: GAH Manager\n\ncontent here\n');
+      assert.equal(seeded?.audience, 'manager');
       // Idempotent: a second seed never overwrites.
       writeFileSync(docPath, '# changed', 'utf8');
-      assert.equal(seedSkillFromDocs(docPath, 'docs/gah-manager-skill.md', 'gah-manager', '1.0.0', 'GAH Manager', 'desc', ['hermes']), null);
+      assert.equal(seedSkillFromDocs(docPath, 'docs/gah-manager-skill.md', 'gah-manager', '1.0.0', 'GAH Manager', 'desc', ['hermes'], 'manager'), null);
       assert.equal(getSkill('gah-manager', '1.0.0')?.content, '# Role: GAH Manager\n\ncontent here\n');
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -296,5 +299,96 @@ test('skill binding pins survive newer versions and clearing restores newest', a
     assert.equal(resolveSkillBindings('repo', 'hermes').skills[0].version, '1.0.0');
     setSkillBindings('repo', 'hermes', ['alpha']);
     assert.equal(resolveSkillBindings('repo', 'hermes').skills[0].version, '3.0.0');
+  });
+});
+
+
+test('manager-only skills are filtered for workers at every label scope (#1730)', async () => {
+  await withTempBank(() => {
+    // Legacy layout: gah-manager bound at an unscoped canonical label and at
+    // a profile override (the chat UI saves the inherited set plus a toggle
+    // there), its record still without the audience field.
+    putSkill(skill('gah-manager', '1.0.0', '# Role: Parasaur Manager\n\nYou do not write the fix yourself.'));
+    putSkill(skill('team-rules', '1.0.0'));
+    addCanonicalSkillBinding('gah-manager', 'hermes');
+    setSkillBindings('repo', 'hermes', ['gah-manager', 'team-rules']);
+
+    assert.deepEqual(
+      resolveSkillBindings('repo', 'hermes', { role: 'worker' }).skills.map(({ id }) => id),
+      ['team-rules']
+    );
+    assert.deepEqual(
+      resolveSkillBindings('repo', 'hermes', { role: 'manager' }).skills.map(({ id }) => id),
+      ['gah-manager', 'team-rules']
+    );
+    // Role-less resolutions (status views, bindings UI) apply no filter.
+    assert.deepEqual(
+      resolveSkillBindings('repo', 'hermes').skills.map(({ id }) => id),
+      ['gah-manager', 'team-rules']
+    );
+  });
+});
+
+test('the built-in manager skill id is manager-only even without the audience field (#1730)', async () => {
+  await withTempBank(() => {
+    putSkill(skill('gah-manager', '1.0.0')); // no audience: as written before #1730
+    addCanonicalSkillBinding('gah-manager', 'hermes');
+    assert.deepEqual(
+      resolveSkillBindings('repo', 'hermes', { role: 'worker' }).skills,
+      []
+    );
+    assert.deepEqual(
+      resolveSkillBindings('repo', 'hermes', { role: 'manager' }).skills.map(({ id }) => id),
+      ['gah-manager']
+    );
+  });
+});
+
+test('ensureSkillAudience marks every version without touching content, versions or bindings', async () => {
+  await withTempBank(() => {
+    putSkill(skill('gah-manager', '0.9.0', 'old text'));
+    putSkill(skill('gah-manager', '1.0.0', 'new text'));
+    putSkill(skill('other', '1.0.0'));
+    // A version-pinned canonical binding must keep its pin.
+    addBinding('gah-manager', 'backend:hermes');
+    const file = JSON.parse(readFileSync(join(process.env.PARASAUR_SKILL_BANK_PATH!), 'utf8'));
+    file.bindings['gah-manager'] = [{ label: 'backend:hermes', version: '0.9.0' }];
+    writeFileSync(process.env.PARASAUR_SKILL_BANK_PATH!, JSON.stringify(file));
+
+    ensureSkillAudience('gah-manager', 'manager');
+    ensureSkillAudience('gah-manager', 'manager'); // idempotent
+
+    assert.equal(getSkill('gah-manager', '0.9.0')?.audience, 'manager');
+    assert.equal(getSkill('gah-manager', '0.9.0')?.content, 'old text');
+    assert.equal(getSkill('gah-manager', '1.0.0')?.audience, 'manager');
+    assert.equal(getSkill('other', '1.0.0')?.audience, undefined);
+    assert.deepEqual(listBindings('gah-manager'), ['backend:hermes']);
+
+    // The pin still resolves for the manager; the worker gets nothing.
+    const manager = resolveSkillBindings('repo', 'hermes', { role: 'manager' });
+    assert.deepEqual(manager.skills.map(({ id, version }) => `${id}@${version}`), ['gah-manager@0.9.0']);
+    assert.deepEqual(resolveSkillBindings('repo', 'hermes', { role: 'worker' }).skills, []);
+  });
+});
+
+test('shared fixture pins this resolver and the Rust resolver together (#1730)', async () => {
+  const fixturePath = fileURLToPath(new URL('../../../tests/fixtures/skill_bank_audience.json', import.meta.url));
+  const fixture = JSON.parse(readFileSync(fixturePath, 'utf8')) as {
+    bank: unknown;
+    cases: { profile: string; backend: string; instance: string | null; role: 'manager' | 'worker' | null; expected: string[] }[];
+  };
+  await withTempBank(() => {
+    writeFileSync(process.env.PARASAUR_SKILL_BANK_PATH!, JSON.stringify(fixture.bank));
+    for (const testCase of fixture.cases) {
+      const resolved = resolveSkillBindings(testCase.profile, testCase.backend, {
+        instance: testCase.instance ?? undefined,
+        role: testCase.role ?? undefined
+      });
+      assert.deepEqual(
+        resolved.skills.map(({ id, version }) => `${id}@${version}`),
+        testCase.expected,
+        `case profile=${testCase.profile} backend=${testCase.backend} instance=${testCase.instance} role=${testCase.role}`
+      );
+    }
   });
 });

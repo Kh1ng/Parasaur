@@ -27,6 +27,7 @@ struct RunView {
 pub(super) struct Offered {
     pub run_id: String,
     pub detail: String,
+    pub phase: String,
 }
 
 #[cfg(target_os = "linux")]
@@ -50,13 +51,46 @@ fn request(cfg: &GahConfig, path: &str, body: &serde_json::Value) -> Result<Vec<
         .context("Central native service credential unavailable")?;
     let response =
         crate::curl_http::request_controller(url.as_str(), &serde_json::to_string(body)?, &token)?;
-    ensure!(
-        response.status == 200,
-        "Central native {path} unconfirmed (HTTP {}{})",
-        response.status,
-        refusal_reason(&response.body)
-    );
+    if response.status != 200 {
+        if path == "reserve" {
+            if let Some(route_error) = route_refusal(&response.body) {
+                return Err(route_error);
+            }
+        }
+        anyhow::bail!(
+            "Central native {path} unconfirmed (HTTP {}{})",
+            response.status,
+            refusal_reason(&response.body)
+        );
+    }
     Ok(response.body)
+}
+
+/// The central run a refusal belongs to: a cancelled start still cooling down.
+#[derive(Debug)]
+pub(super) struct RefusedRun(pub String);
+impl std::fmt::Display for RefusedRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "native run {}", self.0)
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn route_refusal(body: &[u8]) -> Option<anyhow::Error> {
+    let response: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let route: crate::routing::RouteError =
+        serde_json::from_value(response.get("route_error")?.clone()).ok()?;
+    let error = anyhow::Error::new(route);
+    Some(
+        match response
+            .get("run_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|run| uuid::Uuid::parse_str(run).is_ok())
+        {
+            Some(run) => error.context(RefusedRun(run.to_string())),
+            None => error,
+        },
+    )
 }
 
 /// The central's stated reason for refusing, so the loop's log says what to fix.
@@ -130,6 +164,7 @@ pub(super) fn submit(cfg: &GahConfig, args: &DispatchArgs) -> Result<Offered> {
     }
     Ok(Offered {
         run_id: binding.run_id.clone(),
+        phase: phase.clone(),
         detail: format!(
             "native run {} on worker {}: {phase}",
             binding.run_id, binding.node_id
@@ -140,6 +175,69 @@ pub(super) fn submit(cfg: &GahConfig, args: &DispatchArgs) -> Result<Offered> {
 #[cfg(not(target_os = "linux"))]
 pub(super) fn submit(_cfg: &GahConfig, _args: &DispatchArgs) -> Result<Offered> {
     anyhow::bail!("Central native controller execution requires Linux/WSL")
+}
+
+pub(super) fn record_outcome(
+    cfg: &GahConfig,
+    label: &str,
+    work_id: Option<&str>,
+    args: &DispatchArgs,
+    offered: Result<Offered>,
+) -> Result<Option<String>> {
+    match offered {
+        Ok(offered) => {
+            if offered.phase == "cancelled" {
+                // Record the broker's run id: an adopted reservation keeps its original run.
+                return super::native_refusal::defer_cancelled(
+                    cfg,
+                    args,
+                    label,
+                    work_id,
+                    &offered.run_id,
+                    &offered.detail,
+                );
+            }
+            let detail = format!("Deferred {label}: {}", offered.detail);
+            crate::events::record_with_run_id_and_reason_code(
+                cfg,
+                crate::events::EventType::WorkDeferred,
+                Some(&args.profile),
+                work_id,
+                Some(&offered.run_id),
+                detail.clone(),
+                Some("native_handoff"),
+            )?;
+            Ok(Some(detail))
+        }
+        Err(error) => match error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<crate::routing::RouteError>())
+        {
+            Some(route_error) if route_error.is_capacity_deferral() => {
+                // A cancelled start's cooldown belongs to that run, not to the new request.
+                let mut args = args.clone();
+                if let Some(run) = error.downcast_ref::<RefusedRun>() {
+                    args.run_id = Some(run.0.clone());
+                }
+                super::record_capacity_deferral(cfg, &args, label, work_id, &error).map(|outcome| {
+                    outcome.map(|detail| detail.replacen("Deferred ", "Deferred item ", 1))
+                })
+            }
+            Some(route_error) if route_error.is_item_scoped() => {
+                super::native_refusal::record_terminal_refusal(
+                    cfg,
+                    args,
+                    label,
+                    work_id,
+                    route_error,
+                )
+            }
+            Some(route_error) => {
+                super::native_refusal::defer_route_refusal(cfg, args, label, work_id, route_error)
+            }
+            None => super::native_refusal::defer_unconfirmed(cfg, args, label, work_id, &error),
+        },
+    }
 }
 
 pub(super) fn apply_holds(

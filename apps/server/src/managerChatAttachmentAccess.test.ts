@@ -109,7 +109,7 @@ test('attachment use is bound to the WS principal; credentialless and foreign-de
   const sockets: WebSocket[] = [];
   const send = async (ws: WebSocket, requestId: string, attachments: string[]): Promise<ServerMessage> => {
     const reply = replyFor(ws, requestId);
-    ws.send(JSON.stringify({ type: 'manager.chat.send', requestId, profile, message: 'hello', attachments }));
+    ws.send(JSON.stringify({ type: 'manager.chat.send', requestId, profile, message: 'hello', quotedContext: 'quoted diff line', attachments }));
     return reply;
   };
   try {
@@ -150,11 +150,13 @@ test('attachment use is bound to the WS principal; credentialless and foreign-de
     const ownerReply = await send(owner, 'req-owner', [foreign.id]);
     assert.equal(ownerReply.type, 'manager.chat.reply');
 
-    // The owner's history DOES show the attachment chips.
+    // The owner's turn keeps both the quoted diff and the attachment descriptor.
     const ownerHistory = replyFor(owner, 'hist-owner');
     owner.send(JSON.stringify({ type: 'manager.chat.historyRequest', requestId: 'hist-owner', profile }));
-    const ownerHistoryReply = await ownerHistory as { turns: { attachments?: unknown }[] };
-    assert.ok(ownerHistoryReply.turns.some((turn) => turn.attachments !== undefined));
+    const ownerHistoryReply = await ownerHistory as { turns: { text: string; attachments?: { id: string }[] }[] };
+    assert.ok(ownerHistoryReply.turns.some((turn) =>
+      turn.text.includes('quoted diff line') && turn.attachments?.some((attachment) => attachment.id === foreign.id)
+    ));
   } finally {
     claude.runTurn = originalRunTurn;
     for (const ws of sockets) ws.terminate();

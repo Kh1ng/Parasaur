@@ -82,6 +82,13 @@ pub enum HumanRequiredReason {
     /// operator notified. A valid grant releases the durable hold and the
     /// existing loop re-selects the work automatically.
     ExternalApiApprovalRequired,
+    /// Every route candidate is excluded by this work item's own capability
+    /// history (local or central routing), so no retry can route it. Inspect
+    /// the skipped routes and release the work-item gate after correcting routing.
+    RouteUnavailable,
+    /// Repeated native handoff responses were unconfirmed and the work item
+    /// now requires an operator to inspect the central/worker connection.
+    NativeHandoffUnconfirmed,
     /// Unknown reason - for historical records without a code or genuinely
     /// unclassifiable cases. Missing data is never inferred as a different reason.
     #[default]
@@ -108,6 +115,8 @@ impl HumanRequiredReason {
             Self::StuckLoopGate => "stuck_loop_gate",
             Self::TerminalHarnessFailure => "terminal_harness_failure",
             Self::ExternalApiApprovalRequired => "external_api_approval_required",
+            Self::RouteUnavailable => "route_unavailable",
+            Self::NativeHandoffUnconfirmed => "native_handoff_unconfirmed",
             Self::Unknown => "unknown",
         }
     }
@@ -133,6 +142,9 @@ impl HumanRequiredReason {
             "stuck_loop_gate" => Self::StuckLoopGate,
             "terminal_harness_failure" => Self::TerminalHarnessFailure,
             "external_api_approval_required" => Self::ExternalApiApprovalRequired,
+            // Written by earlier builds of the native route gate.
+            "route_unavailable" | "native_route_unavailable" => Self::RouteUnavailable,
+            "native_handoff_unconfirmed" => Self::NativeHandoffUnconfirmed,
             _ => Self::Unknown,
         }
     }
@@ -157,6 +169,8 @@ impl HumanRequiredReason {
             Self::StuckLoopGate,
             Self::TerminalHarnessFailure,
             Self::ExternalApiApprovalRequired,
+            Self::RouteUnavailable,
+            Self::NativeHandoffUnconfirmed,
             Self::Unknown,
         ]
     }

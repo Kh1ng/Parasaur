@@ -903,7 +903,9 @@ where
             effective_routing,
         )? {
             if candidate.included_in_quota
-                && (reason.reason == "max_concurrent_reached" || reason.unavailable_until.is_some())
+                && (reason.reason == "max_concurrent_reached"
+                    || reason.reason == BACKEND_NOT_READY
+                    || reason.unavailable_until.is_some())
             {
                 included_capacity_is_temporarily_blocked = true;
             }
@@ -937,6 +939,10 @@ where
     }
     .into())
 }
+
+/// A worker reports the route installed but disabled or logged out. Older
+/// catalogs never produce it, so their routes keep "backend CLI not installed".
+pub const BACKEND_NOT_READY: &str = "backend_not_ready";
 
 #[allow(clippy::too_many_arguments)]
 fn skip_reason_for_candidate<F>(
@@ -977,15 +983,25 @@ where
         .as_deref()
         .is_some_and(runner::is_executable_path);
     let executable_available = if let Some(instances) = &runtime.remote_instances {
-        instances
+        let instance = instances
             .get(&identity.backend_instance)
-            .is_some_and(|instance| {
+            .filter(|instance| {
                 instance.backend == backend
                     && (instance.models.is_empty()
                         || model.is_some_and(|model| {
                             instance.models.iter().any(|supported| supported == model)
                         }))
-            })
+            });
+        if instance.is_some_and(|instance| !instance.ready) {
+            return Ok(Some(SkippedBackend {
+                backend_instance: Some(identity.backend_instance.clone()),
+                backend: backend.to_string(),
+                model: model.map(str::to_string),
+                reason: BACKEND_NOT_READY.into(),
+                unavailable_until: None,
+            }));
+        }
+        instance.is_some()
     } else if identity.explicit_instance {
         configured_executable_available
     } else {
