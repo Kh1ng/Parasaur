@@ -7,7 +7,7 @@ import { parseDispatchExecutionOptions } from './dispatchExecutionOptions.js';
  */
 
 import { WebSocket, WebSocketServer } from 'ws';
-import { requiresFleetAuthentication, trustedLanWebSocketMode, webSocketAccessValid, webSocketCanApprovePairing, webSocketPrincipal, webSocketTerminalOwner, webSocketAttachmentPrincipal, webSocketIsOwner } from './webSocketAuth.js';
+import { requiresFleetAuthentication, trustedLanWebSocketMode, webSocketAccessValid, webSocketCanApprovePairing, webSocketPermissionActor, webSocketPrincipal, webSocketTerminalOwner, webSocketAttachmentPrincipal, webSocketIsOwner } from './webSocketAuth.js';
 import { listChatAttachments, mayUseAttachment } from './managerChat/chatAttachments.js';
 import { chatSessionStoreOptions } from './managerChat/chatSessions.js';
 import { SERVER_VERSION } from './server.js';
@@ -552,7 +552,7 @@ async function handleManagerChatSend(ws: WebSocket, message: Extract<ClientMessa
     if (typeof context !== 'string') throw new Error('Quoted diff context must be text.');
     if (context.length > 32_000) throw new Error('Quoted diff context is too long.');
     const prompt = context ? `${message.message}\n\n${frameQuotedContext(context)}` : message.message;
-    const { turn, cancelled } = await sendManagerChatMessage(message.profile, prompt, requestId, message.sessionId, undefined, message.nodeId, { titleText: message.message, attachmentPrincipal: principal, ownerInitiated: webSocketIsOwner(ws) }, message.attachments);
+    const { turn, cancelled } = await sendManagerChatMessage(message.profile, prompt, requestId, message.sessionId, undefined, message.nodeId, { initiator: webSocketPermissionActor(ws), titleText: message.message, attachmentPrincipal: principal, ownerInitiated: webSocketIsOwner(ws) }, message.attachments);
 
     // Send a reply for both outcomes: a cancelled turn reports its partial
     // text plus `cancelled: true` so the client can resolve its in-flight
@@ -598,7 +598,7 @@ async function handleManagerChatCancel(ws: WebSocket, message: Extract<ClientMes
 
 async function handleManagerChatSteer(ws: WebSocket, message: Extract<ClientMessage, { type: 'manager.chat.steer' }>, requestId: string) {
   try {
-    const result = await steerManagerChatTurn(message.profile, message.message, message.sessionId, { owner: webSocketIsOwner(ws) });
+    const result = await steerManagerChatTurn(message.profile, message.message, message.sessionId, webSocketPermissionActor(ws));
     ws.send(JSON.stringify({
       type: 'manager.chat.steered',
       requestId,
@@ -651,7 +651,7 @@ async function handleManagerChatHistoryRequest(ws: WebSocket, message: Extract<C
 
 async function handleManagerChatPermissionRespond(ws: WebSocket, message: Extract<ClientMessage, { type: 'manager.chat.permission.respond' }>, requestId: string) {
   try {
-    const answered = await respondManagerChatPermission(message.profile, message.sessionId, message.permissionId, message.optionId, { owner: webSocketIsOwner(ws) });
+    const answered = await respondManagerChatPermission(message.profile, message.sessionId, message.permissionId, message.optionId, webSocketPermissionActor(ws));
     if (!answered) {
       ws.send(JSON.stringify(createErrorResponse(requestId, new Error('No pending permission request for this conversation.'))));
     }

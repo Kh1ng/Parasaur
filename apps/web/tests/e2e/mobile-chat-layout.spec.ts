@@ -146,11 +146,12 @@ test('chat keeps the composer inside short and offline viewports', async ({ page
   await page.goto('/?page=chat&profile=fixture&chat=mock-session-1');
   const draft = page.getByPlaceholder(/Message the manager/);
   await expect(draft).toBeVisible();
+  const composer = page.locator('.chat-composer');
+  await expect(composer.getByRole('status').filter({ hasText: 'Codex edits files and runs sandboxed commands' })).toBeVisible();
 
   const expectComposerInsideViewport = async () => {
-    await expect.poll(() => draft.evaluate((textarea) => {
-      const composer = textarea.parentElement!.getBoundingClientRect();
-      return Math.max(document.documentElement.scrollHeight, composer.bottom) - window.innerHeight;
+    await expect.poll(() => composer.evaluate((element) => {
+      return Math.max(document.documentElement.scrollHeight, element.getBoundingClientRect().bottom) - window.innerHeight;
     })).toBeLessThanOrEqual(0);
   };
 
