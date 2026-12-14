@@ -19,7 +19,7 @@ export function webSocketGitLabPrincipal(ws: WebSocket): GitLabSession | undefin
 
 /** The authority of a socket's messages: a paired device, a GitLab
  * identity, or a trusted-LAN compatibility browser is not the owner. */
-export function webSocketPrincipal(ws: WebSocket): PermissionActor {
+export function webSocketPermissionActor(ws: WebSocket): PermissionActor {
   const device = deviceClients.get(ws);
   if (device) return { kind: 'device', id: device.id };
   if (compatibilityClients.has(ws)) return { kind: 'device', id: 'trusted-lan' };
