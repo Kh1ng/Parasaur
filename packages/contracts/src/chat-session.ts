@@ -617,7 +617,7 @@ export interface ChatRewindResult {
 }
 
 /** Backends whose manager chat adapters route tool permission requests to Parasaur. */
-export const SCHEDULED_CHAT_BACKENDS: readonly string[] = ['claude', 'codex', 'vibe'];
+export const SCHEDULED_CHAT_BACKENDS: readonly string[] = ['claude', 'codex'];
 
 /** When a scheduled chat prompt runs. Local times are `HH:MM` in the named
  * IANA time zone; `weekday` is 0 (Sunday) to 6. */

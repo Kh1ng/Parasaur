@@ -447,7 +447,7 @@ test('input is validated: intervals, backend, IANA zone, target, and a spent one
     const invalid = { code: 'invalid_scheduled_task' };
     await assert.rejects(tasks.create({ ...hourly, schedule: { kind: 'interval', every: 4, unit: 'minutes' } }), invalid);
     await assert.rejects(tasks.create({ ...newChat, schedule: { kind: 'interval', every: 30, unit: 'minutes' } }), invalid);
-    for (const backend of ['hermes', 'agy', 'openhands']) {
+    for (const backend of ['hermes', 'agy', 'openhands', 'vibe']) {
       await assert.rejects(tasks.create({ ...hourly, backend }), invalid);
     }
     for (const timeZone of ['Mars/Olympus', 'EST', '+05:30', 'europe/london', 'Europe/LONDON']) {
