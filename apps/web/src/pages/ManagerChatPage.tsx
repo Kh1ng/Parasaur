@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { summarizeChatUsage, type SessionUsageSummary } from '../lib/chatUsage.js';
 import ReactMarkdown from 'react-markdown';
-import { MoreHorizontal, Send, Square, MessageSquare, GitBranch, Plus, Archive, Wrench, ShieldAlert, MonitorPlay, X, ExternalLink, HardDrive, RefreshCw, Sparkles, GitPullRequest, AlertTriangle, FileText, Image as ImageIcon, Loader2, FileDiff, Search, ChevronUp, ChevronDown, TerminalSquare } from 'lucide-react';
+import { MoreHorizontal, Send, Square, MessageSquare, GitBranch, GitFork, Plus, Archive, Wrench, ShieldAlert, MonitorPlay, X, ExternalLink, HardDrive, RefreshCw, Sparkles, GitPullRequest, AlertTriangle, FileText, Image as ImageIcon, Loader2, FileDiff, Search, ChevronUp, ChevronDown, TerminalSquare } from 'lucide-react';
 import { useWebSocket } from '../ws/WebSocketContext.js';
 import { TerminalPanel } from '../components/TerminalPanel.js';
 import { ExternalAnchor } from '../components/ExternalAnchor';
@@ -21,6 +21,8 @@ import { SessionDiffPanel } from '../components/SessionDiffPanel.js';
 import { afterSend, formatDiffComments, formatLineRange, type DiffComment } from '../lib/diffComments.js';
 import { ChatSessionDetailDrawer } from '../components/ChatSessionDetailDrawer.js';
 import { ChatRewindDialog } from '../components/ChatRewindDialog.js';
+import { PrChecksBadge } from '../components/PrChecksBadge.js';
+import { CompareStrip } from '../components/CompareStrip.js';
 import { OpenLocalCheckout } from '../components/OpenLocalCheckout.js';
 import { gahApi } from '../api/client.js';
 import { useAutoRefresh } from '../hooks/useAutoRefresh.js';
@@ -41,7 +43,9 @@ import type {
   ChatPrSummary,
   ChatIssueSummary,
   ChatUsage,
-  ChatAttachment
+  ChatAttachment,
+  ChatPrChecksSummary,
+  ChatPrCheckItem
 } from '@git-agent-harness/contracts';
 import { CHAT_ATTACHMENT_BACKENDS, chatAttachmentsUnsupportedMessage } from '@git-agent-harness/contracts';
 
@@ -979,6 +983,9 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   const [gitPrs, setGitPrs] = useState<ChatPrSummary[]>([]);
   const [gitLoading, setGitLoading] = useState(false);
   const [gitError, setGitError] = useState<string | null>(null);
+  const [prChecks, setPrChecks] = useState<ChatPrChecksSummary | null>(null);
+  const [prChecksLoading, setPrChecksLoading] = useState(false);
+  const [forkBusy, setForkBusy] = useState(false);
   // Guards loadGitData against a slow, superseded request overwriting a
   // newer profile/session selection's results (stale-response guard).
   const gitRequestIdRef = useRef(0);
@@ -1049,9 +1056,76 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
     setGitStatus(null);
     setGitIssues([]);
     setGitPrs([]);
+    setPrChecks(null);
     void loadGitData();
   }, [profile, sessionId, chosenNode]);
   useWsReconnectRefresh(() => { void loadGitData(); });
+
+  const loadPrChecks = () => {
+    if (!sessionId || remoteSession) {
+      setPrChecks(null);
+      return;
+    }
+    const forProfile = profile;
+    const forSession = sessionId;
+    setPrChecksLoading(true);
+    gahApi.getGitPrChecks(forProfile, forSession)
+      .then((summary) => {
+        if (activeProfileRef.current === forProfile) setPrChecks(summary);
+      })
+      .catch(() => {
+        if (activeProfileRef.current === forProfile) setPrChecks(null);
+      })
+      .finally(() => {
+        if (activeProfileRef.current === forProfile) setPrChecksLoading(false);
+      });
+  };
+  useEffect(() => { loadPrChecks(); }, [profile, sessionId, remoteSession, reconnectSeq]);
+
+  const compareSiblings = useMemo(() => {
+    const groupId = activeSession?.compareGroupId;
+    if (!groupId) return [];
+    return sessions.filter((s) => s.compareGroupId === groupId && s.outcome === 'live');
+  }, [sessions, activeSession?.compareGroupId]);
+
+  const handleTogglePin = async (targetSessionId: string, pinned: boolean) => {
+    try {
+      await gahApi.updateChatSession(profile, targetSessionId, { pinned });
+      refreshSessions(profile);
+    } catch (error) {
+      setTurns((prev) => [...prev, { role: 'error', text: `Failed to update pin: ${error instanceof Error ? error.message : String(error)}` }]);
+    }
+  };
+
+  const handleForkSession = async (upToTurn?: number) => {
+    if (!activeSession || activeSession.archivedAt !== null || remoteSession || forkBusy) return;
+    setForkBusy(true);
+    try {
+      const forked = await gahApi.forkChatSession(profile, activeSession.id, upToTurn ? { upToTurn } : {});
+      refreshSessions(profile);
+      setSessionId(forked.id);
+    } catch (error) {
+      setTurns((prev) => [...prev, { role: 'error', text: `Failed to fork chat: ${error instanceof Error ? error.message : String(error)}` }]);
+    } finally {
+      setForkBusy(false);
+    }
+  };
+
+  const handleSendFailingCheck = (check: ChatPrCheckItem, prNumber: number | null) => {
+    if (!isConnected || sendBlocked || turnBusy) return;
+    const prompt = `CI check "${check.name}"${check.workflow ? ` (${check.workflow})` : ''} failed on ${prNumber ? `PR #${prNumber}` : 'this branch'}${check.url ? ` (${check.url})` : ''}. Inspect the failure, fix the root cause, and verify locally.`;
+    const requestId = generateRequestId();
+    setTurns((prev) => [...prev, { role: 'user', text: prompt }]);
+    setPendingRequest({ id: requestId, profile, nodeId: chosenNode, nodeName: selectedNode?.displayName });
+    sendMessage({
+      type: 'manager.chat.send',
+      requestId,
+      profile,
+      nodeId: chosenNode,
+      message: prompt,
+      ...(sessionId ? { sessionId } : {})
+    });
+  };
 
   const refreshSessions = (forProfile: string) => {
     gahApi
@@ -2127,6 +2201,14 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
           title="Find in this chat">
           <Search size={15} aria-hidden="true" /><span className="hidden sm:inline">Find</span>
         </button>
+        {activeSession && !remoteSession && (
+          <PrChecksBadge
+            summary={prChecks}
+            loading={prChecksLoading}
+            onRefresh={loadPrChecks}
+            onSendFailure={handleSendFailingCheck}
+          />
+        )}
         {activeSession && <button type="button" onClick={() => setSessionDetailOpen(true)} className="btn-secondary shrink-0 !px-2.5 text-xs" aria-label="Session details">
           <MessageSquare size={15} aria-hidden="true" /><span className="hidden sm:inline">Details</span>
         </button>}
@@ -2228,6 +2310,17 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
               >
                 <GitBranch size={14} aria-hidden="true" /> Manage projects
               </button>
+              {activeSession && activeSession.archivedAt === null && !remoteSession && (
+                <button
+                  type="button"
+                  onClick={() => { closeTools(); void handleForkSession(); }}
+                  disabled={turnBusy || forkBusy}
+                  className="chat-menu-item"
+                  title="Fork this chat into a new sibling worktree with the conversation so far"
+                >
+                  <GitFork size={14} aria-hidden="true" /> {forkBusy ? 'Forking…' : 'Fork chat'}
+                </button>
+              )}
               {activeSession && activeSession.archivedAt === null && (
                 <button type="button" onClick={() => { closeTools(); void handleArchiveSession(true).catch((error) => setTurns((current) => [...current, { role: 'error', text: `Failed to archive session: ${error instanceof Error ? error.message : String(error)}` }])); }} disabled={turnBusy} className="chat-menu-item"
                   title="Archive this session (dirty work is saved as a patch; the branch survives)">
@@ -2380,6 +2473,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
             }}
             sessionsError={sessionsError}
             onRetrySessions={() => refreshSessions(profile)}
+            onTogglePin={(id, pinned) => void handleTogglePin(id, pinned)}
             onProjectAdded={(project) => {
               setAvailableProfiles((profiles) => [...profiles.filter((profile) => profile.name !== project.chat_profile), toChatProfile(project)]);
             }}
@@ -2425,6 +2519,15 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
               className="btn-secondary !px-1.5"><ChevronDown size={14} aria-hidden="true" /></button>
             <button type="button" aria-label="Close find" onClick={() => { setFindOpen(false); setFindQuery(''); setFindIndex(0); findButtonRef.current?.focus(); }}
               className="btn-secondary !px-1.5"><X size={14} aria-hidden="true" /></button>
+          </div>
+        )}
+        {activeSession && compareSiblings.length >= 2 && (
+          <div className="mb-2">
+            <CompareStrip
+              activeSessionId={activeSession.id}
+              siblings={compareSiblings}
+              onSelect={(id) => setSessionId(id)}
+            />
           </div>
         )}
         <div ref={chatScrollRef} className="min-h-0 flex-1 overflow-y-auto">
@@ -2502,10 +2605,16 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
                 </div>
               )}
               {turn.role === 'user' && turn.turn !== undefined && canRewind && (
-                <button type="button" onClick={() => setRewindTurn(turn.turn!)} disabled={turnBusy}
-                  className="mt-1 text-[11px] text-muted hover:text-primary disabled:opacity-50">
-                  Rewind to here
-                </button>
+                <div className="mt-1 flex items-center gap-3">
+                  <button type="button" onClick={() => setRewindTurn(turn.turn!)} disabled={turnBusy}
+                    className="text-[11px] text-muted hover:text-primary disabled:opacity-50">
+                    Rewind to here
+                  </button>
+                  <button type="button" onClick={() => void handleForkSession(turn.turn!)} disabled={turnBusy || forkBusy}
+                    className="text-[11px] text-muted hover:text-primary disabled:opacity-50">
+                    Fork from here
+                  </button>
+                </div>
               )}
               {turn.role === 'assistant' && (turn.backend || turn.nodeId) && (
                 <span className="mt-1 text-[10px] text-muted">

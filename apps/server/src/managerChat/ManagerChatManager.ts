@@ -43,6 +43,7 @@ import {
   chatKey,
   chatSessionStoreOptions,
   createSession,
+  forkSession,
   listSessions,
   publishWorkspace,
   refreshWorkspace,
@@ -348,7 +349,7 @@ export function listChatSessions(profile: string) {
  * resolves at create time: explicit request, else the profile default.
  * `workspace` names the session branch; `worktree: false` runs turns in the
  * project checkout instead of a new worktree (PR chats). */
-export async function createChatSession(profile: string, backend?: string, model?: string | null, title?: string, reasoningEffort?: string | null, nodeId?: string, backendInstance?: string | null, workspace?: { branch: string; worktree: boolean }) {
+export async function createChatSession(profile: string, backend?: string, model?: string | null, title?: string, reasoningEffort?: string | null, nodeId?: string, backendInstance?: string | null, workspace?: { branch?: string; worktree?: boolean; baseBranch?: string; compareGroupId?: string }) {
   const selectedBackend = backend ?? backendForProfile(profile);
   const route = await chatRoute(profile, nodeId, selectedBackend);
   if (backendInstance && !route.remote) await resolveInstanceAdapter(profile, selectedBackend, backendInstance);
@@ -359,7 +360,7 @@ export async function createChatSession(profile: string, backend?: string, model
     if (workspace?.worktree === false && session.worktreePath !== null) {
       throw new Error(`${route.nodeName ?? 'The worker'} runs an older Parasaur that cannot open pull request chats. Update it with \`gah update --role worker\`, then archive the chat it created.`);
     }
-    return storeSession(rememberWorkspace({ ...session, profile }, route), chatSessionStoreOptions);
+    return storeSession(rememberWorkspace({ ...session, profile, ...(workspace?.compareGroupId ? { compareGroupId: workspace.compareGroupId } : {}) }, route), chatSessionStoreOptions);
   }
   const profileInfo = await findProfileInfo(route.profileName);
   if (!profileInfo) throw new Error(`Profile '${profile}' not found`);
@@ -370,13 +371,40 @@ export async function createChatSession(profile: string, backend?: string, model
   return storeSession(rememberWorkspace(session, route), chatSessionStoreOptions);
 }
 
-/** Changes a live session's backend/model/reasoning effort/title; the
+/** Forks an existing live chat session into a sibling worktree branched from
+ * the source session's current branch and copies its visible transcript up to
+ * optional `upToTurn`. */
+export async function forkChatSession(
+  profile: string,
+  sourceSessionId: string,
+  options: { title?: string; upToTurn?: number; backend?: string; model?: string | null } = {}
+) {
+  const source = getSession(profile, sourceSessionId, chatSessionStoreOptions);
+  if (!source) throw new Error(`No chat session '${sourceSessionId}' for profile '${profile}'`);
+  if (source.archivedAt !== null) throw new Error(`Chat session '${sourceSessionId}' is archived`);
+  const route = await chatRoute(profile, source.nodeId, options.backend ?? source.backend);
+  if (route.remote) throw new Error('Forking a chat on a remote node is not supported yet.');
+  const profileInfo = await findProfileInfo(route.profileName);
+  if (!profileInfo) throw new Error(`Profile '${profile}' not found`);
+  const forked = await forkSession({
+    profile,
+    sourceSessionId,
+    profileInfo,
+    title: options.title,
+    upToTurn: options.upToTurn,
+    backend: options.backend,
+    model: options.model
+  }, chatSessionStoreOptions);
+  return storeSession(rememberWorkspace(forked, route), chatSessionStoreOptions);
+}
+
+/** Changes a live session's backend/model/reasoning effort/title/pinned flag; the
  * worktree is untouched so the next turn runs in the same directory on the
  * new backend/model. */
 export function updateChatSession(
   profile: string,
   sessionId: string,
-  patch: { backend?: string; backendInstance?: string | null; model?: string | null; reasoningEffort?: string | null; title?: string }
+  patch: { backend?: string; backendInstance?: string | null; model?: string | null; reasoningEffort?: string | null; title?: string; pinned?: boolean }
 ) {
   if (retentionArchives.has(chatKey(profile, sessionId))) throw new Error('This chat is being archived by scheduled retention.');
   return updateSession(profile, sessionId, { ...patch, ...(patch.backend !== undefined || patch.backendInstance !== undefined || patch.model !== undefined ? { quotaHandoff: null } : {}) }, chatSessionStoreOptions);
