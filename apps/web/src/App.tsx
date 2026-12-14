@@ -27,6 +27,7 @@ import { formatCombo, isMacPlatform, resolveBindings } from './lib/shortcuts.js'
 import { useShortcuts } from './hooks/useShortcuts.js';
 import { CommandPalette } from './components/CommandPalette.js';
 import { ShortcutsHelpDialog } from './components/ShortcutsHelpDialog.js';
+import { MobileBottomNav } from './components/MobileBottomNav.js';
 
 const AgentsPage = lazy(() => import('./pages/AgentsPage.js').then((module) => ({ default: module.AgentsPage })));
 const WorkPage = lazy(() => import('./pages/WorkPage.js').then((module) => ({ default: module.WorkPage })));
@@ -329,6 +330,17 @@ export function App({ standaloneEmbedContext = null }: { /** A standalone link (
           </aside>
         )}
       </div>
+
+      {!embedContext && (
+        <MobileBottomNav
+          currentPage={currentPage}
+          sideView={sideView}
+          activeWorkersCount={working.jobs.length}
+          unreadCount={activityUnreadCount}
+          onNavigate={navigate}
+          onOpenPalette={() => setPaletteOpen(true)}
+        />
+      )}
 
       {selectedSession && (
         <SessionDetailModal session={selectedSession} onClose={() => setSelectedSession(null)} />
