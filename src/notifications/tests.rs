@@ -1040,3 +1040,16 @@ fn quota_notif_transitions_with_identical_text_get_distinct_central_activity_ids
     let (recovered_then_failed, _) = activity_body(&profile, &event());
     assert_ne!(first, recovered_then_failed);
 }
+
+#[test]
+fn terminal_failure_cache_stays_bounded_across_many_work_items() {
+    let cfg = test_gah_config(None);
+    for idx in 0..(MAX_TERMINAL_FAILURE_CACHE_ENTRIES + 256) {
+        cache_terminal_failure_record(&cfg, "bounded-test", &format!("#{idx}"), None);
+    }
+    let len = terminal_failure_state_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .len();
+    assert!(len <= MAX_TERMINAL_FAILURE_CACHE_ENTRIES);
+}

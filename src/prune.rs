@@ -267,7 +267,9 @@ fn prune_remote_gah_branches(
     let push_url = profile.push_url()?;
     let pat = crate::provider::push_token(profile);
     let repo_path = Path::new(&profile.local_path);
-    for (branch, class) in remote_gah_branches_to_delete(mrs) {
+    for (branch, class) in
+        remote_managed_branches_to_delete(mrs, profile.publishing.managed_branch_prefix())
+    {
         if protected.contains(&worktree_name_for_branch(branch)) {
             continue;
         }
@@ -287,10 +289,18 @@ fn prune_remote_gah_branches(
 /// delete on the remote, and why. Scoped to gah's own dispatch naming
 /// convention (`gah/...`) deliberately -- this must never touch a
 /// human-authored branch just because its PR happened to merge.
+#[cfg(test)]
 pub(crate) fn remote_gah_branches_to_delete(mrs: &[SyncMr]) -> Vec<(&str, &'static str)> {
+    remote_managed_branches_to_delete(mrs, "gah/")
+}
+
+pub(crate) fn remote_managed_branches_to_delete<'a>(
+    mrs: &'a [SyncMr],
+    prefix: &str,
+) -> Vec<(&'a str, &'static str)> {
     mrs.iter()
-        .filter(|mr| mr.branch.starts_with("gah/"))
-        .filter_map(|mr| match sync::classify(mr) {
+        .filter(|mr| mr.branch.starts_with(prefix))
+        .filter_map(|mr| match sync::classify_with_prefix(mr, prefix) {
             class @ ("MERGED" | "CLOSED_UNMERGED") => Some((mr.branch.as_str(), class)),
             _ => None,
         })
