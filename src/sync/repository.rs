@@ -104,9 +104,10 @@ pub(super) fn active_github_mrs_without_ci(
     profile: &config::Profile,
     filter_gah_branches: bool,
 ) -> Result<Vec<SyncMr>> {
+    let prefix = profile.publishing.managed_branch_prefix();
     Ok(github_open_prs_rest(profile, "active observation")?
         .into_iter()
-        .filter(|pr| !filter_gah_branches || pr.head.branch.starts_with("gah/"))
+        .filter(|pr| !filter_gah_branches || pr.head.branch.starts_with(prefix))
         .map(|pr| SyncMr {
             work_id: extract_work_id_from_title(&pr.title),
             title: pr.title,
@@ -156,9 +157,10 @@ pub(super) fn fetch_historical_github_mrs(
         );
     }
     let prs: Vec<GithubPr> = serde_json::from_slice(&out.stdout)?;
+    let prefix = profile.publishing.managed_branch_prefix();
     Ok(prs
         .into_iter()
-        .filter(|pr| !filter_gah_branches || pr.head_ref_name.starts_with("gah/"))
+        .filter(|pr| !filter_gah_branches || pr.head_ref_name.starts_with(prefix))
         .map(|pr| SyncMr {
             merge_commit_sha: pr.merge_commit_sha(),
             work_id: extract_work_id_from_title(&pr.title),

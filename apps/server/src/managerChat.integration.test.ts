@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -262,6 +262,58 @@ test('an empty backend reply preserves the user turn in an accepted gateway capt
     wss.close();
     await new Promise<void>((done) => server.close(() => done()));
     await new Promise<void>((done) => gateway.close(() => done()));
+    rmSync(stateDir, { recursive: true, force: true });
+    process.env = savedEnv;
+  }
+});
+
+test('a managed MCP secret echoed by an agent is redacted from the stream, the reply and the stored transcript', { timeout: 15_000 }, async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'gah-chat-mcp-redaction-'));
+  const savedEnv = { ...process.env };
+  process.env.PATH = `${join(fixtures, 'hermes')}:${process.env.PATH}`;
+  process.env.PARASAUR_BINARY = join(fixtures, 'gah', 'gah');
+  process.env.PARASAUR_CHAT_STATE_DIR = join(stateDir, 'chat');
+  process.env.PARASAUR_GATEWAY_SETTINGS_PATH = join(stateDir, 'gateway.json');
+  process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH = join(stateDir, 'manager-chat.json');
+  process.env.PARASAUR_MCP_SERVERS_PATH = join(stateDir, 'mcp-servers.json');
+  const { saveMcpServer, deleteMcpServer } = await import('./managerChat/mcpServers.js');
+  // The fixture replies with the code word from the prompt, split across two chunks.
+  const secret = 'HUSH-SECRET-4242';
+  saveMcpServer({ name: 'vault', enabled: true, projectOverrides: [], transport: { type: 'stdio', command: 'mcp-vault', args: [], env: [{ name: 'VAULT_TOKEN', value: secret, secret: true }] } });
+  const server = http.createServer();
+  const wss = new WebSocketServer({ server });
+  createWebSocketHandler(wss);
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+  const profile = `mcp-redaction-${Date.now()}`;
+  let ws: WebSocket | undefined;
+  try {
+    ws = await connect(`ws://127.0.0.1:${(server.address() as AddressInfo).port}`, profile);
+    const chunks: string[] = [];
+    ws.on('message', raw => { const message = JSON.parse(raw.toString()); if (message.type === 'manager.chat.chunk') chunks.push(message.text); });
+    const reply = await sendChat(ws, profile, `say ${secret}`, 'echo');
+    assert.equal(reply.reply, '[REDACTED:MCP_SECRET]');
+    const historyPromise = nextMessage(ws, 'manager.chat.history', 'history');
+    ws.send(JSON.stringify({ type: 'manager.chat.historyRequest', requestId: 'history', profile } satisfies ClientMessage));
+    const history = await historyPromise;
+    const assistant = history.turns.filter(turn => turn.role === 'assistant').map(turn => turn.text).join('\n');
+    assert.match(assistant, /\[REDACTED:MCP_SECRET\]/);
+    assert.doesNotMatch(assistant, /HUSH|4242/);
+    // The live stream, joined: a split value must not reassemble.
+    assert.ok(chunks.length > 0);
+    assert.doesNotMatch(chunks.join(''), /HUSH|4242/);
+    // The raw journal on disk, every event except the owner's own message
+    // (logged as typed and again with bound skills prepended).
+    const journal = readdirSync(join(stateDir, 'chat'), { recursive: true, encoding: 'utf8' }).filter(path => path.endsWith('.jsonl'))
+      .flatMap(path => readFileSync(join(stateDir, 'chat', path), 'utf8').trim().split('\n')).map(line => JSON.parse(line));
+    const agentEvents = journal.filter(event => event.type !== 'user/message');
+    assert.ok(agentEvents.some(event => event.type === 'assistant/chunk'), 'the journal recorded the streamed chunks');
+    assert.doesNotMatch(JSON.stringify(agentEvents), /HUSH|4242/);
+  } finally {
+    // Close the socket even when an assertion failed, so a failure is reported instead of hanging.
+    ws?.terminate();
+    deleteMcpServer('vault');
+    wss.close();
+    await new Promise<void>((done) => server.close(() => done()));
     rmSync(stateDir, { recursive: true, force: true });
     process.env = savedEnv;
   }

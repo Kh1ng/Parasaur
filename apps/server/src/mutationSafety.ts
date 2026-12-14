@@ -46,6 +46,7 @@ type Operation =
   | 'cli_router.routing'
   | 'cli_router.account'
   | 'cli_router.refresh'
+  | 'mcp_server.configure'
   | 'scheduled_chat.create'
   | 'scheduled_chat.update'
   | 'scheduled_chat.delete'
@@ -126,6 +127,7 @@ export function mutationSafety(nodeId: string, directory = process.env.PARASAUR_
       operation.startsWith('config.prompt_policy.') ||
       operation.startsWith('messaging_bridge.') ||
       operation.startsWith('cli_router.') ||
+      operation.startsWith('mcp_server.') ||
       operation.startsWith('scheduled_chat.')
     ) && principal.kind !== 'owner') return reject(403, 'owner_required', 'This operation requires owner access.');
     if (!key || !/^[A-Za-z0-9_-]{16,128}$/.test(key)) return reject(400, 'idempotency_key_required', 'Supply an Idempotency-Key of 16–128 letters, digits, underscores, or hyphens.');

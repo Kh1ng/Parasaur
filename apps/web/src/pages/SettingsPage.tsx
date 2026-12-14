@@ -10,6 +10,7 @@ import { FRONTEND_BUILD } from '../components/Navbar.js';
 import { PageHeader } from '../components/ui/PageHeader.js';
 import { EmptyState } from '../components/ui/EmptyState.js';
 import { SkillBankSettingsSection } from '../components/SkillBankSettingsSection.js';
+import { McpServersSettingsSection } from '../components/McpServersSettingsSection.js';
 import { ShortcutsSettingsSection } from '../components/ShortcutsSettingsSection.js';
 import { ScheduledChatTasksSection } from '../components/ScheduledChatTasksSection.js';
 import { StatusBadge } from '../components/ui/StatusBadge.js';
@@ -24,9 +25,9 @@ import type { ManagerChatSettingsSummary, ManagerChatSettingsUpdate, ProfileSumm
 
 const SETTINGS_REFRESH_MS = 60 * 1000;
 const SETTINGS_SECTIONS_KEY = 'gah.settings.openSections';
-type SettingsSectionId = 'general' | 'schedules' | 'skills' | 'memory';
-const SETTINGS_SECTION_IDS: SettingsSectionId[] = ['general', 'schedules', 'skills', 'memory'];
-const SETTINGS_SECTION_TITLES: Record<SettingsSectionId, string> = { general: 'General', schedules: 'Scheduled prompts', skills: 'Skill bank', memory: 'TDAI / memory' };
+type SettingsSectionId = 'general' | 'schedules' | 'skills' | 'mcp' | 'memory';
+const SETTINGS_SECTION_IDS: SettingsSectionId[] = ['general', 'schedules', 'skills', 'mcp', 'memory'];
+const SETTINGS_SECTION_TITLES: Record<SettingsSectionId, string> = { general: 'General', schedules: 'Scheduled prompts', skills: 'Skill bank', mcp: 'MCP servers', memory: 'TDAI / memory' };
 
 /** What the search bar finds: each card's heading, the section that holds it
  * (none for the cards above the sections), and words people look for it by.
@@ -44,6 +45,7 @@ const SETTINGS_INDEX: { heading: string; section: SettingsSectionId | null; keyw
   { heading: 'Agent backends', section: 'general', keywords: 'providers eligibility availability quota' },
   { heading: 'Scheduled prompts', section: 'schedules', keywords: 'schedule scheduled task cron timer recurring daily weekly prompt automation' },
   { heading: 'Central skill bank', section: 'skills', keywords: 'skills versions' },
+  { heading: 'MCP servers', section: 'mcp', keywords: 'mcp tools servers model context protocol import detected' },
   { heading: 'TDAI memory gateway', section: 'memory', keywords: 'memory recall context policy credentials' },
   { heading: 'Memory gateway', section: 'memory', keywords: 'memory setup install' }
 ];
@@ -184,6 +186,7 @@ export function SettingsPage({ onOpenChat }: { onOpenChat?: () => void } = {}) {
           <SettingsSectionButton id="general" title={SETTINGS_SECTION_TITLES.general} description="Appearance, chat, updates, and backends." open={openSections.has('general')} onToggle={setSectionOpen} />
           <SettingsSectionButton id="schedules" title={SETTINGS_SECTION_TITLES.schedules} description="Prompts sent to manager chat on a schedule." open={openSections.has('schedules')} onToggle={setSectionOpen} />
           <SettingsSectionButton id="skills" title={SETTINGS_SECTION_TITLES.skills} description="Versioned skills available to backends." open={openSections.has('skills')} onToggle={setSectionOpen} />
+          <SettingsSectionButton id="mcp" title={SETTINGS_SECTION_TITLES.mcp} description="Tool servers given to chat agents." open={openSections.has('mcp')} onToggle={setSectionOpen} />
           <SettingsSectionButton id="memory" title={SETTINGS_SECTION_TITLES.memory} description="Gateway health, credentials, and recall policy." open={openSections.has('memory')} onToggle={setSectionOpen} />
         </div>
 
@@ -248,6 +251,10 @@ export function SettingsPage({ onOpenChat }: { onOpenChat?: () => void } = {}) {
 
         {openSections.has('skills') && <SettingsSectionPanel id="skills">
           <SkillBankSettingsSection />
+        </SettingsSectionPanel>}
+
+        {openSections.has('mcp') && <SettingsSectionPanel id="mcp">
+          <McpServersSettingsSection configuredProfiles={configuredProfiles} />
         </SettingsSectionPanel>}
 
         {openSections.has('memory') && <SettingsSectionPanel id="memory">
