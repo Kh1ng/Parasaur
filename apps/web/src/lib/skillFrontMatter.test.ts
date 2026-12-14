@@ -11,6 +11,19 @@ test('defaults version and source and accepts name as identity', () => {
   const content = "---\nname: 'helper'\nversion: ''\n---\nBody";
   expect(skillFromFrontMatter('helper.md', content)).toEqual({ id: 'helper', displayName: 'helper', version: '1.0.0', source: 'helper.md', content });
 });
+test.each(['manager', 'worker', 'both'])('reads the %s audience', (audience) => {
+  const content = `---\nid: helper\naudience:  "${audience}"  \n---\nBody`;
+  expect(skillFromFrontMatter('SKILL.md', content).audience).toBe(audience);
+});
+test.each(['', 'audience: ""\n'])('omits the audience when the field is absent or empty (%j)', (field) => {
+  const content = `---\nid: helper\n${field}---\nBody`;
+  expect(skillFromFrontMatter('SKILL.md', content)).not.toHaveProperty('audience');
+});
+test.each(['Manager', 'manager only', 'manager-only', 'manger'])('rejects the invalid audience %s', (audience) => {
+  const content = `---\nid: helper\naudience: '${audience}'\n---\nBody`;
+  expect(() => skillFromFrontMatter('SKILL.md', content)).toThrow(SkillFrontMatterError);
+  expect(() => skillFromFrontMatter('SKILL.md', content)).toThrow('Use "manager", "worker", or "both".');
+});
 test.each(['', '# Body', '---\nid: missing-close', '---\nid: ""\n---'])('rejects missing or unusable identity in %s', (content) => {
   expect(() => skillFromFrontMatter('bad.md', content)).toThrow(SkillFrontMatterError);
   expect(() => skillFromFrontMatter('bad.md', content)).toThrow('bad.md has no "id"');

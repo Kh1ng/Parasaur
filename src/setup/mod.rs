@@ -184,7 +184,7 @@ impl wizard::Effects for SystemEffects {
             .cloned()
             .unwrap_or_default();
         audit.push(serde_json::json!({
-            "at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            "at": crate::clock::now_chrono().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             "actor": "owner",
             "origin": "gah setup",
             "field": "permissionMode",

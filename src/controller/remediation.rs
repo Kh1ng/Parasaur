@@ -201,6 +201,22 @@ fn retry_budget_actions(profile_name: &str, work_id: Option<&str>) -> Vec<Remedi
     ]
 }
 
+fn route_gate_actions(profile_name: &str, work_id: Option<&str>) -> Vec<RemediationAction> {
+    vec![
+        RemediationAction::command(
+            "Release this routing gate without resetting prior attempts or budgets",
+            format!(
+                "gah ledger release-route-gate --profile {profile_name} {}",
+                work_label(work_id)
+            ),
+        ),
+        RemediationAction::inspect(
+            "Inspect the blocked work item and route provenance",
+            format!("gah ledger work {}", work_label(work_id)),
+        ),
+    ]
+}
+
 fn review_handoff_actions(profile_name: &str, work_id: Option<&str>) -> Vec<RemediationAction> {
     vec![
         RemediationAction::command(
@@ -465,6 +481,24 @@ pub fn plan_remediation(context: RemediationContext<'_>) -> RemediationPlan {
             "The dispatch reached a terminal harness refusal and declined to retry (e.g. descendant cleanup failed); inspect the work item and the backend/harness state before explicitly releasing its gate",
             retry_budget_actions(profile_name, work_id),
         ),
+        HumanRequiredReason::RouteUnavailable => no_auto(
+            profile_name,
+            work_id,
+            reference,
+            reason_code,
+            RemediationAuthority::Operator,
+            "No eligible route remains: every candidate already failed a capability check for this work item; correct routing, then release the route gate without resetting attempts",
+            route_gate_actions(profile_name, work_id),
+        ),
+        HumanRequiredReason::NativeHandoffUnconfirmed => no_auto(
+            profile_name,
+            work_id,
+            reference,
+            reason_code,
+            RemediationAuthority::Operator,
+            "The central native handoff remained unconfirmed after repeated retries; inspect the central/worker connection, then release the route gate without resetting attempts",
+            route_gate_actions(profile_name, work_id),
+        ),
         HumanRequiredReason::Unknown => no_auto(
             profile_name,
             work_id,
@@ -642,6 +676,46 @@ mod tests {
         assert!(safe_actions
             .iter()
             .any(|action| action.command.as_deref() == Some("gah ledger work '#243'")));
+    }
+
+    #[test]
+    fn native_route_gate_release_preserves_attempt_history() {
+        let plans: Vec<_> = [
+            HumanRequiredReason::RouteUnavailable,
+            HumanRequiredReason::NativeHandoffUnconfirmed,
+        ]
+        .into_iter()
+        .map(|reason_code| {
+            plan_remediation(RemediationContext {
+                profile_name: "gah",
+                profile: &profile("github", MergePolicy::Auto, true),
+                work_id: Some("#1723"),
+                reference: None,
+                reason_code,
+                blocker_kind: Some("human_required"),
+                backend: None,
+                model: None,
+            })
+        })
+        .collect();
+        // The server's contract test reads the same plans (nativeDispatchProducer.test.ts).
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/native-route-remediation.json");
+        let actual = serde_json::to_string_pretty(&plans).unwrap() + "\n";
+        if std::env::var_os("PARASAUR_UPDATE_CONTRACT_FIXTURES").is_some() {
+            std::fs::write(&fixture, &actual).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&fixture).unwrap(), actual);
+        let RemediationPlan::NoAutomaticRemediation { safe_actions, .. } = plans[0].clone() else {
+            panic!("expected operator-gated remediation");
+        };
+        assert!(safe_actions.iter().any(|action| {
+            action.command.as_deref() == Some("gah ledger release-route-gate --profile gah '#1723'")
+        }));
+        assert!(safe_actions.iter().all(|action| action
+            .command
+            .as_deref()
+            .is_none_or(|command| !command.contains("clear-attempts"))));
     }
 
     #[test]

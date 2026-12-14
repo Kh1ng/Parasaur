@@ -145,6 +145,48 @@ pub fn run(command: LedgerCommands) -> Result<()> {
                 );
             }
         }
+        LedgerCommands::ReleaseRouteGate {
+            profile,
+            work_id,
+            config_path,
+            dry_run,
+        } => {
+            let cfg = config::load(config_path.as_deref())?;
+            let prof = config::get_profile(&cfg, &profile)?;
+            let entries = ledger::read_entries(&cfg)?;
+            let gate = ledger::effective_human_gate_from_entries(
+                &entries,
+                &profile,
+                &prof.repo_id,
+                &work_id,
+            );
+            anyhow::ensure!(
+                gate.as_ref().is_some_and(|gate| matches!(
+                    gate.reason_code.as_deref(),
+                    Some(
+                        "route_unavailable"
+                            | "native_route_unavailable"
+                            | "native_handoff_unconfirmed"
+                    )
+                )),
+                "Work item has no active native routing gate"
+            );
+            let entry = ledger::LedgerEntry::new_route_gate_release(&profile, prof, &work_id);
+            if dry_run {
+                println!(
+                    "Dry run: would release native route gate for work_id '{}':",
+                    work_id
+                );
+                println!("{}", serde_json::to_string_pretty(&entry)?);
+            } else {
+                let path = ledger::append(&cfg, &entry)?;
+                println!(
+                    "Released native route gate for work_id '{}' without resetting attempts in {}",
+                    work_id,
+                    path.display()
+                );
+            }
+        }
     }
     Ok(())
 }

@@ -409,6 +409,15 @@
   .chat-markdown > :last-child {
     margin-bottom: 0;
   }
+
+  /* Find-in-chat highlights: every match is a mark, the current one is
+     distinct and is the element scrolled to. */
+  mark.chat-find-mark {
+    @apply rounded-sm bg-accent/40 px-0.5 text-inherit;
+  }
+  mark.chat-find-current {
+    @apply bg-warning/70 text-primary;
+  }
   .chat-markdown p,
   .chat-markdown ul,
   .chat-markdown ol,

@@ -19,7 +19,7 @@ test('chat and archive navigation bounds rows, shares search, and retains the se
     sessionsError={false} onRetrySessions={() => {}} onProjectAdded={() => {}} />);
   const live = component.getByRole('navigation', { name: 'Chats', exact: true });
   const archived = component.getByRole('navigation', { name: 'Archived chats' });
-  const filter = component.getByRole('searchbox', { name: 'Filter chats and archive' });
+  const filter = component.getByRole('searchbox', { name: 'Filter chats and search message text' });
   await expect(live.locator('button:has(span)')).toHaveCount(10);
   await expect(live.getByRole('button', { name: 'Conversation 15', exact: false })).toHaveAttribute('aria-current', 'page');
   await expect(live.getByRole('button', { name: /Conversation 15/ })).toBeInViewport();

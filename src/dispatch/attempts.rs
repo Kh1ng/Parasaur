@@ -10,7 +10,6 @@ pub(crate) mod external_approval_gap;
 use super::DispatchArgs;
 use crate::backend_kind::BackendKind;
 use crate::config::{self, GahConfig, Profile};
-use crate::controller::HumanRequiredReason;
 use crate::ledger::{self, LedgerEntry};
 use crate::models::WorkMetadata;
 use crate::routing::{
@@ -1022,93 +1021,13 @@ pub(super) fn decide_route(
         }
         Err(err) => {
             if let Some(route_err) = err.downcast_ref::<RouteError>() {
-                let (selected_backend, selected_model, skipped) = match route_err {
-                    RouteError::ApprovalRequired {
-                        backend,
-                        model,
-                        skipped,
-                        ..
-                    } => (Some(backend.clone()), model.clone(), skipped),
-                    RouteError::NoEligibleBackend {
-                        preferred_backend,
-                        preferred_model,
-                        skipped,
-                        ..
-                    } => (
-                        Some(preferred_backend.clone()),
-                        preferred_model.clone(),
-                        skipped,
-                    ),
-                };
-                ledger.routing_diagnostics = Some(crate::ledger::RoutingDiagnostics {
-                    selected_backend,
-                    selected_model,
-                    candidates: skipped
-                        .iter()
-                        .enumerate()
-                        .map(
-                            |(index, candidate)| crate::ledger::RoutingCandidateDiagnostic {
-                                backend: candidate.backend.clone(),
-                                backend_instance: candidate.backend_instance.clone(),
-                                model: candidate.model.clone(),
-                                consideration_order: Some(index),
-                                skip_reason: Some(candidate.reason.clone()),
-                                unavailable_until: candidate.unavailable_until.clone(),
-                                ..Default::default()
-                            },
-                        )
-                        .collect(),
-                    human_summary: Some(route_err.to_string()),
-                    ..Default::default()
-                });
+                ledger.record_route_refusal(route_err);
                 crate::ledger::notify_paid_route_skips(
                     cfg,
                     profile,
                     ledger,
                     ledger.routing_diagnostics.as_ref(),
                 );
-                // Transient: every candidate backend is momentarily unavailable
-                // (quota/cooldown), and this self-resolves once an
-                // `unavailable_until`/`earliest_reset` window passes -- same
-                // "harness/setup, not agent failure" reasoning as
-                // `classify_worktree_result` above. Match exhaustively so a
-                // future non-transient `RouteError` variant doesn't silently
-                // inherit this classification.
-                let class = match route_err {
-                    RouteError::NoEligibleBackend { .. } => {
-                        if route_err.is_capacity_deferral() {
-                            ledger.validation_result = Some("deferred_capacity".into());
-                        }
-                        crate::ledger::FailureClass::BackendError
-                    }
-                    RouteError::ApprovalRequired {
-                        backend,
-                        backend_instance,
-                        model,
-                        ..
-                    } => {
-                        ledger.human_required = true;
-                        ledger.human_required_reason_code =
-                            Some(HumanRequiredReason::PolicyApproval.as_str().to_string());
-                        ledger.error_summary = Some(format!(
-                            "paid route approval required; run: gah route-approval grant --profile {} {} --backend {}{}{}",
-                            ledger.profile,
-                            ledger.work_id.as_deref().unwrap_or("<work-id>"),
-                            backend,
-                            backend_instance
-                                .as_deref()
-                                .filter(|instance| *instance != backend)
-                                .map(|instance| format!(" --instance {instance}"))
-                                .unwrap_or_default(),
-                            model
-                                .as_deref()
-                                .map(|model| format!(" --model {model}"))
-                                .unwrap_or_default()
-                        ));
-                        crate::ledger::FailureClass::HumanBlocked
-                    }
-                };
-                ledger.set_failure(class, crate::ledger::FailureStage::Route);
             } else if format!("{:#}", err).contains("parsing availability state") {
                 ledger.set_failure(
                     crate::ledger::FailureClass::EnvironmentError,

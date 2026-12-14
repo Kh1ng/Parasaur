@@ -48,3 +48,32 @@ fn duplicate_or_other_profile_claim_projection_is_refused() {
     duplicate.profile = "other".into();
     assert!(project_native_holds("real", None, &[first, duplicate], None).is_err());
 }
+
+#[test]
+fn central_route_refusal_preserves_candidate_diagnostics() {
+    let response = serde_json::json!({
+        "reason":"No compatible worker has an eligible native route",
+        "route_error":{
+            "kind":"no_eligible_backend",
+            "preferred_backend":"codex",
+            "preferred_model":"fixture-model",
+            "skipped":[{
+                "backend":"codex",
+                "backend_instance":"work",
+                "model":"fixture-model",
+                "reason":"already_attempted_after_capability_failure",
+                "unavailable_until":null
+            }],
+            "earliest_reset":null
+        }
+    });
+    let error = super::route_refusal(&serde_json::to_vec(&response).unwrap())
+        .unwrap()
+        .downcast::<crate::routing::RouteError>()
+        .unwrap();
+    assert!(!error.is_capacity_deferral());
+    assert_eq!(
+        error.to_string(),
+        "no eligible backend available for preferred codex/fixture-model; skipped: codex/fixture-model: already_attempted_after_capability_failure"
+    );
+}
