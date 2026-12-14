@@ -152,7 +152,7 @@ test('central memory relay preserves gateway contracts without forwarding worker
   const app = express();
   app.use(express.json());
   app.use('/api/worker-memory', rateLimit({ windowMs: 60_000, limit: 100 }), authMiddleware, workerMemoryRouter());
-  app.get('/api/info', authMiddleware, (_req, res) => res.json({ ok: true }));
+  app.get('/api/info', rateLimit({ windowMs: 60_000, limit: 100 }), authMiddleware, (_req, res) => res.json({ ok: true }));
   const server = createHttpServer(app);
   const url = await listen(server);
   const scopedToken = deriveWorkerMemoryToken('worker-token');
