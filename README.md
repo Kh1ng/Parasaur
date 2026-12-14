@@ -1043,6 +1043,7 @@ triage, and the auto-merge safety model), see the operator runbook:
 - `gah sync`
 - `gah profile list`
 - `gah profile show <name>`
+- `gah workspace list|status|create|archive [--json]`
 - `gah candidates`
 - `gah price-guard`
 - `gah policy-check`
@@ -1106,6 +1107,33 @@ tests — implement until they pass, then remove the ignore.
   config is caught at setup time, not inside a paid dispatch loop. Doctor
   passing should mean "dispatch will not waste money on config errors".
 - **Smart MR titles from ticket**: Parse `Suggested MR Title:` field from the ticket file and use it as the MR title instead of the generic `[GAH] improve: <repo>`. Fall back to generic if field not present.
+
+## Interactive Chat, Workspaces, and Mobile Control
+
+Beyond the autonomous Factory loop, Parasaur provides a full interactive workspace and mobile control plane:
+
+- **Interactive Chat Workflows**:
+  - **Plan vs Build mode** (`Mod+Alt+P` / command palette): read-only prompt framing and server-side read-only tool guardrails in Plan mode, plus a `PlanReviewCard` with **Approve & build** and **Revise plan** actions.
+  - **Live Agent Task Progress (`AgentTaskStrip`)**: normalizes Claude `TodoWrite`, Codex `update_plan`, and ACP `plan` updates into a collapsible progress strip with elapsed turn timing.
+  - **Follow-up Message Queue**: enqueue follow-up messages while a turn is streaming, reorder or edit queued items, auto-drain on completion, and automatically pause on manual **Stop**.
+  - **Fork, Compare, Pin & PR Checks**: fork any chat (or branch from a specific turn) into a sibling worktree, launch multi-model parallel comparisons with a `CompareStrip` switcher, pin/star chats in the project rail, pick a custom base branch, and inspect live PR CI checks with 1-click **Fix** dispatch.
+  - **Per-Chat Permission Modes, Scheduled Prompts & MCP Servers**: configure per-chat permission modes (`Supervised`, `Auto-edits`, `Auto`, `Full access`) bounded by project defaults and ceilings, schedule recurring manager-chat prompts, and configure managed MCP servers with stream secret redaction.
+- **Worktree Workspaces & Integrated Terminals**:
+  - **Declarative `.parasaur/workspace.yaml` (with `orca.yaml` fallback)**: declare `shared` dependency paths (such as `node_modules`, `.venv`, `.cache`) to symlink safely into new chat worktrees, named `scripts`, and `setup`/`archive` lifecycle hooks.
+  - **Owner-Controlled Hook Policies**: per-project execution policies (`ask` by default, `run-by-default`, or `skip-by-default`) execute hooks under a sanitized environment without coordinator or provider secrets, with an interactive **Approve & run** banner in Chat and a **Workspaces overview** panel in **Git → Worktrees**.
+  - **Multi-Tab & Split Persistent Terminals**: open up to 4 persistent worktree shell tabs per session with optional side-by-side split view and 1-click workspace script buttons; archiving a session cleans up all tabs.
+  - **Diff Review Loop**: unified or split side-by-side diffs with line-range comments and 1-click **Send N comments to agent**.
+  - **Workspace CLI**: `gah workspace list|status|create|archive [--json]` exposes machine-readable worktree and session state for scripts and external tools.
+- **Mobile Control UI & Native Shells**:
+  - **Thumb-Friendly Mobile Control Surface (`< lg`)**: persistent safe-area-aware bottom navigation (**Home**, **Chat**, **Factory**, **Git**, **More** sheet with Command Palette; auto-hidden on short landscape viewports `max-height: 500px`), action-first **Factory control** bar on Overview with 1-tap loop start/stop and attention alerts, and a touch quick-key bar (`Esc`, `Tab`, `Ctrl+C`, `↑`, `↓`, `Enter`, `Clear`) for mobile terminal control.
+  - **Native iOS & Android Shells**: control-only WebView apps in `apps/ios` (with QR pairing, notifications, and widgets) and `apps/android` load the same responsive mobile control surface.
+
+## Inspirations
+
+Parasaur's interactive chat, workspace ergonomics, and multi-agent workflow design draw inspiration from:
+
+- **[T3 Code](https://github.com/pingdotgg/t3code)** — Plan/Build interaction mode, live agent task-list progress tracking, follow-up message queuing, chat forking, multi-model comparison, and live PR check workflows.
+- **[Orca](https://github.com/stablyai/orca)** — Declarative worktree workspace configuration (`orca.yaml` / `.parasaur/workspace.yaml`), shared dependency symlinking, lifecycle hook workflows, multi-tab persistent worktree terminals, and machine-readable workspace status (`gah workspace status --json`).
 
 ## License
 
