@@ -1092,14 +1092,13 @@ export async function runTurn(
           mcpServers: mcp.servers,
           mcpSecrets: mcp.secrets,
           requestPermission: (unredacted) => new Promise<string>((resolve, reject) => {
-            const asked = redacted.permission(unredacted);
             // Only one-time answers are offered, to anyone: an "always" grant
             // or a backend mode switch would outlive this request in the
             // backend's own session rules or settings and cover later turns
             // that a non-owner starts (or a later scheduled run).
-            const request = { ...asked, options: asked.options.filter((option) => oneTimeAnswer(option.kind)) };
-            if (request.options.length === 0) {
-              console.warn(`[managerChat] permission "${asked.title}" offered no one-time answer -- declining`);
+            const allowed = { ...unredacted, options: unredacted.options.filter((option) => oneTimeAnswer(option.kind)) };
+            if (allowed.options.length === 0) {
+              console.warn(`[managerChat] permission "${unredacted.title}" offered no one-time answer -- declining`);
               resolve('cancelled');
               return;
             }
@@ -1120,15 +1119,19 @@ export async function runTurn(
             const writer = active.chunkWriter;
             // Read per request, so a mode change applies to the next one. A
             // policy that cannot be evaluated (or a scheduled turn) asks the human.
+            // Judge the real unredacted request for containment; redact display
+            // fields before journaling or pushing to clients.
             const decide = (): string | null => {
               if (active.scheduled || context.route?.remote || !writer) return null;
               try {
-                return autoApprovedOption(turnPermissionMode(profile, context.sessionId, active.initiator), request, context.worktree);
+                return autoApprovedOption(turnPermissionMode(profile, context.sessionId, active.initiator), allowed, context.worktree);
               } catch (error) {
                 console.error(`[managerChat] permission policy failed; asking instead: ${errorMessage(error)}`);
                 return null;
               }
             };
+            const autoOption = decide();
+            const request = redacted.permission(allowed);
             const ask = (journaled = false) => {
               active.pendingPermission = {
                 permissionId,
@@ -1175,7 +1178,6 @@ export async function runTurn(
                 }
               });
             };
-            const autoOption = decide();
             if (!writer || !autoOption) {
               ask();
               return;
