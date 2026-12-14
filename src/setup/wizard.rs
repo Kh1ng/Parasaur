@@ -49,9 +49,10 @@ pub trait Effects {
     fn send_test_notification(&mut self) -> Result<()>;
 }
 
-/// Manager Chat permission prompts on this machine (#1382). `Ask` is the
-/// default; `Bypass` skips prompts for ordinary actions in a chat's
-/// worktree, while pushes and actions outside it still ask.
+/// Manager Chat's default permission mode on this machine (#1382). `Ask`
+/// (Supervised) is the default; `Bypass` selects Auto, which runs file edits
+/// and a short list of read-only commands in a chat's worktree and asks for
+/// everything else. Full access is only chosen in Settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum ChatPermissions {
     Ask,
@@ -62,8 +63,8 @@ impl ChatPermissions {
     /// The `permissionMode` value in manager-chat-settings.json.
     pub fn stored(self) -> &'static str {
         match self {
-            Self::Ask => "ask",
-            Self::Bypass => "bypass",
+            Self::Ask => "supervised",
+            Self::Bypass => "auto",
         }
     }
 }
@@ -275,8 +276,8 @@ impl<'a> Setup<'a> {
             say(
                 &mut self,
                 match mode {
-                    ChatPermissions::Ask => "✓ Manager Chat asks before every action.",
-                    ChatPermissions::Bypass => "✓ Manager Chat skips prompts for ordinary actions in a chat's worktree; pushes and actions outside it still ask.",
+                    ChatPermissions::Ask => "✓ Manager Chat asks before every action (Supervised).",
+                    ChatPermissions::Bypass => "✓ Manager Chat uses Auto: file edits and a few read-only commands in a chat's worktree run without asking; everything else asks.",
                 },
             );
         }
@@ -344,9 +345,9 @@ impl<'a> Setup<'a> {
         if self.options.yes {
             return Ok(None);
         }
-        self.prompter.say("Manager Chat asks before each action an agent takes. You can let it skip the prompt for ordinary actions inside a chat's worktree; pushes and anything outside the worktree still ask, and each skipped prompt is recorded in the chat. You can change this later in Settings.");
+        self.prompter.say("Manager Chat asks before each action an agent takes. You can choose Auto instead: file edits and a few read-only commands inside a chat's worktree run without asking; commands such as git, builds and tests, anything outside the worktree, and anything on the network still ask, and each automatic approval is recorded in the chat. You can change this later in Settings.");
         let bypass = self.prompter.confirm(
-            "Skip permission prompts for ordinary worktree actions?",
+            "Use Auto (skip prompts for file edits and read-only commands in the worktree)?",
             false,
         )?;
         Ok(Some(if bypass {

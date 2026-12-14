@@ -20,6 +20,7 @@ import {
   createWriteStream
 } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import { PERMISSION_MODE_LABELS } from '@git-agent-harness/contracts';
 import type {
   ChatAttachment,
   ChatSessionEvent,
@@ -551,6 +552,13 @@ export function foldEvents(raw: ChatSessionEvent[]): Omit<ChatSessionView, 'prof
           timestamp: e.timestamp,
           seq: e.seq,
           rowId: `seq:${e.seq}`
+        });
+        break;
+      case 'permission/mode':
+        turns.push({
+          role: 'system',
+          text: `[permission mode] ${PERMISSION_MODE_LABELS[e.effective]}${e.mode === null ? ' (inherited)' : ''}, ${e.source === 'settings' ? 'after a settings change by' : 'set by'} ${e.actor === 'owner' ? 'the owner' : `device ${e.deviceId ?? 'unknown'}`}${e.nativeUntilNextTurn ? `. ${e.nativeUntilNextTurn} keeps the permissions it started this turn with until the turn ends; the new mode applies from the next turn` : ''}`,
+          timestamp: e.timestamp
         });
         break;
       case 'compaction/start':
