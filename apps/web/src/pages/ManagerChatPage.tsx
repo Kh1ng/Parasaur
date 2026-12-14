@@ -2331,7 +2331,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
         <button type="button" onClick={() => setNewChatOpen(true)} disabled={!isConnected}
           className="btn-secondary shrink-0 !px-2.5 text-xs" aria-label="New chat"
           title="New chat: choose project, node, and provider/model — starts in a fresh worktree">
-          <Plus size={15} aria-hidden="true" /><span className="hidden sm:inline">New chat</span>
+          <Plus size={15} aria-hidden="true" /><span className="hidden md:inline">New chat</span>
         </button>
         <button
           type="button"
@@ -2361,7 +2361,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
         }}
           className="btn-secondary shrink-0 !px-2.5 text-xs" aria-label="Find in chat" aria-expanded={findOpen}
           title="Find in this chat">
-          <Search size={15} aria-hidden="true" /><span className="hidden sm:inline">Find</span>
+          <Search size={15} aria-hidden="true" /><span className="hidden md:inline">Find</span>
         </button>
         {activeSession && !remoteSession && (
           <PrChecksBadge
@@ -2372,7 +2372,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
           />
         )}
         {activeSession && <button type="button" onClick={() => setSessionDetailOpen(true)} className="btn-secondary shrink-0 !px-2.5 text-xs" aria-label="Session details">
-          <MessageSquare size={15} aria-hidden="true" /><span className="hidden sm:inline">Details</span>
+          <MessageSquare size={15} aria-hidden="true" /><span className="hidden md:inline">Details</span>
         </button>}
         <div ref={toolsRef} className="relative shrink-0">
           <button type="button" onClick={() => setToolsOpen((open) => !open)}
