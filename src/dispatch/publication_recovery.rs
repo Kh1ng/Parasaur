@@ -1,6 +1,8 @@
 //! A native retry may finish an acknowledged implementation without authorizing
 //! another backend attempt. The receipt identifies the work and its owner.
-use super::{issues, publish, DispatchArgs};
+#[cfg(target_os = "linux")]
+use super::issues;
+use super::{publish, DispatchArgs};
 use crate::{
     config::{GahConfig, Profile},
     ledger::LedgerEntry,

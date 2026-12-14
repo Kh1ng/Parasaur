@@ -1,5 +1,6 @@
 import type { RequestHandler } from 'express';
 import type { NodeRoleStatus } from '@git-agent-harness/contracts';
+import { deriveWorkerMemoryToken } from './authMiddleware.js';
 
 /** Fail closed when the CLI cannot identify the host; never guess central on a worker.
  * `standalone` (#1318) is a loopback-only deployment shape of the central
@@ -37,5 +38,5 @@ export function workerMemoryEnvironment(node: NodeRoleStatus, token: string | un
   validateNodeRole(node);
   if (node.role !== 'worker') return {};
   if (!token?.trim() || /[\x00-\x1f\x7f]/.test(token)) throw new Error('A worker requires COORDINATOR_TOKEN for its execution API and central memory relay.');
-  return { TDAI_GATEWAY_URL: `${node.central_url!.replace(/\/$/, '')}/api/worker-memory`, TDAI_GATEWAY_API_KEY: token };
+  return { TDAI_GATEWAY_URL: `${node.central_url!.replace(/\/$/, '')}/api/worker-memory`, TDAI_GATEWAY_API_KEY: deriveWorkerMemoryToken(token) };
 }

@@ -10,7 +10,7 @@ import { validateNodeRole, workerMemoryEnvironment, workerRouteGuard } from './n
 import { workerMemoryRouter } from './workerMemory.js';
 import { WorkerUpdateService } from './workerUpdate.js';
 import { RegistryService } from './registryService.js';
-import { authMiddleware } from './authMiddleware.js';
+import { authMiddleware, deriveWorkerMemoryToken } from './authMiddleware.js';
 import { resetCachedCoordinatorIdentity } from './coordinatorIdentity.js';
 import { initializeSkillBank, createServer } from './server.js';
 import type { DoctorSnapshot, NodeRoleStatus, StatusSnapshot } from '@git-agent-harness/contracts';
@@ -65,7 +65,9 @@ test('worker role reports central identity and permits execution without hosting
   const localOnlyRegistry = new RegistryService(null);
   assert.deepEqual(localOnlyRegistry.getNodesSummary(), []);
   assert.throws(() => workerMemoryEnvironment(worker, undefined), /COORDINATOR_TOKEN/);
-  assert.deepEqual(workerMemoryEnvironment(worker, 'node-token'), { TDAI_GATEWAY_URL: 'https://central.test/api/worker-memory', TDAI_GATEWAY_API_KEY: 'node-token' });
+  const derivedMemoryToken = deriveWorkerMemoryToken('node-token');
+  assert.notEqual(derivedMemoryToken, 'node-token');
+  assert.deepEqual(workerMemoryEnvironment(worker, 'node-token'), { TDAI_GATEWAY_URL: 'https://central.test/api/worker-memory', TDAI_GATEWAY_API_KEY: derivedMemoryToken });
   const app = createServer({ node: worker, workerUpdates:new WorkerUpdateService(), runDoctor: async () => ({ schema_version: 1, generated_at: '2026-09-07T00:00:00Z', overall_status: 'ok', checks: [] } satisfies DoctorSnapshot) });
   const server = createHttpServer(app);
   const url = await listen(server);
@@ -150,19 +152,23 @@ test('central memory relay preserves gateway contracts without forwarding worker
   const app = express();
   app.use(express.json());
   app.use('/api/worker-memory', rateLimit({ windowMs: 60_000, limit: 100 }), authMiddleware, workerMemoryRouter());
+  app.get('/api/info', rateLimit({ windowMs: 60_000, limit: 100 }), authMiddleware, (_req, res) => res.json({ ok: true }));
   const server = createHttpServer(app);
   const url = await listen(server);
+  const scopedToken = deriveWorkerMemoryToken('worker-token');
   try {
     for (const [operation, body] of [
       ['recall', { session_key: 'gah:worker:owner/repo:#1', query: 'previous work' }],
       ['capture', { session_key: 'gah:worker:owner/repo:#1', user_content: 'task', assistant_content: 'result' }],
       ['session/end', { session_key: 'gah:worker:owner/repo:#1' }],
     ] as const) {
-      const response = await fetch(`${url}/api/worker-memory/${operation}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer worker-token' }, body: JSON.stringify({ ...body, profile: 'worker-project', url: 'https://attacker.test', token: 'worker-token' }) });
+      const response = await fetch(`${url}/api/worker-memory/${operation}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${scopedToken}` }, body: JSON.stringify({ ...body, profile: 'worker-project', url: 'https://attacker.test', token: 'worker-token' }) });
       assert.equal(response.status, 200);
       assert.deepEqual(received.at(-1), { path: `/${operation}`, authorization: 'Bearer central-gateway-key', body });
       assert.ok(!JSON.stringify(await response.json()).includes('central-gateway-key'));
     }
+    assert.equal((await fetch(`${url}/api/info`, { headers: { Authorization: `Bearer ${scopedToken}` } })).status, 401, 'Scoped worker memory token must not authenticate non-memory endpoints');
+    assert.equal((await fetch(`${url}/api/worker-memory/memories/delete`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${scopedToken}` }, body: JSON.stringify({ profile: 'worker-project', session_key: 'gah:worker:owner/repo:#1', id: '1' }) })).status, 401, 'Scoped worker memory token must not reach owner-only memory mutations');
     const bad = await fetch(`${url}/api/worker-memory/recall`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ session_key: 'other', query: 'x' }) });
     assert.equal(bad.status, 400);
     assert.equal((await fetch(`${url}/api/worker-memory/arbitrary`, { method: 'POST' })).status, 404);
