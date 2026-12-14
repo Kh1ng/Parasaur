@@ -772,8 +772,8 @@ async function handleTerminal(ws: WebSocket, message: Extract<ClientMessage, { t
         if (!terminalSessionOpenable(message.profile, message.sessionId)) {
           return terminalError(ws, requestId, 'Chat session is unavailable or archived.', 'TERMINAL_SESSION_UNAVAILABLE');
         }
-        const opened = terminals.open(terminalKey(message.profile, message.sessionId), cwd, message.cols, message.rows, client);
-        console.log(`[terminal] open ${opened.terminalId} by ${webSocketPrincipal(ws)} in ${message.profile}/${message.sessionId}`);
+        const opened = terminals.open(terminalKey(message.profile, message.sessionId, message.tabId), cwd, message.cols, message.rows, client, message.initialCommand);
+        console.log(`[terminal] open ${opened.terminalId} by ${webSocketPrincipal(ws)} in ${message.profile}/${message.sessionId}${message.tabId ? `#${message.tabId}` : ''}`);
         ws.send(JSON.stringify({ type: 'terminal.opened', requestId, ...opened } satisfies ServerMessage));
         break;
       }

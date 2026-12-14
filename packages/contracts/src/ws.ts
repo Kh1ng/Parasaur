@@ -639,6 +639,10 @@ export type ClientMessage =
       requestId: string;
       profile: string;
       sessionId: string;
+      /** Optional named tab within the session (default 'main') for multi-tab/split terminals. */
+      tabId?: string;
+      /** Optional command written once when starting a fresh tab (e.g. workspace script). */
+      initialCommand?: string;
       cols: number;
       rows: number;
     }

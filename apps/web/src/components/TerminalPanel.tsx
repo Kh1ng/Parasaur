@@ -1,21 +1,39 @@
 import { useEffect, useRef, useState } from 'react';
+import { Columns, Play, Plus, X } from 'lucide-react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
-import type { ClientMessage, ServerMessage } from '@git-agent-harness/contracts';
+import type { ClientMessage, ServerMessage, WorkspaceScript } from '@git-agent-harness/contracts';
 import { useWebSocket } from '../ws/WebSocketContext.js';
-import { randomRequestKey } from '../api/client.js';
+import { gahApi, randomRequestKey } from '../api/client.js';
 
 // The server attaches each socket once per shell, even if multiple panel
 // effects open it. Keep the attachment until the last panel releases it.
 type TerminalOwnership = { mounts: number; terminalIds: Set<string> };
 const panelsBySocket = new WeakMap<WebSocket, Map<string, TerminalOwnership>>();
 
-/** A shell in the chat session's workspace on the node serving this page.
- * Output bypasses the shared inbox: this panel reads its own socket events.
- * Each (re)connect reattaches to the same server-side shell and redraws its
- * retained scrollback. */
-export function TerminalPanel({ profile, sessionId }: { profile: string; sessionId: string }) {
+interface TerminalTab {
+  id: string;
+  label: string;
+  initialCommand?: string;
+}
+
+const MAX_TABS = 4;
+
+/** Single xterm pane attached to one `(profile, sessionId, tabId)` shell. */
+function TerminalPane({
+  profile,
+  sessionId,
+  tabId,
+  initialCommand,
+  onRegisterSender
+}: {
+  profile: string;
+  sessionId: string;
+  tabId: string;
+  initialCommand?: string;
+  onRegisterSender?: (fn: ((data: string) => void) | null) => void;
+}) {
   const { socket } = useWebSocket();
   const host = useRef<HTMLDivElement>(null);
   const [status, setStatus] = useState<string | null>('Connecting…');
@@ -30,7 +48,9 @@ export function TerminalPanel({ profile, sessionId }: { profile: string; session
     term.open(host.current);
     fit.fit();
 
-    const key = JSON.stringify([profile, sessionId]);
+    const key = tabId === 'main'
+      ? JSON.stringify([profile, sessionId])
+      : JSON.stringify([profile, sessionId, tabId]);
     const panels = panelsBySocket.get(socket) ?? new Map<string, TerminalOwnership>();
     panelsBySocket.set(socket, panels);
     const ownership = panels.get(key) ?? { mounts: 0, terminalIds: new Set<string>() };
@@ -43,6 +63,10 @@ export function TerminalPanel({ profile, sessionId }: { profile: string; session
     let reattach: ReturnType<typeof setTimeout> | undefined;
     const send = (message: ClientMessage) => { if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message)); };
     endShell.current = () => { if (terminalId) send({ type: 'terminal.close', terminalId }); };
+    onRegisterSender?.((data: string) => {
+      if (terminalId) send({ type: 'terminal.input', terminalId, data });
+      term.focus();
+    });
     setStatus('Connecting…');
     const onMessage = (event: MessageEvent) => {
       const message = JSON.parse(event.data) as ServerMessage;
@@ -88,7 +112,16 @@ export function TerminalPanel({ profile, sessionId }: { profile: string; session
     const open = () => {
       if (socket.readyState !== WebSocket.OPEN || pendingOpen) return;
       pendingOpen = `terminal-${randomRequestKey()}`;
-      send({ type: 'terminal.open', requestId: pendingOpen, profile, sessionId, cols: term.cols, rows: term.rows });
+      send({
+        type: 'terminal.open',
+        requestId: pendingOpen,
+        profile,
+        sessionId,
+        ...(tabId !== 'main' ? { tabId } : {}),
+        ...(initialCommand ? { initialCommand } : {}),
+        cols: term.cols,
+        rows: term.rows
+      });
     };
     socket.addEventListener('message', onMessage);
     socket.addEventListener('close', stopListening);
@@ -101,6 +134,7 @@ export function TerminalPanel({ profile, sessionId }: { profile: string; session
 
     return () => {
       mounted = false;
+      onRegisterSender?.(null);
       observer.disconnect();
       clearTimeout(reattach);
       endShell.current = null;
@@ -114,10 +148,10 @@ export function TerminalPanel({ profile, sessionId }: { profile: string; session
       // An in-flight open still needs its reply or the socket's close event.
       if (!pendingOpen || socket.readyState !== WebSocket.OPEN) stopListening();
     };
-  }, [socket, profile, sessionId, generation]);
+  }, [socket, profile, sessionId, tabId, initialCommand, generation]);
 
   return (
-    <div className="flex flex-1 min-h-0 flex-col gap-2">
+    <div className="flex flex-1 min-h-0 min-w-0 flex-col gap-2">
       <div className="relative flex-1 min-h-0">
         <div ref={host} className="h-full min-h-[12rem] w-full overflow-hidden rounded-md bg-black p-1" />
         {status && (
@@ -131,6 +165,176 @@ export function TerminalPanel({ profile, sessionId }: { profile: string; session
       ) : (
         <button type="button" onClick={() => endShell.current?.()} className="btn-secondary text-xs self-start" title="Kill the shell for everyone attached to it">End shell</button>
       )}
+    </div>
+  );
+}
+
+/** Multi-tab & split persistent worktree terminal panel (Orca parity).
+ * Supports named workspace script buttons from `.parasaur/workspace.yaml` / `orca.yaml`,
+ * up to 4 concurrent persistent tabs per session, and side-by-side split view. */
+export function TerminalPanel({
+  profile,
+  sessionId,
+  onRegisterInput
+}: {
+  profile: string;
+  sessionId: string;
+  /** Optional callback giving a parent (e.g. mobile quick-key bar) direct access to the active pane's input. */
+  onRegisterInput?: (fn: ((data: string) => void) | null) => void;
+}) {
+  const [tabs, setTabs] = useState<TerminalTab[]>([{ id: 'main', label: 'Shell 1' }]);
+  const [activeTabId, setActiveTabId] = useState('main');
+  const [splitView, setSplitView] = useState(false);
+  const [scripts, setScripts] = useState<WorkspaceScript[]>([]);
+
+  useEffect(() => {
+    setTabs([{ id: 'main', label: 'Shell 1' }]);
+    setActiveTabId('main');
+    setSplitView(false);
+  }, [profile, sessionId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    gahApi.getWorkspaceConfig(profile)
+      .then((cfg) => { if (!cancelled) setScripts(cfg.scripts); })
+      .catch(() => { if (!cancelled) setScripts([]); });
+    return () => { cancelled = true; };
+  }, [profile]);
+
+  const addTab = () => {
+    if (tabs.length >= MAX_TABS) return;
+    const nextIndex = tabs.length + 1;
+    const id = `tab-${Date.now().toString(36)}`;
+    setTabs((prev) => [...prev, { id, label: `Shell ${nextIndex}` }]);
+    setActiveTabId(id);
+  };
+
+  const closeTab = (id: string) => {
+    if (tabs.length <= 1) return;
+    const remaining = tabs.filter((t) => t.id !== id);
+    setTabs(remaining);
+    if (activeTabId === id) setActiveTabId(remaining[0].id);
+    if (remaining.length < 2) setSplitView(false);
+  };
+
+  const runScript = (script: WorkspaceScript) => {
+    const safeId = `script-${script.name.replace(/[^A-Za-z0-9_.:-]/g, '-').slice(0, 48)}`;
+    const existing = tabs.find((t) => t.id === safeId);
+    if (existing) {
+      setActiveTabId(existing.id);
+      return;
+    }
+    if (tabs.length >= MAX_TABS) return;
+    setTabs((prev) => [...prev, { id: safeId, label: script.name, initialCommand: script.command }]);
+    setActiveTabId(safeId);
+  };
+
+  const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
+  const secondaryTab = splitView && tabs.length >= 2
+    ? tabs.find((t) => t.id !== activeTab.id) ?? null
+    : null;
+
+  return (
+    <div className="flex flex-1 min-h-0 flex-col gap-2" data-testid="terminal-panel">
+      <div className="flex flex-wrap items-center gap-1 border-b border-subtle pb-1.5">
+        <div role="tablist" aria-label="Terminal tabs" className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
+          {tabs.map((tab) => {
+            const active = tab.id === activeTab.id;
+            return (
+              <div
+                key={tab.id}
+                className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] ${
+                  active ? 'border-accent/50 bg-accent/15 text-primary' : 'border-subtle bg-raised text-secondary'
+                }`}
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setActiveTabId(tab.id)}
+                  className="font-medium"
+                >
+                  {tab.label}
+                </button>
+                {tabs.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => closeTab(tab.id)}
+                    aria-label={`Close ${tab.label}`}
+                    className="rounded p-0.5 text-muted hover:text-primary"
+                  >
+                    <X size={10} aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+          {tabs.length < MAX_TABS && (
+            <button
+              type="button"
+              onClick={addTab}
+              aria-label="New terminal tab"
+              title="Open another terminal tab in this worktree"
+              className="inline-flex items-center gap-0.5 rounded-md border border-subtle px-1.5 py-0.5 text-[11px] text-secondary hover:bg-overlay/5 hover:text-primary"
+            >
+              <Plus size={11} aria-hidden="true" />
+              Tab
+            </button>
+          )}
+          {tabs.length >= 2 && (
+            <button
+              type="button"
+              onClick={() => setSplitView((v) => !v)}
+              aria-pressed={splitView}
+              aria-label="Toggle split terminal"
+              title="Toggle side-by-side split view"
+              className={`hidden sm:inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] ${
+                splitView ? 'border-accent bg-accent/15 text-accent' : 'border-subtle text-secondary hover:bg-overlay/5'
+              }`}
+            >
+              <Columns size={11} aria-hidden="true" />
+              Split
+            </button>
+          )}
+        </div>
+        {scripts.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1" aria-label="Workspace scripts">
+            {scripts.slice(0, 5).map((script) => (
+              <button
+                key={script.name}
+                type="button"
+                onClick={() => runScript(script)}
+                disabled={tabs.length >= MAX_TABS && !tabs.some((t) => t.label === script.name)}
+                title={`Run "${script.command}" in a dedicated tab`}
+                className="inline-flex items-center gap-1 rounded-md border border-subtle bg-raised px-2 py-0.5 text-[11px] text-secondary hover:border-accent/40 hover:text-primary disabled:opacity-40"
+              >
+                <Play size={10} aria-hidden="true" />
+                {script.name}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div className={`grid min-h-0 flex-1 gap-2 ${secondaryTab ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'}`}>
+        <TerminalPane
+          key={`${profile}:${sessionId}:${activeTab.id}`}
+          profile={profile}
+          sessionId={sessionId}
+          tabId={activeTab.id}
+          initialCommand={activeTab.initialCommand}
+          onRegisterSender={onRegisterInput}
+        />
+        {secondaryTab && (
+          <TerminalPane
+            key={`${profile}:${sessionId}:${secondaryTab.id}`}
+            profile={profile}
+            sessionId={sessionId}
+            tabId={secondaryTab.id}
+            initialCommand={secondaryTab.initialCommand}
+          />
+        )}
+      </div>
     </div>
   );
 }
