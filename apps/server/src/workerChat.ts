@@ -20,6 +20,7 @@ interface ActiveExecution {
   key: string;
   adapter: ManagerAdapter;
   stopping: boolean;
+  startScheduled?: () => void;
   permission?: { id: string; choices: Set<string>; resolve: (choice: string) => void };
   stop: () => void;
 }
@@ -28,7 +29,7 @@ export function createWorkerChatRouter(deps: {
   node: NodeRoleStatus;
   nodeId: string;
   profiles?: () => Promise<ProfileSummary[]>;
-  adapter?: (backend: string, profile?: string, instance?: string | null) => ManagerAdapter | Promise<ManagerAdapter>;
+  adapter?: (backend: string, profile?: string, instance?: string | null, scheduled?: boolean) => ManagerAdapter | Promise<ManagerAdapter>;
   sessions?: ChatSessionStoreOptions;
   accounts?: typeof localChatAccounts;
   release?: typeof releaseManagerConversation;
@@ -37,7 +38,8 @@ export function createWorkerChatRouter(deps: {
   const active = new Map<string, ActiveExecution>();
   const workspaceOperations = new Set<string>();
   const profiles = deps.profiles ?? runProfileList;
-  const adapterFor = deps.adapter ?? ((backend: string, profile?: string, instance?: string | null) => resolveInstanceAdapter(profile ?? '', backend, instance));
+  const adapterFor = deps.adapter ?? ((backend: string, profile?: string, instance?: string | null, scheduled?: boolean) =>
+    resolveInstanceAdapter(profile ?? '', backend, instance, scheduled));
   router.post('/', async (req, res) => {
     if (deps.node.role !== 'worker') return void res.status(409).json({ error: 'Agent execution belongs on a worker.' });
     const body = req.body;
@@ -45,8 +47,10 @@ export function createWorkerChatRouter(deps: {
     if (!body || typeof body.profile !== 'string' || !body.profile || typeof body.action !== 'string') {
       return void res.status(400).json({ error: 'A profile and worker chat action are required.' });
     }
-    const actions = ['accounts', 'quota-routes', 'quota-failure', 'create', 'prepare', 'handoff', 'archive', 'restore', 'models', 'set-model', 'set-effort', 'commands', 'run', 'cancel', 'steer', 'permission', 'git-status', 'git-review', 'git-commit', 'git-publish', 'git-update', 'helper-task'];
+    const actions = ['accounts', 'quota-routes', 'quota-failure', 'create', 'prepare', 'handoff', 'archive', 'restore', 'models', 'set-model', 'set-effort', 'commands', 'run', 'prepare-scheduled-turn', 'start-scheduled', 'cancel', 'steer', 'permission', 'git-status', 'git-review', 'git-commit', 'git-publish', 'git-update', 'helper-task'];
     if (!actions.includes(body.action)) return void res.status(400).json({ error: 'Unknown worker chat action.' });
+    const scheduled = body.action === 'prepare-scheduled-turn';
+    const running = body.action === 'run' || scheduled;
     const sessionId = body.sessionId;
     if (sessionId !== undefined && (typeof sessionId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(sessionId))) {
       return void res.status(400).json({ error: 'Invalid chat session identity.' });
@@ -54,6 +58,7 @@ export function createWorkerChatRouter(deps: {
     let workspaceKey: string | undefined;
     try {
       const profile = (await profiles()).find(candidate => candidate.name === body.profile);
+      if (running && res.destroyed) return;
       if (!profile) return void res.status(404).json({ error: 'This worker does not have that profile.' });
       if (!profile.web_url || body.repo !== profile.repo || body.provider !== profile.provider || body.origin !== new URL(profile.web_url).origin) return void res.status(409).json({ error: 'The worker profile refers to a different repository or provider host.' });
       if (body.action === 'accounts') {
@@ -69,7 +74,7 @@ export function createWorkerChatRouter(deps: {
         return void res.json(await runQuotaFailure(body.profile, body.backend, body.backendInstance, body.model, body.message));
       }
       const key = chatKey(body.profile, sessionId);
-      if (['create', 'prepare', 'handoff', 'archive', 'restore', 'run', 'git-commit', 'git-publish', 'git-update'].includes(body.action)) {
+      if (running || ['create', 'prepare', 'handoff', 'archive', 'restore', 'git-commit', 'git-publish', 'git-update'].includes(body.action)) {
         if (workspaceOperations.has(key) || [...active.values()].some(turn => turn.key === key)) {
           return void res.status(409).json({ error: 'Stop the active turn before changing this worker workspace.' });
         }
@@ -130,16 +135,21 @@ export function createWorkerChatRouter(deps: {
           adapter: async (_profile, backend, instance) => adapterFor(backend, body.profile, instance)
         }), ...(skippedFiles.length ? { skippedFiles } : {}) });
       }
-      if (body.action === 'run' && (typeof body.requestId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(body.requestId)
+      if (running && (typeof body.requestId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(body.requestId)
         || typeof body.prompt !== 'string' || !Array.isArray(body.history)
         || body.history.length > 2000 || !body.history.every((turn: ChatTranscriptTurn) => turn && ['user', 'assistant', 'system', 'tool'].includes(turn.role) && typeof turn.text === 'string'))) {
         return void res.status(400).json({ error: 'Invalid worker turn.' });
       }
-      if (['cancel', 'steer', 'permission'].includes(body.action)) {
+      if (['start-scheduled', 'cancel', 'steer', 'permission'].includes(body.action)) {
         const execution = active.get(body.requestId);
         if (!execution || execution.key !== key) return void res.status(409).json({ error: 'No matching worker turn is active.' });
         if (execution.stopping && body.action !== 'cancel') return void res.status(409).json({ error: 'The worker turn is stopping.' });
-        if (body.action === 'cancel') {
+        if (body.action === 'start-scheduled') {
+          if (res.destroyed) return;
+          if (!execution.startScheduled) return void res.status(409).json({ error: 'No scheduled turn is waiting to start.' });
+          execution.startScheduled();
+          execution.startScheduled = undefined;
+        } else if (body.action === 'cancel') {
           execution.stop();
           void execution.adapter.cancelTurn(key).catch(() => undefined);
         } else if (body.action === 'steer') {
@@ -204,7 +214,8 @@ export function createWorkerChatRouter(deps: {
       if (backendInstance !== null && (typeof backendInstance !== 'string' || !/^[a-zA-Z0-9_.-]{1,128}$/.test(backendInstance))) {
         return void res.status(400).json({ error: 'Invalid backend instance.' });
       }
-      const adapter = await adapterFor(backend, body.profile, backendInstance);
+      const adapter = await adapterFor(backend, body.profile, backendInstance, scheduled);
+      if (running && res.destroyed) return;
       if (body.action === 'set-model' || body.action === 'set-effort') {
         const value = body.action === 'set-model' ? body.model : body.reasoningEffort;
         if (typeof value !== 'string' || !value.trim() || value.length > 256) return void res.status(400).json({ error: 'A valid model or reasoning effort is required.' });
@@ -273,10 +284,23 @@ export function createWorkerChatRouter(deps: {
         }
         return void res.json({ session: getSession(body.profile, sessionId!, deps.sessions) });
       }
+      // A disconnect during an awaited lookup must stop before dispatch.
+      if (res.destroyed) return;
       if (active.has(body.requestId) || [...active.values()].some(turn => turn.key === key)) return void res.status(409).json({ error: 'This worker conversation already has an active turn.' });
       let stop!: () => void;
       const stopped = new Promise<never>((_, reject) => { stop = () => reject(new Error('Worker turn stopped.')); });
-      const execution: ActiveExecution = { key, adapter, stopping: false, stop: () => { execution.stopping = true; execution.permission?.resolve('cancelled'); stop(); } };
+      const scheduledDispatch = scheduled ? new AbortController() : undefined;
+      let startScheduled: (() => void) | undefined;
+      const readyToRun = scheduled ? new Promise<void>(resolve => { startScheduled = resolve; }) : Promise.resolve();
+      const execution: ActiveExecution = {
+        key, adapter, stopping: false, startScheduled,
+        stop: () => {
+          execution.stopping = true;
+          scheduledDispatch?.abort();
+          execution.permission?.resolve('cancelled');
+          stop();
+        }
+      };
       active.set(body.requestId, execution);
       res.status(200).set({ 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
       res.flushHeaders();
@@ -295,19 +319,24 @@ export function createWorkerChatRouter(deps: {
       };
       res.once('close', disconnect);
       try {
-        const run = Promise.resolve().then(() => adapter.runTurn({ key, profile: body.profile }, {
-          prompt: body.prompt, history: body.history, cwd, model: settings.model, reasoningEffort: settings.reasoningEffort,
-          onChunk: text => emit({ type: 'chunk', text }),
-          onToolResult: (name, text) => emit({ type: 'toolResult', name, text }),
-          onToolCall: tool => emit({ type: 'toolCall', tool }),
-          requestPermission: request => new Promise<string>(resolve => {
-            if (execution.stopping) return resolve('cancelled');
-            execution.permission?.resolve('cancelled');
-            const id = randomUUID();
-            execution.permission = { id, choices: new Set(request.options.map(option => option.optionId)), resolve };
-            emit({ type: 'permission', id, request });
-          })
-        }));
+        const run = Promise.race([readyToRun, stopped]).then(() => {
+          if (execution.stopping || res.destroyed) throw new Error('Worker turn stopped.');
+          return adapter.runTurn({ key, profile: body.profile }, {
+            prompt: body.prompt, history: body.history, cwd, model: settings.model, reasoningEffort: settings.reasoningEffort,
+            scheduledSignal: scheduledDispatch?.signal,
+            onChunk: text => emit({ type: 'chunk', text }),
+            onToolResult: (name, text) => emit({ type: 'toolResult', name, text }),
+            onToolCall: tool => emit({ type: 'toolCall', tool }),
+            requestPermission: request => new Promise<string>(resolve => {
+              if (execution.stopping) return resolve('cancelled');
+              if (scheduled && execution.permission) return resolve('cancelled');
+              execution.permission?.resolve('cancelled');
+              const id = randomUUID();
+              execution.permission = { id, choices: new Set(request.options.map(option => option.optionId)), resolve };
+              emit({ type: 'permission', id, request });
+            })
+          });
+        });
         // A cancellation acknowledgement is not proof the process stopped. Keep
         // the workspace fenced until the adapter's actual execution settles.
         const release = () => { if (active.get(body.requestId) === execution) active.delete(body.requestId); };
