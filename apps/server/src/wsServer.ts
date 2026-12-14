@@ -333,6 +333,7 @@ export function createWebSocketHandler(
     if (
       message.type === 'manager.chat.chunk'
       || message.type === 'manager.chat.toolCall'
+      || message.type === 'manager.chat.tasks'
       || message.type === 'manager.chat.permission'
       || message.type === 'manager.chat.preview'
       || message.type === 'manager.chat.updated'
@@ -353,6 +354,7 @@ export function createWebSocketHandler(
   // same profile-scoped broadcast as chunks.
   setChatEventPublishers({
     toolCall: (event) => pushBus.publish(event),
+    tasks: (event) => pushBus.publish(event),
     permission: (event) => pushBus.publish(event),
     updated: (event) => pushBus.publish(event),
     lifecycle: (event) => {
@@ -551,8 +553,10 @@ async function handleManagerChatSend(ws: WebSocket, message: Extract<ClientMessa
     const context = message.quotedContext ?? '';
     if (typeof context !== 'string') throw new Error('Quoted diff context must be text.');
     if (context.length > 32_000) throw new Error('Quoted diff context is too long.');
+    const interactionMode = message.interactionMode === 'plan' ? 'plan' as const : message.interactionMode === undefined || message.interactionMode === 'build' ? 'build' as const : null;
+    if (!interactionMode) throw new Error('interactionMode must be "build" or "plan".');
     const prompt = context ? `${message.message}\n\n${frameQuotedContext(context)}` : message.message;
-    const { turn, cancelled } = await sendManagerChatMessage(message.profile, prompt, requestId, message.sessionId, undefined, message.nodeId, { initiator: webSocketPermissionActor(ws), titleText: message.message, attachmentPrincipal: principal, ownerInitiated: webSocketIsOwner(ws) }, message.attachments);
+    const { turn, cancelled } = await sendManagerChatMessage(message.profile, prompt, requestId, message.sessionId, undefined, message.nodeId, { initiator: webSocketPermissionActor(ws), titleText: message.message, attachmentPrincipal: principal, ownerInitiated: webSocketIsOwner(ws), interactionMode }, message.attachments);
 
     // Send a reply for both outcomes: a cancelled turn reports its partial
     // text plus `cancelled: true` so the client can resolve its in-flight
@@ -570,7 +574,8 @@ async function handleManagerChatSend(ws: WebSocket, message: Extract<ClientMessa
       backend: turn.backend!,
       model: turn.model ?? null,
       usage: turn.usage,
-      cancelled: cancelled || undefined
+      cancelled: cancelled || undefined,
+      ...(turn.interactionMode ? { interactionMode: turn.interactionMode } : {})
     };
     ws.send(JSON.stringify(payload));
   } catch (error) {
@@ -644,7 +649,8 @@ async function handleManagerChatHistoryRequest(ws: WebSocket, message: Extract<C
     cursor: view.cursor,
     streaming: view.streaming,
     permission: view.permission,
-    ...(view.rewind ? { rewind: view.rewind } : {})
+    ...(view.rewind ? { rewind: view.rewind } : {}),
+    ...(view.tasks ? { tasks: view.tasks } : {})
   };
   ws.send(JSON.stringify(payload));
 }

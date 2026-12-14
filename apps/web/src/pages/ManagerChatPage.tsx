@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { summarizeChatUsage, type SessionUsageSummary } from '../lib/chatUsage.js';
 import ReactMarkdown from 'react-markdown';
-import { MoreHorizontal, Send, Square, MessageSquare, GitBranch, GitFork, Plus, Archive, Wrench, ShieldAlert, MonitorPlay, X, ExternalLink, HardDrive, RefreshCw, Sparkles, GitPullRequest, AlertTriangle, FileText, Image as ImageIcon, Loader2, FileDiff, Search, ChevronUp, ChevronDown, TerminalSquare } from 'lucide-react';
+import { MoreHorizontal, Send, Square, MessageSquare, GitBranch, GitFork, Plus, Archive, Wrench, ShieldAlert, MonitorPlay, X, ExternalLink, HardDrive, RefreshCw, Sparkles, GitPullRequest, AlertTriangle, FileText, Image as ImageIcon, Loader2, FileDiff, Search, ChevronUp, ChevronDown, TerminalSquare, ClipboardList, ListPlus } from 'lucide-react';
 import { useWebSocket } from '../ws/WebSocketContext.js';
 import { TerminalPanel } from '../components/TerminalPanel.js';
 import { ExternalAnchor } from '../components/ExternalAnchor';
@@ -28,7 +28,18 @@ import { OpenLocalCheckout } from '../components/OpenLocalCheckout.js';
 import { gahApi } from '../api/client.js';
 import { useAutoRefresh } from '../hooks/useAutoRefresh.js';
 import { useWsReconnectRefresh } from '../hooks/useWsReconnectRefresh.js';
-import { findTextMatches, generateRequestId, highlightParts, searchableMessageText } from '@git-agent-harness/shared';
+import { findTextMatches, frameApprovePlanPrompt, generateRequestId, highlightParts, searchableMessageText } from '@git-agent-harness/shared';
+import { AgentTaskStrip } from '../components/AgentTaskStrip.js';
+import { PlanReviewCard } from '../components/PlanReviewCard.js';
+import { MessageQueueTray } from '../components/MessageQueueTray.js';
+import {
+  enqueueMessage,
+  moveQueuedMessage,
+  removeQueuedMessage,
+  dequeueNextMessage,
+  updateQueuedMessage,
+  type QueuedChatMessage
+} from '../lib/messageQueue.js';
 import { ScheduledChatBanner } from '../components/ScheduledChatTasksSection.js';
 import { embedContextPreamble, embedContextSignature, type EmbedContext } from '../lib/embed.js';
 import type {
@@ -45,6 +56,8 @@ import type {
   ChatIssueSummary,
   ChatUsage,
   ChatAttachment,
+  ChatInteractionMode,
+  ChatTaskItem,
   ChatPrChecksSummary,
   ChatPrCheckItem
 } from '@git-agent-harness/contracts';
@@ -72,6 +85,8 @@ interface ChatTurn {
   /** Present on user turns: files attached to the prompt (draft chips
    * before send, chips again once the turn is in the transcript). */
   attachments?: ChatAttachment[];
+  /** Interaction mode for this turn ('plan' vs 'build'). */
+  interactionMode?: ChatInteractionMode;
   /** Present on tool turns (slice 3): structured info for the activity card. */
   tool?: {
     toolCallId: string;
@@ -146,7 +161,8 @@ function fromServerTurn(turn: ManagerChatTurn): ChatTurn {
     usage: turn.usage,
     tool: turn.tool,
     turn: turn.turn,
-    attachments: turn.attachments
+    attachments: turn.attachments,
+    interactionMode: turn.interactionMode
   };
 }
 
@@ -859,6 +875,16 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   const [selectedSessionIds, setSelectedSessionIds] = useState<Set<string>>(new Set());
   const [archiveBusy, setArchiveBusy] = useState(false);
   const [sessionDetailOpen, setSessionDetailOpen] = useState(false);
+  /** Provider-neutral agent task list (#1403) for the active conversation. */
+  const [sessionTasks, setSessionTasks] = useState<ChatTaskItem[]>([]);
+  /** Interaction mode for the next outgoing turn ('build' default or read-only 'plan'). */
+  const [interactionMode, setInteractionMode] = useState<ChatInteractionMode>('build');
+  /** Per-conversation follow-up message queue (drains sequentially after active turn ends). */
+  const [messageQueueByConv, setMessageQueueByConv] = useState<Record<string, QueuedChatMessage[]>>({});
+  const [queuePausedByConv, setQueuePausedByConv] = useState<Record<string, boolean>>({});
+  const conversationQueueKey = `${profile}::${sessionId ?? 'default'}`;
+  const activeQueue = messageQueueByConv[conversationQueueKey] ?? [];
+  const activeQueuePaused = queuePausedByConv[conversationQueueKey] ?? false;
   const activeSession = useMemo(
     () => sessions.find((s) => s.id === sessionId) ?? null,
     [sessions, sessionId]
@@ -1280,6 +1306,8 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
     setRemoteTurnBusy(false);
     setStreaming(null);
     setLiveTools({});
+    setSessionTasks([]);
+    setInteractionMode('build');
     setPermission(null);
     setPreview(null);
     setPreviewOpen(false);
@@ -1537,6 +1565,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
         setStreaming(last.streaming?.partialText ? { turn: last.streaming.turn, text: last.streaming.partialText } : null);
         setRemoteTurnBusy(Boolean(last.streaming));
         setUndoAvailable(last.rewind?.undo ?? false);
+        setSessionTasks(last.tasks ?? []);
         setPermission(last.permission ? {
           permissionId: last.permission.permissionId,
           title: last.permission.title,
@@ -1599,6 +1628,12 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
         continue;
       }
 
+      // Provider-neutral agent task-list snapshot (#1403).
+      if (last.type === 'manager.chat.tasks') {
+        setSessionTasks(last.tasks);
+        continue;
+      }
+
       // Slice 3: a permission request blocks the turn until answered.
       if (last.type === 'manager.chat.permission') {
         setPermission({
@@ -1653,7 +1688,8 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
             model: last.model,
             nodeId: last.nodeId ?? pendingRequest.nodeId,
             nodeName: last.nodeName ?? (last.nodeId && last.nodeId !== pendingRequest.nodeId ? undefined : pendingRequest.nodeName),
-            usage: last.usage
+            usage: last.usage,
+            ...(last.interactionMode ? { interactionMode: last.interactionMode } : {})
           }]);
         }
       } else if (last.type === 'error') {
@@ -1883,6 +1919,52 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
     inputRef.current?.focus();
   };
 
+  const sendImmediatePrompt = (text: string, modeOverride?: ChatInteractionMode) => {
+    const trimmed = text.trim();
+    if (!trimmed || sendBlocked || turnBusy) return;
+    const effectiveMode = modeOverride ?? interactionMode;
+    const requestId = generateRequestId();
+    setTurns((prev) => [...prev, {
+      role: 'user',
+      text: trimmed,
+      ...(effectiveMode === 'plan' ? { interactionMode: 'plan' as const } : {})
+    }]);
+    setPendingRequest({ id: requestId, profile, nodeId: chosenNode, nodeName: selectedNode?.displayName });
+    sendMessage({
+      type: 'manager.chat.send',
+      requestId,
+      profile,
+      nodeId: chosenNode,
+      message: trimmed,
+      ...(sessionId ? { sessionId } : {}),
+      ...(effectiveMode === 'plan' ? { interactionMode: 'plan' as const } : {})
+    });
+  };
+
+  const handleQueueDraft = () => {
+    const text = draft.trim();
+    if (!text || !isConnected || sendBlocked) return;
+    const key = conversationQueueKey;
+    setMessageQueueByConv((prev) => ({
+      ...prev,
+      [key]: enqueueMessage(prev[key] ?? [], text, interactionMode)
+    }));
+    setDraft('');
+    setPaletteOpen(false);
+  };
+
+  // Auto-drain the active conversation's queued messages sequentially once the
+  // current turn finishes (unless paused by a manual Stop).
+  useEffect(() => {
+    if (turnBusy || sendBlocked || !isConnected || activeQueuePaused || activeQueue.length === 0) return;
+    const { next, rest } = dequeueNextMessage(activeQueue);
+    if (!next) return;
+    const key = conversationQueueKey;
+    setMessageQueueByConv((prev) => ({ ...prev, [key]: rest }));
+    sendImmediatePrompt(next.text, next.mode);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [turnBusy, sendBlocked, isConnected, activeQueuePaused, activeQueue, conversationQueueKey]);
+
   const handleSend = () => {
     const text = draft.trim();
     if ((!text && readyAttachments.length === 0) || sendBlocked || attachmentSendBlocked) return;
@@ -1917,7 +1999,8 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
       role: 'user',
       text: shown,
       ...(sentAttachments.length > 0 ? { attachments: sentAttachments } : {}),
-      ...(turnBusy ? { steeringRequestId: requestId } : {})
+      ...(turnBusy ? { steeringRequestId: requestId } : {}),
+      ...(!turnBusy && interactionMode === 'plan' ? { interactionMode: 'plan' as const } : {})
     }]);
     setDraft('');
     setRewindNotice(null);
@@ -1948,6 +2031,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
         message,
         ...(block ? { quotedContext: block } : {}),
         ...(sessionId ? { sessionId } : {}),
+        ...(interactionMode === 'plan' ? { interactionMode: 'plan' as const } : {}),
         ...(sentAttachments.length > 0 ? { attachments: sentAttachments.map((attachment) => attachment.id) } : {})
       });
     }
@@ -1960,6 +2044,9 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
 
   const handleCancel = () => {
     if (!turnBusy) return;
+    if (activeQueue.length > 0) {
+      setQueuePausedByConv((prev) => ({ ...prev, [conversationQueueKey]: true }));
+    }
     const requestId = generateRequestId();
     sendMessage({
       type: 'manager.chat.cancel',
@@ -2155,6 +2242,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
     const kind = chatCommand.kind;
     if (kind === 'focusComposer') inputRef.current?.focus();
     else if (kind === 'stopTurn') handleCancel();
+    else if (kind === 'togglePlanMode') setInteractionMode((mode) => mode === 'plan' ? 'build' : 'plan');
     else if (kind === 'newChat') { if (isConnected) setNewChatOpen(true); } // same guard as the New chat button
     else if (kind === 'nextChat' || kind === 'prevChat') {
       // Cycle the default conversation through the live sessions.
@@ -2243,7 +2331,24 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
         <button type="button" onClick={() => setNewChatOpen(true)} disabled={!isConnected}
           className="btn-secondary shrink-0 !px-2.5 text-xs" aria-label="New chat"
           title="New chat: choose project, node, and provider/model — starts in a fresh worktree">
-          <Plus size={15} aria-hidden="true" /><span className="hidden sm:inline">New chat</span>
+          <Plus size={15} aria-hidden="true" /><span className="hidden md:inline">New chat</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setInteractionMode((mode) => mode === 'plan' ? 'build' : 'plan')}
+          aria-pressed={interactionMode === 'plan'}
+          data-testid="plan-mode-toggle"
+          title={interactionMode === 'plan'
+            ? 'Plan mode (read-only planning — click to switch back to Build mode)'
+            : 'Build mode (click to switch to read-only Plan mode)'}
+          className={`shrink-0 !px-2.5 text-xs ${
+            interactionMode === 'plan'
+              ? 'btn-secondary border-accent bg-accent/15 text-accent'
+              : 'btn-secondary'
+          }`}
+        >
+          <ClipboardList size={15} aria-hidden="true" />
+          <span className="hidden md:inline">{interactionMode === 'plan' ? 'Plan' : 'Build'}</span>
         </button>
         <button type="button" ref={findButtonRef} onClick={() => {
           const next = !findOpen;
@@ -2256,7 +2361,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
         }}
           className="btn-secondary shrink-0 !px-2.5 text-xs" aria-label="Find in chat" aria-expanded={findOpen}
           title="Find in this chat">
-          <Search size={15} aria-hidden="true" /><span className="hidden sm:inline">Find</span>
+          <Search size={15} aria-hidden="true" /><span className="hidden md:inline">Find</span>
         </button>
         {activeSession && !remoteSession && (
           <PrChecksBadge
@@ -2267,7 +2372,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
           />
         )}
         {activeSession && <button type="button" onClick={() => setSessionDetailOpen(true)} className="btn-secondary shrink-0 !px-2.5 text-xs" aria-label="Session details">
-          <MessageSquare size={15} aria-hidden="true" /><span className="hidden sm:inline">Details</span>
+          <MessageSquare size={15} aria-hidden="true" /><span className="hidden md:inline">Details</span>
         </button>}
         <div ref={toolsRef} className="relative shrink-0">
           <button type="button" onClick={() => setToolsOpen((open) => !open)}
@@ -2494,6 +2599,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
           skillBinding={skillBinding}
           skillBusy={skillBindingChanging}
           usage={sessionUsage}
+          tasks={sessionTasks}
           workId={associatedWorkId(activeSession)}
           onRename={handleRenameSession}
           onArchive={() => handleArchiveSession(false)}
@@ -2701,7 +2807,21 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
                   {turn.backend}
                   {turn.model ? ` / ${turn.model}` : ''}
                   {turn.nodeId ? ` · ${turn.nodeName ?? turn.nodeId}` : ''}
+                  {turn.interactionMode === 'plan' ? ' · Plan' : ''}
                 </span>
+              )}
+              {turn.role === 'assistant' && turn.interactionMode === 'plan' && i === turns.length - 1 && !turnBusy && (
+                <PlanReviewCard
+                  disabled={!isConnected || sendBlocked}
+                  onApprove={() => {
+                    setInteractionMode('build');
+                    sendImmediatePrompt(frameApprovePlanPrompt(turn.text), 'build');
+                  }}
+                  onRevise={() => {
+                    setInteractionMode('plan');
+                    inputRef.current?.focus();
+                  }}
+                />
               )}
             </div>
           );})}
@@ -2827,6 +2947,33 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
             )}
           </div>
         )}
+        {sessionTasks.length > 0 && (
+          <div className="mx-auto mt-2 w-full max-w-3xl shrink-0">
+            <AgentTaskStrip tasks={sessionTasks} />
+          </div>
+        )}
+        <MessageQueueTray
+          queue={activeQueue}
+          paused={activeQueuePaused}
+          canSteer={turnBusy && isConnected}
+          onRemove={(id) => setMessageQueueByConv((prev) => ({ ...prev, [conversationQueueKey]: removeQueuedMessage(prev[conversationQueueKey] ?? [], id) }))}
+          onUpdate={(id, text) => setMessageQueueByConv((prev) => ({ ...prev, [conversationQueueKey]: updateQueuedMessage(prev[conversationQueueKey] ?? [], id, text) }))}
+          onMove={(id, dir) => setMessageQueueByConv((prev) => ({ ...prev, [conversationQueueKey]: moveQueuedMessage(prev[conversationQueueKey] ?? [], id, dir) }))}
+          onSteerNow={(id) => {
+            const target = activeQueue.find((item) => item.id === id);
+            if (!target || !turnBusy) return;
+            setMessageQueueByConv((prev) => ({ ...prev, [conversationQueueKey]: removeQueuedMessage(prev[conversationQueueKey] ?? [], id) }));
+            const requestId = generateRequestId();
+            steeringRequestIds.current.add(requestId);
+            setTurns((prev) => [...prev, { role: 'user', text: target.text, steeringRequestId: requestId }]);
+            sendMessage({ type: 'manager.chat.steer', requestId, profile, message: target.text, ...(sessionId ? { sessionId } : {}) });
+          }}
+          onResumeQueue={() => setQueuePausedByConv((prev) => ({ ...prev, [conversationQueueKey]: false }))}
+          onClearAll={() => {
+            setMessageQueueByConv((prev) => ({ ...prev, [conversationQueueKey]: [] }));
+            setQueuePausedByConv((prev) => ({ ...prev, [conversationQueueKey]: false }));
+          }}
+        />
         <div
           className={`chat-composer relative mx-auto mt-2 w-full max-w-3xl shrink-0 rounded-xl border bg-raised focus-within:border-accent/60 ${attachmentDragOver ? 'border-accent ring-1 ring-accent/30' : 'border-subtle'}`}
           onDragOver={(e) => {
@@ -2984,14 +3131,28 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
               {turnBusy && (
-                <button
-                  onClick={handleCancel}
-                  className="btn-secondary !px-2.5 max-sm:!min-h-11 max-sm:!min-w-11"
-                  aria-label="Stop"
-                  title="Stop this turn"
-                >
-                  <Square size={14} aria-hidden="true" />
-                </button>
+                <>
+                  {draft.trim().length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleQueueDraft}
+                      disabled={!isConnected || sendBlocked}
+                      className="btn-secondary !px-2.5 max-sm:!min-h-11 max-sm:!min-w-11 disabled:opacity-40"
+                      aria-label="Queue message"
+                      title="Queue this message to run after the current turn finishes"
+                    >
+                      <ListPlus size={14} aria-hidden="true" />
+                    </button>
+                  )}
+                  <button
+                    onClick={handleCancel}
+                    className="btn-secondary !px-2.5 max-sm:!min-h-11 max-sm:!min-w-11"
+                    aria-label="Stop"
+                    title="Stop this turn"
+                  >
+                    <Square size={14} aria-hidden="true" />
+                  </button>
+                </>
               )}
               <button
                 onClick={handleSend}

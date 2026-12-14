@@ -16,6 +16,17 @@
 
 import type { ManagerChatPermissionMode, SkillBindingSource } from './gah.js';
 
+export type ChatInteractionMode = 'build' | 'plan';
+
+export type ChatTaskStatus = 'pending' | 'inProgress' | 'completed';
+
+export interface ChatTaskItem {
+  step: string;
+  status: ChatTaskStatus;
+  /** Observed elapsed time in milliseconds when a step completes. */
+  durationMs?: number;
+}
+
 export type ChatSessionEvent =
   | ChatTurnStart
   | ChatTurnEnd
@@ -23,6 +34,7 @@ export type ChatSessionEvent =
   | ChatAssistantChunk
   | ChatAssistantMessage
   | ChatToolCallEvent
+  | ChatTaskListEvent
   | ChatPermissionRequest
   | ChatPermissionDecision
   | ChatPermissionModeChange
@@ -116,6 +128,8 @@ export interface ChatUserMessage {
   /** The opening message of a PR, issue or planning chat. A rewind cannot
    * return to it, because the chat would lose its context. */
   seed?: true;
+  /** Interaction mode requested by the user ('build' default, or 'plan' for read-only planning). */
+  interactionMode?: ChatInteractionMode;
 }
 
 /** Raw assistant stream chunk -- token-level replay/typing fidelity. */
@@ -144,6 +158,8 @@ export interface ChatAssistantMessage {
   timestamp: number;
   nodeId?: string;
   nodeName?: string;
+  /** Interaction mode active for this turn ('plan' surfaces the Plan Review Card). */
+  interactionMode?: ChatInteractionMode;
 }
 
 export interface ChatUsage {
@@ -192,6 +208,15 @@ export interface ChatToolCallEvent {
   locations: string[];
   /** Short output summary once finished (content/rawOutput digest). */
   summary: string | null;
+  timestamp: number;
+}
+
+/** Provider-neutral task-list snapshot emitted by TodoWrite / update_plan / ACP plan (#1403). */
+export interface ChatTaskListEvent {
+  type: 'task/list';
+  seq: number;
+  turn: number;
+  tasks: ChatTaskItem[];
   timestamp: number;
 }
 
@@ -396,6 +421,8 @@ export interface ChatTranscriptTurn {
   /** Present on user turns: the files attached to this prompt, so the
    * transcript reload and replay show them again. */
   attachments?: ChatAttachment[];
+  /** Interaction mode for this turn ('plan' vs 'build'). */
+  interactionMode?: ChatInteractionMode;
 }
 
 /** The folded view the chat UI renders from the log. */
@@ -423,6 +450,8 @@ export interface ChatSessionView {
   /** Whether the last rewind can be undone right now (not after the next
    * message). */
   rewind?: { undo: boolean };
+  /** Latest provider-neutral task list reported by the agent (#1403). */
+  tasks?: ChatTaskItem[];
 }
 
 /**

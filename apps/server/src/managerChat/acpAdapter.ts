@@ -20,7 +20,8 @@ import path from 'node:path';
 import { Writable, Readable } from 'node:stream';
 import * as acp from '@agentclientprotocol/sdk';
 import type { Writable as NodeWritable, Readable as NodeReadable } from 'node:stream';
-import type { ChatTranscriptTurn, ChatUsage, ManagerChatPermissionMode } from '@git-agent-harness/contracts';
+import type { ChatTaskItem, ChatTranscriptTurn, ChatUsage, ManagerChatPermissionMode } from '@git-agent-harness/contracts';
+import { mergeTaskListProgress, parseAcpPlanUpdate, parseToolCallTaskList, publicTaskItems, type AgentTaskItem } from '@git-agent-harness/shared';
 import type { PermissionAsk } from './permissionPolicy.js';
 import { agentChildEnv } from './childEnv.js';
 import { terminateProcessTree } from '../gahCli.js';
@@ -95,6 +96,9 @@ class AcpClient implements acp.Client {
     locations: string[];
     summary: string | null;
   }) => void;
+  /** Provider-neutral task-list updates (#1403: TodoWrite, update_plan, ACP plan). */
+  onTaskList?: (tasks: ChatTaskItem[]) => void;
+  taskList: AgentTaskItem[] = [];
   /** Permission decision hook (slice 3): when set, requestPermission asks
    * the human through the chat UI instead of auto-declining; resolves with
    * the chosen optionId or 'cancelled'. */
@@ -171,8 +175,19 @@ class AcpClient implements acp.Client {
         const value = tool.rawOutput ?? tool.content ?? tool.status;
         this.onToolResult?.(tool.name ?? tool.title ?? tool.toolCallId, typeof value === 'string' ? value : JSON.stringify(value));
       }
+      const parsedTasks = parseToolCallTaskList(tool.name ?? tool.title ?? null, tool.rawInput);
+      if (parsedTasks) {
+        this.taskList = mergeTaskListProgress(this.taskList, parsedTasks);
+        this.onTaskList?.(publicTaskItems(this.taskList));
+      }
+    } else if (update.sessionUpdate === 'plan') {
+      const parsedTasks = parseAcpPlanUpdate(update);
+      if (parsedTasks) {
+        this.taskList = mergeTaskListProgress(this.taskList, parsedTasks);
+        this.onTaskList?.(publicTaskItems(this.taskList));
+      }
     }
-    // agent_thought_chunk / plan updates aren't surfaced in manager chat.
+    // agent_thought_chunk updates aren't surfaced in manager chat.
   }
 }
 
@@ -795,6 +810,8 @@ export function createAcpBackend(
         locations: string[];
         summary: string | null;
       }) => void;
+      /** Provider-neutral task-list updates (#1403). */
+      onTaskList?: (tasks: ChatTaskItem[]) => void;
       /** Permission round-trip (slice 3): resolve with the chosen optionId
        * or 'cancelled'. Absent = fail-closed auto-decline (previous
        * behavior, e.g. for adapter-driven turns without a UI attached). */
@@ -883,6 +900,7 @@ export function createAcpBackend(
     // connection's client streams structured tool calls and permission
     // requests to whoever is watching this turn.
     state.client.onToolCall = input.onToolCall;
+    state.client.onTaskList = input.onTaskList;
     state.client.permissionRequest = input.requestPermission;
     const prompt = slashCommand ? input.prompt : resumePrompt(input.prompt, missingHistory);
     // Attachments ride as ACP content blocks; slash commands never carry
@@ -943,6 +961,7 @@ export function createAcpBackend(
       state.client.onReplyChunk = undefined;
       state.client.onToolResult = undefined;
       state.client.onToolCall = undefined;
+      state.client.onTaskList = undefined;
       state.client.permissionRequest = undefined;
     }
     if (result.stopReason !== 'end_turn') {

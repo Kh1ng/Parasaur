@@ -60,7 +60,8 @@ import { previewProxy, detectDevPort, loopbackHttpReady } from './previewProxy.j
 import { runProfileList, runSubscriptionRoutes, runQuotaFailure, type SubscriptionRoute, type QuotaFailure } from '../gahCli.js';
 import { randomUUID } from 'node:crypto';
 import { GAHError } from '@git-agent-harness/shared';
-import type { ChatSessionEvent, ChatTranscriptTurn, ChatUsage, Skill } from '@git-agent-harness/contracts';
+import type { ChatInteractionMode, ChatSessionEvent, ChatTaskItem, ChatTranscriptTurn, ChatUsage, Skill } from '@git-agent-harness/contracts';
+import { framePlanModePrompt, isPlanModeReadOnlyTool } from '@git-agent-harness/shared';
 import type { ProfileSummary } from '@git-agent-harness/contracts';
 import { resolveSkillBindings } from '../skillBank.js';
 import { chatRoute, localChatNodeId, rememberWorkspace, type ChatRoute } from '../chatRouting.js';
@@ -122,6 +123,17 @@ export type ToolCallPublish = (event: {
 }) => void;
 let toolCallPublisher: ToolCallPublish | undefined;
 
+/** Live provider-neutral task-list push (#1403). */
+export type TaskListPublish = (event: {
+  type: 'manager.chat.tasks';
+  requestId: string;
+  profile: string;
+  sessionId?: string;
+  turn: number;
+  tasks: ChatTaskItem[];
+}) => void;
+let taskListPublisher: TaskListPublish | undefined;
+
 /** Live permission-request push (slice 3). */
 export type PermissionPublish = (event: {
   type: 'manager.chat.permission';
@@ -155,6 +167,8 @@ export interface ManagerChatTurnHooks {
   attachmentPrincipal?: ChatAttachmentPrincipal;
   /** A scheduled prompt (scheduledChatRunner.ts): nobody is watching. */
   scheduled?: ScheduledTurn;
+  /** Interaction mode for this turn ('plan' frames read-only planning & guards permissions). */
+  interactionMode?: ChatInteractionMode;
 }
 
 /** Rules for an unattended turn. They hold on every quota-handoff attempt:
@@ -192,11 +206,13 @@ let lifecyclePublisher: ChatLifecyclePublish | undefined;
 
 export function setChatEventPublishers(publishers: {
   toolCall?: ToolCallPublish;
+  tasks?: TaskListPublish;
   permission?: PermissionPublish;
   updated?: UpdatedPublish;
   lifecycle?: ChatLifecyclePublish;
 }): void {
   toolCallPublisher = publishers.toolCall;
+  taskListPublisher = publishers.tasks;
   permissionPublisher = publishers.permission;
   updatedPublisher = publishers.updated;
   lifecyclePublisher = publishers.lifecycle;
@@ -977,6 +993,8 @@ export interface RunTurnContext {
   loadHistoryAttachments?: (ids: string[]) => { attachments: ManagerAttachment[]; omitted: string[] };
   /** The history as told to a backend without an attachment channel. */
   historyWithoutAttachments?: ChatTranscriptTurn[];
+  /** Interaction mode for this turn ('build' or 'plan'). */
+  interactionMode?: ChatInteractionMode;
 }
 
 export async function runTurn(
@@ -997,7 +1015,9 @@ export async function runTurn(
     status: 'pending' | 'completed' | 'failed';
     locations: string[];
     summary: string | null;
-  }) => void
+  }) => void,
+  /** Provider-neutral task-list sink (#1403). */
+  onTaskList?: (tasks: ChatTaskItem[]) => void
 ): Promise<TurnRunResult> {
   const isSlashCommand = message.trim().startsWith('/');
   // #962: flush the session to the gateway before the handoff so the new
@@ -1114,6 +1134,7 @@ export async function runTurn(
           // for every request it relays, so their backends run supervised.
           permissionMode: active.nativeMode = (active.scheduled || context.route?.remote) ? 'supervised' : turnPermissionMode(profile, context.sessionId, active.initiator),
           scheduledSignal: active.scheduledDispatch?.signal,
+          onTaskList,
           ...(context.attachments && context.attachments.length > 0 ? { attachments: context.attachments } : {}),
           ...(context.loadHistoryAttachments ? { loadHistoryAttachments: context.loadHistoryAttachments } : {}),
           // Always a list: a turn without servers must not reuse a session that has them.
@@ -1151,6 +1172,9 @@ export async function runTurn(
             // fields before journaling or pushing to clients.
             const decide = (): string | null => {
               if (active.scheduled || context.route?.remote || !writer) return null;
+              if (context.interactionMode === 'plan' && !isPlanModeReadOnlyTool(allowed.kind, allowed.title)) {
+                return null;
+              }
               try {
                 return autoApprovedOption(turnPermissionMode(profile, context.sessionId, active.initiator), allowed, context.worktree);
               } catch (error) {
@@ -1620,6 +1644,7 @@ export function sendManagerChatMessage(
     const turnNo = existing.reduce((highest, event) => Math.max(highest, event.turn), 0) + 1;
     const now = Date.now();
     const compaction = isCompactionCommand(message);
+    const interactionMode: ChatInteractionMode = hooks.interactionMode === 'plan' ? 'plan' : 'build';
     let resolveCancel!: () => void;
     const active: ActiveTurn = {
       requestId: requestId ?? '',
@@ -1664,7 +1689,8 @@ export function sendManagerChatMessage(
         { type: 'turn/start' as const, seq: ++active.seq, turn: turnNo, timestamp: now },
         {
           type: 'user/message' as const, seq: ++active.seq, turn: turnNo, text: message, source: 'prompt' as const, timestamp: now,
-          ...(turnAttachments.length > 0 ? { attachments: turnAttachments.map(({ data: _data, ...descriptor }) => descriptor) } : {})
+          ...(turnAttachments.length > 0 ? { attachments: turnAttachments.map(({ data: _data, ...descriptor }) => descriptor) } : {}),
+          ...(interactionMode === 'plan' ? { interactionMode } : {})
         }
       ], sessionOpts);
     };
@@ -1714,6 +1740,9 @@ export function sendManagerChatMessage(
           ...(policy.budgetChars ? { budgetChars: policy.budgetChars } : {}),
           ...(policy.tiers && policy.tiers.length > 0 ? { tiers: policy.tiers } : {})
         };
+      }
+      if (interactionMode === 'plan' && !isSlashCommand) {
+        prompt = framePlanModePrompt(prompt);
       }
       if (context) {
         appendEvents(profile, [{
@@ -1817,6 +1846,23 @@ export function sendManagerChatMessage(
         publishLifecycle({ phase: 'tool', tool: tool.title });
         if (tool.summary) detectPreview(tool.summary);
       };
+      const onTaskList = (tasks: ChatTaskItem[]) => {
+        active.chunkWriter?.append({
+          type: 'task/list',
+          seq: ++active.seq,
+          turn: turnNo,
+          tasks,
+          timestamp: Date.now()
+        });
+        taskListPublisher?.({
+          type: 'manager.chat.tasks',
+          requestId: requestId ?? '',
+          profile,
+          ...(sessionId ? { sessionId } : {}),
+          turn: turnNo,
+          tasks
+        });
+      };
       const run = runTurn(
         profile,
         message,
@@ -1855,8 +1901,9 @@ export function sendManagerChatMessage(
           detectPreview(text);
         },
         active,
-        { key, sessionId, backend: sessionContext.backend, backendInstance: sessionContext.backendInstance, cwd: sessionContext.cwd, worktree: sessionContext.worktree, model: sessionContext.model, reasoningEffort: sessionContext.reasoningEffort, route: sessionContext.route, ownerInitiated: hooks.ownerInitiated === true, ...(turnAttachments.length > 0 ? { attachments: turnAttachments } : {}), loadHistoryAttachments, historyWithoutAttachments },
-        onToolCall
+        { key, sessionId, backend: sessionContext.backend, backendInstance: sessionContext.backendInstance, cwd: sessionContext.cwd, worktree: sessionContext.worktree, model: sessionContext.model, reasoningEffort: sessionContext.reasoningEffort, route: sessionContext.route, interactionMode, ownerInitiated: hooks.ownerInitiated === true, ...(turnAttachments.length > 0 ? { attachments: turnAttachments } : {}), loadHistoryAttachments, historyWithoutAttachments },
+        onToolCall,
+        onTaskList
       );
       // A cancel is a barrier for the queue: once we've sent session/cancel
       // to the backend, don't let an unresponsive agent wedge the profile's
@@ -1888,7 +1935,8 @@ export function sendManagerChatMessage(
         model,
         usage,
         timestamp: Date.now(),
-        nodeId: sessionContext.route.nodeId, nodeName: sessionContext.route.nodeName
+        nodeId: sessionContext.route.nodeId, nodeName: sessionContext.route.nodeName,
+        ...(interactionMode === 'plan' ? { interactionMode } : {})
       };
       const done: ChatSessionEvent[] = active.cancelled
         ? [{ type: 'turn/end', seq: ++active.seq, turn: turnNo, reason: { kind: 'cancelled' }, timestamp: Date.now() }]
@@ -1903,6 +1951,7 @@ export function sendManagerChatMessage(
               model,
               usage,
               nodeId: sessionContext.route.nodeId, nodeName: sessionContext.route.nodeName,
+              ...(interactionMode === 'plan' ? { interactionMode } : {}),
               timestamp: assistant.timestamp
             },
             ...(handoff ? [{

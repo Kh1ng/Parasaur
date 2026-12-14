@@ -23,7 +23,7 @@ import {
   type SpawnSpec
 } from './acpAdapter.js';
 import { createHeadlessBackend, vibeBackendSpec, agyBackendSpec, openhandsBackendSpec } from './headlessAdapter.js';
-import { SCHEDULED_CHAT_BACKENDS, type ChatAttachment, type ChatTranscriptTurn, type ChatUsage, type ManagerChatPermissionMode } from '@git-agent-harness/contracts';
+import { SCHEDULED_CHAT_BACKENDS, type ChatAttachment, type ChatTaskItem, type ChatTranscriptTurn, type ChatUsage, type ManagerChatPermissionMode } from '@git-agent-harness/contracts';
 import type { PermissionAsk } from './permissionPolicy.js';
 import { runBackendInstanceRuntime } from '../gahCli.js';
 import { bindOpenCodeModels, instanceAcpSpawn, instanceHeadlessSpec } from './instanceLaunch.js';
@@ -89,6 +89,8 @@ export interface ManagerAdapter extends ManagerBackendInfo {
         locations: string[];
         summary: string | null;
       }) => void;
+      /** Provider-neutral agent task list updates (#1403). */
+      onTaskList?: (tasks: ChatTaskItem[]) => void;
       /** Permission round-trip (slice 3). */
       requestPermission?: (request: PermissionAsk) => Promise<string>;
       /** Managed MCP servers for this project and backend (mcpServers.ts). */

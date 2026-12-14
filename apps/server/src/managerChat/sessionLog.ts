@@ -420,6 +420,7 @@ export function foldEvents(raw: ChatSessionEvent[]): Omit<ChatSessionView, 'prof
   let partialText = '';
   let openTurn: number | null = null;
   let permission: ChatSessionView['permission'] = null;
+  let tasks: ChatSessionView['tasks'];
 
   for (const e of events.slice(completedCompactionBoundary(events))) {
     switch (e.type) {
@@ -452,7 +453,8 @@ export function foldEvents(raw: ChatSessionEvent[]): Omit<ChatSessionView, 'prof
             seq: e.seq,
             rowId: `seq:${e.seq}`,
             ...(e.source === 'prompt' && !e.seed ? { turn: e.turn } : {}),
-            ...(e.attachments && e.attachments.length > 0 ? { attachments: e.attachments } : {})
+            ...(e.attachments && e.attachments.length > 0 ? { attachments: e.attachments } : {}),
+            ...(e.interactionMode ? { interactionMode: e.interactionMode } : {})
           });
         }
         break;
@@ -468,7 +470,8 @@ export function foldEvents(raw: ChatSessionEvent[]): Omit<ChatSessionView, 'prof
           rowId: `seq:${e.seq}`,
           backend: e.backend,
           model: e.model,
-          usage: e.usage, nodeId: e.nodeId, nodeName: e.nodeName
+          usage: e.usage, nodeId: e.nodeId, nodeName: e.nodeName,
+          ...(e.interactionMode ? { interactionMode: e.interactionMode } : {})
         });
         partialText = '';
         break;
@@ -499,6 +502,9 @@ export function foldEvents(raw: ChatSessionEvent[]): Omit<ChatSessionView, 'prof
         }
         break;
       }
+      case 'task/list':
+        tasks = e.tasks;
+        break;
       case 'permission/request':
         turns.push({ role: 'system', text: `[permission requested] ${e.title}`, timestamp: e.timestamp, seq: e.seq, rowId: `seq:${e.seq}` });
         permission = {
@@ -568,7 +574,14 @@ export function foldEvents(raw: ChatSessionEvent[]): Omit<ChatSessionView, 'prof
     streaming = { turn: openTurn, partialText };
   }
 
-  return { cursor, turns, streaming, permission, rewind: { undo: undoableRewind(raw) !== null } };
+  return {
+    cursor,
+    turns,
+    streaming,
+    permission,
+    rewind: { undo: undoableRewind(raw) !== null },
+    ...(tasks && tasks.length > 0 ? { tasks } : {})
+  };
 }
 
 function permissionDecisionText(event: Extract<ChatSessionEvent, { type: 'permission/decision' }>): string {
