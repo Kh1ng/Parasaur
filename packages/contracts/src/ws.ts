@@ -4,7 +4,7 @@
  */
 
 import type { RunningWorker, MergeRequest, AvailabilityScope, Blocker, StatusError, RecentLedgerSummary, DependencyBlocker } from './gah.js';
-import type { ChatSessionSummary, ChatSessionView, ChatTranscriptTurn } from './chat-session.js';
+import type { ChatInteractionMode, ChatSessionSummary, ChatSessionView, ChatTaskItem, ChatTranscriptTurn } from './chat-session.js';
 import type { GitLabDispatchContext } from './gitlab.js';
 
 // Provider types
@@ -320,6 +320,15 @@ export type ServerMessage =
       summary: string | null;
     }
   | {
+      /** Live provider-neutral task list snapshot (#1403). */
+      type: "manager.chat.tasks";
+      requestId: string;
+      profile: string;
+      sessionId?: string;
+      turn: number;
+      tasks: ChatTaskItem[];
+    }
+  | {
       /** A backend permission request awaiting a human decision (slice 3).
        * The turn is blocked until manager.chat.permission.respond arrives,
        * the turn is cancelled, or the timeout cancels fail-closed. */
@@ -368,6 +377,8 @@ export type ServerMessage =
        * the reply is the partial text captured before the stop. Clients
        * clear their in-flight busy state either way. */
       cancelled?: boolean;
+      /** Interaction mode used for this turn ('plan' vs 'build'). */
+      interactionMode?: ChatInteractionMode;
     }
   | {
       /** Live tee of the session log's assistant/chunk events for one turn
@@ -396,6 +407,8 @@ export type ServerMessage =
       permission: ChatSessionView['permission'];
       /** Undo and redo availability for the last rewind; absent from older servers. */
       rewind?: ChatSessionView['rewind'];
+      /** Latest agent task list snapshot, if the agent reported one (#1403). */
+      tasks?: ChatTaskItem[];
     }
   | {
       /** Signals clients to reload one profile after its active turn ends. */
@@ -539,6 +552,8 @@ export type ClientMessage =
        * POST /api/manager-chat/attachments. The server resolves them and
        * fails the send with a clear error if one is missing. */
       attachments?: string[];
+      /** Interaction mode for this turn: 'build' (default) or 'plan' (read-only planning). */
+      interactionMode?: ChatInteractionMode;
     }
   | {
       /** Inject a user follow-up into the active turn on the same backend

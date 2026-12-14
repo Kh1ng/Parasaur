@@ -186,6 +186,8 @@ interface ConversationState {
   cursor: number;
   streaming: NonNullable<ChatSessionView['streaming']> | null;
   permission: NonNullable<ChatSessionView['permission']> | null;
+  tasks?: import('@git-agent-harness/contracts').ChatTaskItem[];
+  interactionMode?: import('@git-agent-harness/contracts').ChatInteractionMode;
   requestId: string | null;
   steers: string[];
   reconnectResumed: boolean;
@@ -967,13 +969,16 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
     conversation.streaming = null;
     conversation.permission = null;
     conversation.cursor += 2;
+    const mode = conversation.interactionMode;
+    conversation.interactionMode = undefined;
     conversation.turns.push({
       role: 'assistant',
       text: reply,
       backend: state.settings.profileOverrides[profile] ?? state.settings.defaultBackend,
       model: state.selectedModels.codex ?? null,
       usage: null,
-      timestamp: FIXED_NOW + conversation.cursor
+      timestamp: FIXED_NOW + conversation.cursor,
+      ...(mode === 'plan' ? { interactionMode: 'plan' as const } : {})
     } satisfies ChatTranscriptTurn);
     if (cancelled) {
       conversation.turns.push({ role: 'system', text: '[cancelled]', timestamp: FIXED_NOW + conversation.cursor + 1 } satisfies ChatTranscriptTurn);
@@ -988,7 +993,8 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
         backend: state.settings.profileOverrides[profile] ?? state.settings.defaultBackend,
         model: state.selectedModels.codex ?? null,
         usage: null,
-        cancelled: cancelled || undefined
+        cancelled: cancelled || undefined,
+        ...(mode === 'plan' ? { interactionMode: 'plan' as const } : {})
       } satisfies ServerMessage);
     }
     sendUpdated(profile, requestId, sessionId);
@@ -997,9 +1003,49 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
   function startNormalTurn(ws: WebSocket, message: Extract<ClientMessage, { type: 'manager.chat.send' }>): void {
     const conversation = getConversation(message.profile, message.sessionId);
     conversation.requestId = message.requestId;
+    conversation.interactionMode = message.interactionMode === 'plan' ? 'plan' : 'build';
     conversation.cursor += 2;
-    conversation.turns.push({ role: 'user', text: message.message, timestamp: FIXED_NOW + conversation.cursor } satisfies ChatTranscriptTurn);
+    conversation.turns.push({
+      role: 'user',
+      text: message.message,
+      timestamp: FIXED_NOW + conversation.cursor,
+      ...(conversation.interactionMode === 'plan' ? { interactionMode: 'plan' as const } : {})
+    } satisfies ChatTranscriptTurn);
     conversation.streaming = { turn: 1, partialText: '', backend: 'codex', model: 'gpt-5.3-codex' };
+    if (conversation.interactionMode === 'plan') {
+      const initialTasks = [
+        { step: 'Inspect repository layout', status: 'inProgress' as const },
+        { step: 'Draft implementation steps', status: 'pending' as const },
+        { step: 'Outline verification commands', status: 'pending' as const }
+      ];
+      conversation.tasks = initialTasks;
+      schedule(() => {
+        broadcast({
+          type: 'manager.chat.tasks',
+          requestId: message.requestId,
+          profile: message.profile,
+          ...(message.sessionId ? { sessionId: message.sessionId } : {}),
+          turn: 1,
+          tasks: initialTasks
+        } satisfies ServerMessage);
+      }, 60);
+      schedule(() => {
+        const doneTasks = [
+          { step: 'Inspect repository layout', status: 'completed' as const, durationMs: 120 },
+          { step: 'Draft implementation steps', status: 'completed' as const, durationMs: 90 },
+          { step: 'Outline verification commands', status: 'completed' as const, durationMs: 60 }
+        ];
+        conversation.tasks = doneTasks;
+        broadcast({
+          type: 'manager.chat.tasks',
+          requestId: message.requestId,
+          profile: message.profile,
+          ...(message.sessionId ? { sessionId: message.sessionId } : {}),
+          turn: 1,
+          tasks: doneTasks
+        } satisfies ServerMessage);
+      }, 260);
+    }
 
     schedule(() => {
       conversation.streaming!.partialText += 'Mock turn ';
@@ -1154,7 +1200,8 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
           }),
           cursor: conversation.cursor,
           streaming: conversation.streaming,
-          permission: conversation.permission
+          permission: conversation.permission,
+          ...(conversation.tasks ? { tasks: conversation.tasks } : {})
         } satisfies ServerMessage);
         if (state.connectionCount > 1) resumeReconnectTurn(message.profile, message.sessionId);
         return;

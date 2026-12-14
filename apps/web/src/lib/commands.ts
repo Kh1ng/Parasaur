@@ -30,7 +30,7 @@ export interface CommandWhen {
 
 /** Commands the app shell forwards into the mounted chat page (it owns the
  * composer, the running turn, and the session list). */
-export type ChatCommandKind = 'focusComposer' | 'stopTurn' | 'newChat' | 'nextChat' | 'prevChat';
+export type ChatCommandKind = 'focusComposer' | 'stopTurn' | 'newChat' | 'nextChat' | 'prevChat' | 'togglePlanMode';
 
 export interface CommandActions {
   togglePalette: () => void;
@@ -78,6 +78,7 @@ export const COMMAND_DEFS: CommandDef[] = [
   { id: 'chat.toggleDock', label: 'Toggle docked chat panel', hint: 'sidebar panel dock', defaultKey: 'mod+alt+x', when: (ctx) => !ctx.embedActive, run: (actions) => actions.toggleChat() },
   { id: 'chat.next', label: 'Next chat', hint: 'cycle conversation session', defaultKey: 'mod+shift+ArrowDown', when: (ctx) => !ctx.embedActive, run: (actions) => { actions.ensureChat(); actions.issueChatCommand('nextChat'); } },
   { id: 'chat.prev', label: 'Previous chat', hint: 'cycle conversation session', defaultKey: 'mod+shift+ArrowUp', when: (ctx) => !ctx.embedActive, run: (actions) => { actions.ensureChat(); actions.issueChatCommand('prevChat'); } },
+  { id: 'chat.togglePlanMode', label: 'Toggle Plan mode', hint: 'plan build read-only review mode', defaultKey: 'mod+alt+p', when: (ctx) => !ctx.embedActive, run: (actions) => { actions.ensureChat(); actions.issueChatCommand('togglePlanMode'); } },
   ...pageDefs
 ];
 

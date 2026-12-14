@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { Archive, History, RotateCcw, Save, X } from 'lucide-react';
-import type { ChatSessionSummary, SkillBindingSummary } from '@git-agent-harness/contracts';
+import type { ChatSessionSummary, ChatTaskItem, SkillBindingSummary } from '@git-agent-harness/contracts';
 import { formatChatName } from '../lib/format.js';
 import { ProviderPicker, type ProviderPickerProps } from './ProviderPicker.js';
+import { AgentTaskStrip } from './AgentTaskStrip.js';
 import { StatusBadge } from './ui/StatusBadge.js';
 import type { SessionUsageSummary } from '../lib/chatUsage.js';
 
@@ -13,6 +14,7 @@ type Props = {
   skillBinding: SkillBindingSummary | null;
   skillBusy: boolean;
   usage: SessionUsageSummary;
+  tasks?: readonly ChatTaskItem[];
   workId: string | null;
   onRename: (title: string) => Promise<void>;
   onArchive: () => Promise<void>;
@@ -32,7 +34,7 @@ function tokenCount(value: number | null): string {
 }
 
 export function ChatSessionDetailDrawer({
-  session, turnBusy, providerPicker, skillBinding, skillBusy, usage, workId,
+  session, turnBusy, providerPicker, skillBinding, skillBusy, usage, tasks, workId,
   onRename, onArchive, onRestore, onToggleSkill, onInheritSkills, onOpenWork, onClose
 }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -117,6 +119,13 @@ export function ChatSessionDetailDrawer({
             {usage.tokenIncomplete && <p className="mt-2 text-xs text-warning">Some replies have no reported token total. Session totals are incomplete.</p>}
             {usage.costIncomplete && <p className="mt-2 text-xs text-muted">Some reply costs are unavailable.</p>}
           </section>
+
+          {tasks && tasks.length > 0 && (
+            <section aria-labelledby="session-tasks-heading">
+              <h3 id="session-tasks-heading" className="mb-3 text-sm font-semibold text-primary">Agent tasks</h3>
+              <AgentTaskStrip tasks={tasks} defaultExpanded />
+            </section>
+          )}
 
           <section aria-labelledby="session-skills-heading">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
