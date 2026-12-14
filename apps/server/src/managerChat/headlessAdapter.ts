@@ -26,10 +26,10 @@
  */
 
 import { spawn, execFile as execFileCallback, execFileSync } from 'node:child_process';
-import { readFileSync, realpathSync } from 'node:fs';
+import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type { ChatTranscriptTurn, ChatUsage } from '@git-agent-harness/contracts';
+import type { ChatTranscriptTurn, ChatUsage, ManagerChatPermissionMode } from '@git-agent-harness/contracts';
 import { runConfigShowProfile, runVibeModelSummary, runVibeSetModel } from '../gahCli.js';
 import { boundedUpstreamFetch } from '../cliRouter.js';
 import type { ManagerConversation, ManagerAdapter, ManagerCommandInfo, ManagerModelInfo, ManagerReasoningEffortInfo } from './registry.js';
@@ -79,7 +79,7 @@ export interface HeadlessBackendSpec {
    * session's pinned model/reasoning-effort (#1032 reopened), which are
    * bounded ids, not conversation content. A spec that has no native flag
    * for one or both (e.g. vibe) may ignore the argument entirely. */
-  turnArgs: (opts?: { model?: string | null; reasoningEffort?: string | null }) => string[];
+  turnArgs: (opts?: { model?: string | null; reasoningEffort?: string | null; permissionMode?: ManagerChatPermissionMode }) => string[];
   /** Encode this turn's full prompt (history already replayed in) for the
    * backend's stdin channel. Only a backend that takes managed MCP servers
    * (Vibe) reads `mcpServers`; resolution already skipped the rest. */
@@ -272,7 +272,8 @@ export function createHeadlessBackend(spec: HeadlessBackendSpec, options: {
           const pinnedModel = input.model === undefined ? state.currentModelId : input.model;
           const args = spec.turnArgs({
             model: pinnedModel,
-            reasoningEffort: input.reasoningEffort === undefined ? state.currentReasoningEffortId : input.reasoningEffort
+            reasoningEffort: input.reasoningEffort === undefined ? state.currentReasoningEffortId : input.reasoningEffort,
+            permissionMode: input.permissionMode ?? 'supervised'
           });
           const workspaceEnv = await options.environment?.(conversation, signal);
           signal.throwIfAborted();
@@ -505,7 +506,7 @@ const VIBE_STDIN_BRIDGE = [
   'import os, sys',
   'servers, _, prompt = sys.stdin.buffer.read().decode("utf-8", "replace").partition("\\n")',
   'if servers != "[]": os.environ["VIBE_MCP_SERVERS"] = servers',
-  'sys.argv = ["vibe", "-p", prompt, "--output", "text"]',
+  'sys.argv = ["vibe", "-p", prompt, "--output", "text", "--agent", sys.argv[1]]',
   'try:',
   '    from vibe.cli.launcher import main',
   'except ModuleNotFoundError as exc:',
@@ -565,7 +566,9 @@ export function vibeBackendSpec(overrides: {
     displayName: 'Vibe',
     // A pinned model never reaches argv; it reaches vibe through its own
     // config via applyModel instead.
-    turnArgs: () => [resolveInterpreter(), '-c', VIBE_STDIN_BRIDGE],
+    // A headless Vibe cannot ask, so its built-in 'ask' agent denies every
+    // tool that needs approval; only full access auto-approves.
+    turnArgs: (opts = {}) => [resolveInterpreter(), '-c', VIBE_STDIN_BRIDGE, opts.permissionMode === 'full-access' ? 'auto-approve' : 'ask'],
     // The scope is the config home itself, matching what a spawned Vibe
     // child resolves: an instance's isolated `state_root/.vibe`, else the
     // ambient `VIBE_HOME`/`HOME/.vibe`. Keying by the config path (not the
@@ -891,17 +894,29 @@ function planHeadlessTool(displayName: string, name: string, args: Record<string
     kind: 'read',
     locations: [resolved],
     run: async () => {
+      // The human answered after the check above, so a symlink may have
+      // moved since. Check the physical path again, open it without
+      // following a final symlink, and confirm the opened file is still that
+      // path. ponytail: a directory swapped back and forth between these
+      // calls is not covered; reading through a directory fd would be.
+      const outside = new Error(`${displayName} requested to read "${requested}", which resolves outside this conversation's working directory (${cwd}).`);
       let content: Buffer;
+      let fd: number | undefined;
       try {
-        const realTarget = realpathSync(resolved);
-        if (!isInsideWorkingDirectory(realTarget, realCwd)) {
-          throw new Error(`${displayName} requested to read "${requested}", which resolves outside this conversation's working directory (${cwd}).`);
-        }
-        content = readFileSync(realTarget);
+        const real = realpathSync(resolved);
+        if (!isInsideWorkingDirectory(real, realCwd)) throw outside;
+        fd = openSync(real, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+        const opened = fstatSync(fd);
+        const current = statSync(real);
+        if (opened.dev !== current.dev || opened.ino !== current.ino || !isInsideWorkingDirectory(real, realCwd)) throw outside;
+        content = Buffer.alloc(Math.min(opened.size, MAX_TOOL_OUTPUT_BYTES + 1));
+        content = content.subarray(0, readSync(fd, content, 0, content.length, 0));
       } catch (error) {
-        if (error instanceof Error && error.message.includes('resolves outside')) throw error;
+        if (error === outside || (error instanceof Error && error.message.includes('resolves outside'))) throw error;
         const detail = error instanceof Error ? error.message : String(error);
         throw new Error(`${displayName} requested to read "${resolved}" but the read failed: ${detail}`);
+      } finally {
+        if (fd !== undefined) closeSync(fd);
       }
       return content.length > MAX_TOOL_OUTPUT_BYTES
         ? `${content.subarray(0, MAX_TOOL_OUTPUT_BYTES).toString('utf8')}\n[GAH truncated the read at ${MAX_TOOL_OUTPUT_BYTES} bytes]`
@@ -933,9 +948,9 @@ interface AgyStreamResult {
  *
  * Headless has no permission round-trip (stdin is the prompt channel, not
  * a TTY), so without --dangerously-skip-permissions agy auto-denies every
- * tool call and the turn silently degrades to a no-tool reply. --sandbox
- * is kept alongside it so the auto-approved tools still run confined to
- * the session cwd.
+ * tool call. Only full access passes it; every other chat mode falls back
+ * to that stricter no-tool behaviour. --sandbox stays on either way so
+ * approved tools run confined to the session cwd.
  *
  * #1032 reopened: a session pinned to a model/effort was displayed as such
  * but silently launched agy with its own default (model="", whichever pool
@@ -959,7 +974,7 @@ export function agyBackendSpec(runtime?: { executable: string; state_root: strin
         'stream-json',
         '--output-format',
         'stream-json',
-        '--dangerously-skip-permissions',
+        ...(opts.permissionMode === 'full-access' ? ['--dangerously-skip-permissions'] : []),
         '--sandbox'
       ];
       if (opts.model) args.push('--model', opts.model);

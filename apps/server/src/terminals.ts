@@ -122,6 +122,12 @@ export function invalidTerminalMessage(message: Record<string, unknown>): string
     case 'terminal.open':
       if (typeof message.profile !== 'string' || !ID.test(message.profile)) return 'profile is required';
       if (typeof message.sessionId !== 'string' || !ID.test(message.sessionId)) return 'sessionId is required';
+      if (message.tabId !== undefined && (typeof message.tabId !== 'string' || !/^[A-Za-z0-9_.:-]{1,64}$/.test(message.tabId))) {
+        return 'tabId must be 1-64 safe characters.';
+      }
+      if (message.initialCommand !== undefined && (typeof message.initialCommand !== 'string' || Buffer.byteLength(message.initialCommand, 'utf8') > 1024)) {
+        return 'initialCommand must be text up to 1024 bytes.';
+      }
       return size(message.cols) && size(message.rows) ? null : 'Terminal size must be 1-1000 columns and rows.';
     case 'terminal.input':
       if (!terminalId(message)) return 'terminalId is required';
@@ -161,9 +167,10 @@ export class TerminalManager {
   clientCount(terminalId: string): number { return this.byId.get(terminalId)?.clients.size ?? 0; }
 
   /** Attach to the workspace's shell, starting one in `cwd` if none runs. */
-  open(key: string, cwd: string, cols: number, rows: number, client: TerminalClient): { terminalId: string; scrollback: string } {
+  open(key: string, cwd: string, cols: number, rows: number, client: TerminalClient, initialCommand?: string): { terminalId: string; scrollback: string } {
     if (this.stopped) throw new GAHError('The server is shutting down.', 'TERMINAL_SHUTTING_DOWN');
     let terminal = this.byKey.get(key);
+    let spawnedFresh = false;
     if (!terminal) {
       if (this.byId.size >= TERMINAL_LIMIT) throw new GAHError('Too many terminals are open on this node. Close one first.', 'TERMINAL_LIMIT');
       const module = this.options.pty ?? loadPty();
@@ -181,6 +188,7 @@ export class TerminalManager {
         closing: false, timers: {}, exited: new Promise((resolve) => { resolveExit = resolve; })
       };
       terminal = created;
+      spawnedFresh = true;
       this.byId.set(created.id, created);
       this.byKey.set(key, created);
       process_.onData((data) => this.output(created, data));
@@ -196,7 +204,20 @@ export class TerminalManager {
     }
     clearTimeout(terminal.timers.idle);
     terminal.clients.add(client);
+    if (spawnedFresh && initialCommand && initialCommand.trim().length > 0) {
+      terminal.pty.write(`${initialCommand.trim()}\r`);
+    }
     return { terminalId: terminal.id, scrollback: terminal.chunks.join('').slice(-SCROLLBACK_LIMIT) };
+  }
+
+  /** Number of open (non-closing) terminals across all tabs for one chat session. */
+  countForSession(profile: string, sessionId: string): number {
+    const baseKey = terminalKey(profile, sessionId);
+    let count = 0;
+    for (const terminal of this.byId.values()) {
+      if (!terminal.closing && matchesSessionKey(terminal.key, baseKey)) count += 1;
+    }
+    return count;
   }
 
   /** The PTY is never paused (a paused node-pty stream drops what the shell
@@ -256,10 +277,10 @@ export class TerminalManager {
     terminal.timers.idle.unref?.();
   }
 
-  /** Archive waits for every shell in the workspace, including shells already
-   * closing. Reject if any outlives SIGKILL so the worktree stays in place. */
+  /** Archive waits for every shell (all tabs) in the workspace, including shells
+   * already closing. Reject if any outlives SIGKILL so the worktree stays in place. */
   async closeKey(key: string): Promise<void> {
-    const matching = [...this.byId.values()].filter((terminal) => terminal.key === key);
+    const matching = [...this.byId.values()].filter((terminal) => matchesSessionKey(terminal.key, key));
     for (const terminal of matching) this.kill(terminal);
     const exited = await Promise.all(matching.map((terminal) => this.exitedWithin(terminal)));
     if (exited.includes(false)) throw new GAHError('The session terminal did not exit; archive stopped.', 'TERMINAL_STILL_RUNNING');
@@ -304,9 +325,17 @@ export class TerminalManager {
   }
 }
 
-/** Workspace key: one shell per chat session. */
-export function terminalKey(profile: string, sessionId: string): string {
-  return JSON.stringify([profile, sessionId]);
+function matchesSessionKey(terminalKeyValue: string, baseKey: string): boolean {
+  if (terminalKeyValue === baseKey) return true;
+  // Multi-tab keys encode `[profile, sessionId, tabId]` where baseKey is `[profile, sessionId]`.
+  return baseKey.endsWith(']') && terminalKeyValue.startsWith(`${baseKey.slice(0, -1)},`);
+}
+
+/** Workspace key: default tab stays `[profile, sessionId]`; extra tabs append `tabId`. */
+export function terminalKey(profile: string, sessionId: string, tabId?: string): string {
+  return tabId && tabId !== 'main'
+    ? JSON.stringify([profile, sessionId, tabId])
+    : JSON.stringify([profile, sessionId]);
 }
 
 export const terminals = new TerminalManager();

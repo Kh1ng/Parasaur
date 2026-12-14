@@ -9,6 +9,7 @@ import { ChatAttachButton } from '../components/ChatAttachButton';
 import { pastedFiles } from '../lib/chatAttachments.js';
 import { useUiStore } from '../store/uiStore.js';
 import { ChatNodePicker } from '../components/ChatNodePicker.js';
+import { usePermissionModePicker } from '../components/PermissionModePicker.js';
 import { useChatNodes } from '../hooks/useChatNodes.js';
 import { NewChatPanel, type ChatProfile } from '../components/NewChatPanel.js';
 import { toChatProfile } from '../hooks/useChatProfiles.js';
@@ -967,6 +968,10 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
     return () => { cancelled = true; clearTimeout(timer); controller.abort(); };
   }, [profile, skillBackend, chosenNode, nodeReady, accountLabelScope, activeSession?.backendInstance, reconnectSeq]);
   const remoteSession = !!activeSession && (!!currentProfileInfo?.remote || (!!activeSession.nodeId && activeSession.nodeId !== centralNodeId));
+  const permissionMode = usePermissionModePicker({
+    profile, session: activeSession ?? undefined, remote: remoteSession, disabled: !isConnected,
+    onChanged: updated => setSessions(current => current.map(item => item.id === updated.id ? updated : item))
+  });
   const showTerminal = terminalOpen && activeSession?.archivedAt === null && !remoteSession;
   const showPreview = previewOpen && !!activeSession && !remoteSession;
   const workspaceColumns = showTerminal && showPreview
@@ -983,6 +988,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   const [gitPrs, setGitPrs] = useState<ChatPrSummary[]>([]);
   const [gitLoading, setGitLoading] = useState(false);
   const [gitError, setGitError] = useState<string | null>(null);
+  const [setupHookBanner, setSetupHookBanner] = useState<{ commands: string[]; running: boolean; output: string | null; status: string | null } | null>(null);
   const [prChecks, setPrChecks] = useState<ChatPrChecksSummary | null>(null);
   const [prChecksLoading, setPrChecksLoading] = useState(false);
   const [forkBusy, setForkBusy] = useState(false);
@@ -1061,6 +1067,58 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
   }, [profile, sessionId, chosenNode]);
   useWsReconnectRefresh(() => { void loadGitData(); });
 
+  useEffect(() => {
+    if (!sessionId || remoteSession) {
+      setSetupHookBanner(null);
+      return;
+    }
+    let cancelled = false;
+    gahApi.getWorkspaceConfig(profile)
+      .then((cfg) => {
+        if (cancelled) return;
+        if (cfg.setup.length > 0 && cfg.policy === 'ask') {
+          setSetupHookBanner({ commands: cfg.setup, running: false, output: null, status: null });
+        } else {
+          setSetupHookBanner(null);
+        }
+      })
+      .catch(() => { if (!cancelled) setSetupHookBanner(null); });
+    return () => { cancelled = true; };
+  }, [profile, sessionId, remoteSession]);
+
+  const runSessionSetupHook = async () => {
+    if (!activeSession || !setupHookBanner || setupHookBanner.running) return;
+    setSetupHookBanner((prev) => prev ? { ...prev, running: true, output: null, status: null } : prev);
+    try {
+      const result = await gahApi.runWorkspaceHook(profile, activeSession.id, 'setup');
+      setSetupHookBanner((prev) => prev ? { ...prev, running: false, status: result.status, output: result.output } : prev);
+    } catch (cause) {
+      setSetupHookBanner((prev) => prev ? { ...prev, running: false, status: 'failed', output: cause instanceof Error ? cause.message : String(cause) } : prev);
+    }
+  };
+
+  const handleSendPendingDiffComments = () => {
+    if (activeComments.length === 0 || !isConnected || sendBlocked || turnBusy || !chatQuotedContext) return;
+    const { block, included } = formatDiffComments(activeComments);
+    if (!block || included === 0) return;
+    const prompt = `Please address the ${included} inline diff review ${included === 1 ? 'comment' : 'comments'} attached below.`;
+    const requestId = generateRequestId();
+    setTurns((prev) => [...prev, { role: 'user', text: `${prompt}\n\n${block}` }]);
+    setPendingRequest({ id: requestId, profile, nodeId: chosenNode, nodeName: selectedNode?.displayName });
+    const sent = sendMessage({
+      type: 'manager.chat.send',
+      requestId,
+      profile,
+      nodeId: chosenNode,
+      message: prompt,
+      quotedContext: block,
+      ...(sessionId ? { sessionId } : {})
+    });
+    const { remaining, notice } = afterSend(activeComments, included, sent, undefined);
+    setPendingComments(remaining.length ? { key: checkoutKey, items: remaining } : null);
+    if (notice) setTurns((prev) => [...prev, { role: 'system', text: notice }]);
+  };
+
   const loadPrChecks = () => {
     if (!sessionId || remoteSession) {
       setPrChecks(null);
@@ -1126,7 +1184,6 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
       ...(sessionId ? { sessionId } : {})
     });
   };
-
   const refreshSessions = (forProfile: string) => {
     gahApi
       .getChatSessions(forProfile)
@@ -2448,7 +2505,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
         />
       )}
 
-      <div className={`relative grid min-h-0 min-w-0 flex-1 gap-4 narrow:overflow-y-auto ${workspaceColumns}`}>
+      <div className={`relative grid min-h-0 min-w-0 flex-1 grid-rows-[minmax(0,1fr)] gap-4 narrow:overflow-y-auto ${workspaceColumns}`}>
         {/* Below xl the rail floats over the conversation so opening it never reflows the chat. */}
         <div id="chat-navigation" className={`narrow:[&_button]:!min-h-11 narrow:[&_summary]:min-h-11 min-h-0 ${navigationOpen ? 'narrow:absolute narrow:inset-x-0 narrow:top-0 narrow:z-20 narrow:max-h-full narrow:flex narrow:flex-col narrow:shadow-2xl' : 'narrow:hidden'}`}>
           {navigationOpen && (
@@ -2532,6 +2589,29 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
         )}
         <div ref={chatScrollRef} className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto h-full max-w-3xl space-y-4 px-1 pb-2">
+          {!newChatOpen && activeSession && activeSession.archivedAt === null && setupHookBanner && (
+            <div role="region" aria-label="Workspace setup hook" data-testid="workspace-setup-hook-banner" className="rounded-lg border border-subtle bg-raised px-3 py-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-secondary">
+                  Workspace setup hook ({setupHookBanner.commands.length} {setupHookBanner.commands.length === 1 ? 'command' : 'commands'}):{' '}
+                  <span className="font-mono text-primary">{setupHookBanner.commands[0]}</span>
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button type="button" disabled={setupHookBanner.running} onClick={() => void runSessionSetupHook()} className="btn-primary !px-2 !py-1 text-[11px]">
+                    {setupHookBanner.running ? 'Running…' : 'Approve & run'}
+                  </button>
+                  <button type="button" onClick={() => setSetupHookBanner(null)} className="btn-secondary !px-2 !py-1 text-[11px]">
+                    Skip
+                  </button>
+                </div>
+              </div>
+              {setupHookBanner.status && (
+                <pre className="mt-2 max-h-32 overflow-auto rounded bg-page p-2 font-mono text-[11px] text-secondary whitespace-pre-wrap">
+                  [{setupHookBanner.status}] {setupHookBanner.output}
+                </pre>
+              )}
+            </div>
+          )}
           {newChatOpen && (
             <NewChatPanel
               currentProfile={profile}
@@ -2708,6 +2788,17 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
                 </button>
               </span>
             ))}
+            {chatQuotedContext && !turnBusy && isConnected && (
+              <button
+                type="button"
+                onClick={handleSendPendingDiffComments}
+                disabled={sendBlocked}
+                data-testid="send-diff-comments-btn"
+                className="btn-primary !px-2 !py-0.5 text-[11px]"
+              >
+                Send {activeComments.length} {activeComments.length === 1 ? 'comment' : 'comments'} to agent
+              </button>
+            )}
           </div>
         )}
         {rewindTurn !== null && activeSession && (
@@ -2871,6 +2962,8 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
             {composerPicker && <ProviderPicker {...composerPicker} />}
             <ChatNodePicker compact {...nodeSnapshot} value={chosenNode} disabled={turnBusy || !isConnected || backendChanging || modelChanging || reasoningEffortChanging || sessionSelectionChanging}
               onChange={nodeId => setNodeChoice({ profile, sessionId, nodeId })} />
+            {/* Changeable mid-turn: the next tool request uses the new mode. */}
+            {permissionMode.control}
             {skillBackend && (
               <SkillPicker
                 binding={skillBinding}
@@ -2911,6 +3004,7 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
               </button>
             </div>
           </div>
+          {permissionMode.note}
         </div>
       </div>
 

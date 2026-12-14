@@ -40,3 +40,4 @@ pub mod route;
 
 pub mod memory;
 pub mod native_handoff;
+pub mod workspace;

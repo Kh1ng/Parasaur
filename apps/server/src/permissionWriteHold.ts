@@ -4,8 +4,9 @@ import assert from 'node:assert/strict';
 import { WriteStream } from 'node:fs';
 import type { TestContext } from 'node:test';
 
-/** Hold the actual journal write, including batches, while websocket IO runs. */
-export function delayPermissionWrite(t: TestContext, failure?: Error): Promise<void> {
+/** Hold the actual journal write, including batches, while websocket IO runs.
+ * `event` picks which journal event to hold (default: the request). */
+export function delayPermissionWrite(t: TestContext, failure?: Error, event = 'permission/request'): Promise<void> {
   let writing!: () => void;
   const started = new Promise<void>((resolve) => { writing = resolve; });
   let held = false;
@@ -15,13 +16,13 @@ export function delayPermissionWrite(t: TestContext, failure?: Error): Promise<v
   assert.ok(writev);
   t.after(() => { WriteStream.prototype._writev = writev; });
   t.mock.method(WriteStream.prototype, '_write', function(this: WriteStream, chunk: Buffer, encoding: BufferEncoding, callback: (error?: Error | null) => void) {
-    if (!chunk.toString().includes('"type":"permission/request"')) return write.call(this, chunk, encoding, callback);
+    if (!chunk.toString().includes(`"type":"${event}"`)) return write.call(this, chunk, encoding, callback);
     held = true;
     writing();
     setTimeout(() => failure ? callback(failure) : write.call(this, chunk, encoding, callback), 250);
   });
   WriteStream.prototype._writev = function(chunks, callback) {
-    if (!chunks.some(({ chunk }) => chunk.toString().includes('"type":"permission/request"'))) return writev.call(this, chunks, callback);
+    if (!chunks.some(({ chunk }) => chunk.toString().includes(`"type":"${event}"`))) return writev.call(this, chunks, callback);
     held = true;
     writing();
     setTimeout(() => failure ? callback(failure) : writev.call(this, chunks, callback), 250);

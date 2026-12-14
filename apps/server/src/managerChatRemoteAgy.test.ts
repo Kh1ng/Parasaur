@@ -120,7 +120,7 @@ console.log(JSON.stringify({event:'result', result:{status:'SUCCESS', response:'
   await sendManagerChatMessage(chatProfile, '/status', undefined, undefined, undefined, nodeId);
   assert.equal(modelOverrideForProfile(chatProfile, 'agy'), 'gemini-3.8-flash-high');
   assert.equal(reasoningEffortOverrideForProfile(chatProfile, 'agy'), 'low');
-  assert.deepEqual(JSON.parse(readFileSync(argv, 'utf8')), ['--input-format', 'stream-json', '--output-format', 'stream-json', '--dangerously-skip-permissions', '--sandbox', '--model', 'gemini-3.8-flash-high', '--effort', 'low']);
+  assert.deepEqual(JSON.parse(readFileSync(argv, 'utf8')), ['--input-format', 'stream-json', '--output-format', 'stream-json', '--sandbox', '--model', 'gemini-3.8-flash-high', '--effort', 'low']);
   failInitialProbe = false;
   now = 60_000;
   await sendManagerChatMessage(chatProfile, '/status', undefined, undefined, undefined, nodeId);

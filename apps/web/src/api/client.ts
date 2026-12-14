@@ -46,6 +46,7 @@ import type {
   DoctorSnapshot,
   ConfigSetData,
   ManagerChatSettingsSummary,
+  ManagerChatPermissionMode,
   ManagerCommandInfo,
   ManagerModelsSummary,
   ManagerChatSettingsUpdate,
@@ -401,6 +402,10 @@ export interface GahDataSource {
   getGitBranches(profile: string): Promise<{ branches: string[]; current: string }>;
   getGitLog(profile: string, limit?: number): Promise<{ commits: { hash: string; short: string; subject: string; author: string; ago: string }[] }>;
   getGitWorktrees(profile: string): Promise<{ worktrees: GitWorktreeSummary[] }>;
+  getWorkspaceConfig(profile: string): Promise<import('@git-agent-harness/contracts').WorkspaceConfigSummary>;
+  setWorkspaceHookPolicy(profile: string, policy: import('@git-agent-harness/contracts').WorkspaceHookPolicy): Promise<{ profile: string; policy: import('@git-agent-harness/contracts').WorkspaceHookPolicy }>;
+  runWorkspaceHook(profile: string, sessionId: string, kind: 'setup' | 'archive'): Promise<import('@git-agent-harness/contracts').WorkspaceHookRunResult>;
+  getWorkspacesOverview(profile: string): Promise<import('@git-agent-harness/contracts').WorkspaceOverviewResponse>;
   getGitPrs(profile: string): Promise<{ prs: ChatPrSummary[]; warning?: string }>;
   createGitPr(profile: string, data: { title: string; body?: string; base?: string; draft?: boolean }): Promise<{ url: string }>;
   createGitCommit(profile: string, message: string, sessionId?: string, files?: string[], nodeId?: string): Promise<{ hash: string }>;
@@ -425,7 +430,7 @@ export interface GahDataSource {
   getFactoryRunOutput(runId: string, after: number, full?: boolean, log?: string | null): Promise<import('@git-agent-harness/contracts').FactoryRunOutput>;
   createChatSession(profile: string, backend?: string, model?: string | null, title?: string, nodeId?: string, backendInstance?: string | null, options?: { baseBranch?: string; compareGroupId?: string }): Promise<ChatSessionSummary>;
   forkChatSession(profile: string, sourceSessionId: string, options?: { title?: string; upToTurn?: number; backend?: string; model?: string | null }): Promise<ChatSessionSummary>;
-  updateChatSession(profile: string, sessionId: string, patch: { backend?: string; backendInstance?: string | null; model?: string | null; reasoningEffort?: string | null; title?: string; pinned?: boolean }): Promise<ChatSessionSummary>;
+  updateChatSession(profile: string, sessionId: string, patch: { backend?: string; backendInstance?: string | null; model?: string | null; reasoningEffort?: string | null; title?: string; pinned?: boolean; permissionMode?: ManagerChatPermissionMode | null }): Promise<ChatSessionSummary & { permissionNotice?: string }>;
   archiveChatSession(profile: string, sessionId: string): Promise<ChatSessionSummary>;
   restoreChatSession(profile: string, sessionId: string): Promise<ChatSessionSummary>;
   /** Rewinds the conversation (never the files) to the start of user turn `turn`. */
@@ -873,6 +878,18 @@ export const gahApi: GahDataSource = {
   getGitWorktrees(profile) {
     return getJson('/api/git/worktrees', { profile });
   },
+  getWorkspaceConfig(profile) {
+    return getJson('/api/workspaces/config', { profile });
+  },
+  setWorkspaceHookPolicy(profile, policy) {
+    return postJson('/api/workspaces/hook-policy', { profile, policy });
+  },
+  runWorkspaceHook(profile, sessionId, kind) {
+    return postJson('/api/workspaces/hooks/run', { profile, sessionId, kind });
+  },
+  getWorkspacesOverview(profile) {
+    return getJson('/api/workspaces/overview', { profile });
+  },
   getGitPrs(profile) {
     return getJson('/api/git/prs', { profile });
   },
@@ -957,7 +974,7 @@ export const gahApi: GahDataSource = {
     });
   },
   updateChatSession(profile, sessionId, patch) {
-    return postJson<ChatSessionSummary, { profile: string; sessionId: string } & { backend?: string; backendInstance?: string | null; model?: string | null; reasoningEffort?: string | null; title?: string; pinned?: boolean }>('/api/manager-chat/sessions/update', { profile, sessionId, ...patch });
+    return postJson<ChatSessionSummary & { permissionNotice?: string }, { profile: string; sessionId: string } & { backend?: string; backendInstance?: string | null; model?: string | null; reasoningEffort?: string | null; title?: string; pinned?: boolean; permissionMode?: ManagerChatPermissionMode | null }>('/api/manager-chat/sessions/update', { profile, sessionId, ...patch });
   },
   archiveChatSession(profile, sessionId) {
     return postJson<ChatSessionSummary, { profile: string; sessionId: string }>('/api/manager-chat/sessions/archive', { profile, sessionId });
