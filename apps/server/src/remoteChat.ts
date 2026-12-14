@@ -26,42 +26,62 @@ export function workerChatConnection(registry: RegistryService, nodeId: string, 
     assertRegistration();
     if (!response.ok) {
       await response.body?.cancel();
+      if (body.action === 'prepare-scheduled-turn' && response.status === 400) {
+        throw new Error('Worker rejected scheduled chat. Check its version and task settings.');
+      }
       throw new Error(`Worker chat request failed (${response.status}). Check this node's profile and backend readiness.`);
     }
     return response;
   };
   return {
     selectionScope: node,
-    async request<T>(body: Record<string, unknown>): Promise<T> {
-      const response = await post(body, AbortSignal.timeout(30_000));
+    async request<T>(body: Record<string, unknown>, signal = AbortSignal.timeout(30_000)): Promise<T> {
+      const response = await post(body, signal);
       const result = await readWorkerChatReply(response, { ...body, profile });
       assertRegistration();
       return result as T;
     },
-    adapter(backend: string, sessionId?: string, backendInstance?: string | null): ManagerAdapter {
+    adapter(backend: string, sessionId?: string, backendInstance?: string | null, scheduled = false): ManagerAdapter {
       let active: { requestId: string; abort: AbortController } | undefined;
-      const command = <T>(action: string, extra: Record<string, unknown> = {}) => this.request<T>({ action, backend, backendInstance, sessionId, ...extra });
+      const command = <T>(action: string, extra: Record<string, unknown> = {}, signal?: AbortSignal) =>
+        this.request<T>({ action, backend, backendInstance, sessionId, ...extra }, signal);
       return {
         id: backend, displayName: `${backend} on ${node.display_name}`, implemented: true,
         async runTurn(_key, input) {
           if (active) throw new Error('Worker adapter is already serving a turn.');
+          input.scheduledSignal?.throwIfAborted();
           const requestId = randomUUID();
           const abort = new AbortController();
           active = { requestId, abort };
           const timeout = setTimeout(() => abort.abort(), 60 * 60_000);
+          let confirmationTimeout: ReturnType<typeof setTimeout> | undefined;
           timeout.unref?.();
           const unsubscribe = registry.onChange(() => {
             if (registry.getNode(nodeId) !== node) abort.abort();
           });
           let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
           try {
-            const response = await post({ action: 'run', requestId, backend, backendInstance, sessionId, prompt: input.prompt, history: input.history, model: input.model, reasoningEffort: input.reasoningEffort }, abort.signal);
+            // Older workers reject the unknown action before starting an agent.
+            const response = await post({ action: scheduled ? 'prepare-scheduled-turn' : 'run', requestId, backend, backendInstance, sessionId, prompt: input.prompt, history: input.history, model: input.model, reasoningEffort: input.reasoningEffort }, abort.signal);
             if (!response.headers.get('content-type')?.startsWith('application/x-ndjson') || !response.body) throw new Error('Worker does not support chat streaming. Update the worker.');
             reader = response.body.getReader();
+            if (scheduled) {
+              abort.signal.throwIfAborted();
+              input.scheduledSignal?.throwIfAborted();
+              // Readiness alone cannot start an unattended prompt. Confirm
+              // only while central still intends to dispatch it.
+              confirmationTimeout = setTimeout(() => {
+                abort.abort(new Error('Worker did not confirm scheduled dispatch within 30 seconds.'));
+              }, 30_000);
+              confirmationTimeout.unref?.();
+              void command('start-scheduled', { requestId }, abort.signal)
+                .catch(error => abort.abort(error))
+                .finally(() => clearTimeout(confirmationTimeout));
+            }
             const decoder = new TextDecoder();
             let buffer = '';
             while (true) {
-              const part = await reader.read();
+              const part = await reader.read().catch(error => { throw abort.signal.reason ?? error; });
               buffer += decoder.decode(part.value, { stream: !part.done });
               if (buffer.length > 2_000_000) throw new Error('Worker chat event exceeds the supported size.');
               let end: number;
@@ -90,9 +110,10 @@ export function workerChatConnection(registry: RegistryService, nodeId: string, 
             }
           } finally {
             clearTimeout(timeout);
+            clearTimeout(confirmationTimeout);
             unsubscribe();
-            await reader?.cancel().catch(() => undefined);
             abort.abort();
+            await reader?.cancel().catch(() => undefined);
             active = undefined;
           }
         },
@@ -121,6 +142,7 @@ export function workerChatConnection(registry: RegistryService, nodeId: string, 
         cancelTurn: async () => {
           if (!active) return;
           const turn = active;
+          if (scheduled) turn.abort.abort();
           try { await command('cancel', { requestId: turn.requestId }); }
           finally { turn.abort.abort(); }
         }

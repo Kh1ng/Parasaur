@@ -234,6 +234,7 @@ export function createHeadlessBackend(spec: HeadlessBackendSpec, options: {
     },
 
     async runTurn(conversation, input) {
+      input.scheduledSignal?.throwIfAborted();
       const state = stateFor(conversation.key);
       const cwd = input.cwd ?? process.cwd();
       const activeTurn: NonNullable<ConversationState['activeTurn']> = { controller: new AbortController(), child: null };
@@ -273,6 +274,7 @@ export function createHeadlessBackend(spec: HeadlessBackendSpec, options: {
           const workspaceEnv = await options.environment?.(conversation, signal);
           signal.throwIfAborted();
           const env = agentChildEnv({ ...workspaceEnv, ...await spec.spawnEnv?.(conversation, { model: pinnedModel }) });
+          signal.throwIfAborted();
           signal.throwIfAborted();
           const child = spawn(args[0], args.slice(1), {
             cwd,
