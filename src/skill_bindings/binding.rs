@@ -1,7 +1,7 @@
 //! Backward-compatible bindings: a label follows newest, an object can pin.
 use serde::Deserialize;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(untagged)]
 pub(super) enum Binding {
     Label(String),
@@ -41,7 +41,7 @@ fn skill_bindings_reject_empty_resolved_identifiers_before_ledger_capture() {
             "bindings": {id: ["backend:codex"]}
         }))
         .unwrap();
-        assert!(super::resolve_bank(bank, "test", "codex", None)
+        assert!(super::resolve_bank(bank, "test", "codex", None, None)
             .unwrap_err()
             .to_string()
             .contains("must not be empty"));

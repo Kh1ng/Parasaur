@@ -47,6 +47,10 @@ type WebSocketContextType = {
   backendConfigured: Record<string, boolean>;
   serverVersion: string | null;
   trustedLanMode: boolean;
+  /** The server accepts `quotedContext` on chat sends (diff comments). */
+  chatQuotedContext: boolean;
+  /** The server lets this socket open terminals (owner, central, addon installed). */
+  terminalAvailable: boolean;
   profile: string | null;
   mergeRequests: MergeRequest[];
   availability: AvailabilityScope[];
@@ -71,7 +75,8 @@ type WebSocketContextType = {
    * would otherwise leave a panel stale until its own timer or a manual
    * refresh fires. See useWsReconnectRefresh. */
   reconnectSeq: number;
-  sendMessage: (message: ClientMessage) => void;
+  /** True when the message was enqueued on an open socket. */
+  sendMessage: (message: ClientMessage) => boolean;
   reconnect: () => void;
   disconnect: () => void;
 };
@@ -101,6 +106,8 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
   // `configured_backend_path()`. Maps backend name -> configured bool.
   const [backendConfigured, setBackendConfigured] = useState<Record<string, boolean>>({});
   const [trustedLanMode, setTrustedLanMode] = useState(false);
+  const [chatQuotedContext, setChatQuotedContext] = useState(false);
+  const [terminalAvailable, setTerminalAvailable] = useState(false);
   const [serverVersion, setServerVersion] = useState<string | null>(null);
   const [profile, setProfile] = useState<string | null>(null);
   const [mergeRequests, setMergeRequests] = useState<MergeRequest[]>([]);
@@ -233,6 +240,9 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
             return;
           }
 
+          // Terminal traffic is read by TerminalPanel from the socket itself.
+          if (message.type === 'terminal.output' || message.type === 'terminal.exited' || message.type === 'terminal.opened' || message.type === 'terminal.detached') return;
+
           const entry = { id: ++nextMessageIdRef.current, message };
           setMessages(prev => [...prev.slice(-(MAX_INBOX_MESSAGES - 1)), entry]);
 
@@ -277,6 +287,8 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
             case 'server.welcome':
               setServerVersion(message.serverVersion);
               setTrustedLanMode(message.trustedLanMode === true);
+              setChatQuotedContext(message.chatQuotedContext === true);
+              setTerminalAvailable(message.terminalAvailable === true);
               setServerProviderCatalog(message.serverProviderCatalog);
               setSessions(message.sessions);
               useSessionOutputStore.getState().sessionsReplaced(message.sessions);
@@ -362,17 +374,19 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
     }
   }, [profileOverride]);
 
-  const sendMessage = useCallback((message: ClientMessage) => {
+  const sendMessage = useCallback((message: ClientMessage): boolean => {
     const current = socketRef.current;
     if (current && current.readyState === WebSocket.OPEN) {
       try {
         current.send(JSON.stringify(message));
+        return true;
       } catch (error) {
         setError(error instanceof Error ? error.message : String(error));
+        return false;
       }
-    } else {
-      setError('Not connected to server');
     }
+    setError('Not connected to server');
+    return false;
   }, []);
 
   const reconnect = useCallback(() => {
@@ -439,6 +453,8 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
     backendConfigured,
     serverVersion,
     trustedLanMode,
+    chatQuotedContext,
+    terminalAvailable,
     profile,
     mergeRequests,
     availability,

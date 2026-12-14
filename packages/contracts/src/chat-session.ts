@@ -342,6 +342,14 @@ export interface ChatTranscriptTurn {
   role: 'user' | 'assistant' | 'system' | 'tool';
   text: string;
   timestamp: number;
+  /** Log position (event seq) of the event that produced this turn. */
+  seq?: number;
+  /** Stable identity of this rendered row, shared with search results and
+   * scroll targets: `seq:<n>` for event rows, `tool:<toolCallId>` for tool
+   * cards (kept across status updates), with a suffix for extra rows folded
+   * from one event (e.g. the `[cancelled]` marker). Survives compaction and
+   * new messages, unlike the array index. */
+  rowId?: string;
   /** Present on a turn's opening user prompt: the log turn it starts, which
    * names the point a rewind returns to. */
   turn?: number;
@@ -453,6 +461,39 @@ export interface ChatSessionProjectGroup {
   profile: string;
   profileName: string;
   sessions: ChatSessionSummary[];
+}
+
+/** One message-text hit in a chat search (GET /api/manager-chat/search). */
+export interface ChatSearchMatch {
+  /** Stable identity of the transcript row this hit belongs to -- the same
+   * `rowId` the rendered message carries, so the client can scroll to it. */
+  rowId: string;
+  /** Position of the message in the chat's rendered transcript (0-based). */
+  index: number;
+  /** Short context window around this hit, trimmed with ellipses. */
+  snippet: string;
+}
+
+/** One chat with message-text hits, plus the session identity needed to open it. */
+export interface ChatSearchResult {
+  profile: string;
+  sessionId: string;
+  title: string | null;
+  branch: string;
+  outcome: ChatSessionSummary['outcome'];
+  prNumber?: number;
+  matches: ChatSearchMatch[];
+}
+
+/** Response of GET /api/manager-chat/search?q=…&profile=…&includeArchived=1. */
+export interface ChatSearchResponse {
+  query: string;
+  results: ChatSearchResult[];
+  /** True when the result caps stopped the scan before every chat was read. */
+  truncated: boolean;
+  /** Log lines skipped because a single line exceeded the parse budget
+   * (they are reported, never parsed in one piece). */
+  skippedLines?: number;
 }
 
 export interface ChatSessionStorage {

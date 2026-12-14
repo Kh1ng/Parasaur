@@ -1,7 +1,8 @@
 import { expect, test } from '@playwright/experimental-ct-react';
 import React from 'react';
-import type { ProjectSummary } from '@git-agent-harness/contracts';
+import type { ChatSessionSummary, ProjectSummary } from '@git-agent-harness/contracts';
 import { ProjectRail } from '../../src/components/ProjectRail.js';
+import { ProjectRailHarness } from './ProjectRailHarness.js';
 
 const local: ProjectSummary = {
   name: 'repo', display_name: 'Example project', provider: 'github', repo: 'team/repo', repo_id: 'repo',
@@ -76,4 +77,74 @@ test('failed worker import explains the failure and preserves the current projec
   await expect(component.getByRole('alert')).toContainText('offline or unreachable');
   expect(selected).toEqual([]);
   await expect(component.getByLabel('Git repository URL')).toHaveValue('https://github.com/team/repo');
+});
+
+const chatSessions: ChatSessionSummary[] = [{
+  id: 's1', profile: 'repo', title: 'Deploy key chat', branch: 'gah/chat/deploy',
+  worktreePath: null, backend: 'codex', model: null, reasoningEffort: null,
+  createdAt: 0, lastActiveAt: 0, archivedAt: null, outcome: 'live', settledAt: null, settledReason: null
+}];
+
+const searchFixture = {
+  query: 'deploy key',
+  truncated: false,
+  results: [{
+    profile: 'repo',
+    sessionId: 's1',
+    title: 'Deploy key chat',
+    branch: 'gah/chat/deploy',
+    outcome: 'live',
+    matches: [
+      { rowId: 'seq:7', index: 2, snippet: '…rotate the deploy key now, then redeploy…' },
+      { rowId: 'seq:9', index: 4, snippet: '…the deploy key was rotated…' }
+    ]
+  }]
+};
+
+test('rail search shows message matches grouped by chat and opens at the message', async ({ mount, page }) => {
+  await page.route('**/api/manager-chat/nodes', (route) => route.fulfill({ json: { nodes: [] } }));
+  let searched = '';
+  await page.route('**/api/manager-chat/search**', (route) => {
+    searched = new URL(route.request().url()).searchParams.get('q') ?? '';
+    return route.fulfill({ json: searchFixture });
+  });
+  const opened: Array<[string | null, { rowId: string; index: number } | undefined]> = [];
+  const component = await mount(<ProjectRail profiles={[local]} currentProfile="repo" sessions={chatSessions} selectedSessionId={null}
+    onSelect={() => {}} onSessionSelect={(id, focus) => { opened.push([id, focus]); }}
+    sessionsError={false} onRetrySessions={() => {}} onProjectAdded={() => {}} />);
+  const filter = component.getByRole('searchbox', { name: 'Filter chats and search message text' });
+  await filter.fill('deploy key');
+  const matches = component.getByRole('navigation', { name: 'Message matches' });
+  await expect(matches).toBeVisible();
+  await expect(matches.getByRole('button', { name: /Deploy key chat/ })).toBeVisible();
+  // The matched text is highlighted inside the snippet.
+  await expect(matches.locator('mark').first()).toHaveText('deploy key');
+  expect(searched).toBe('deploy key');
+  // Choosing a match opens that chat with the message target (stable rowId).
+  await matches.getByRole('button', { name: /rotate the deploy key now/ }).click();
+  expect(opened).toEqual([['s1', { rowId: 'seq:7', index: 2 }]]);
+  // The chat header row opens the chat without a message target.
+  await matches.getByRole('button', { name: /Deploy key chat/ }).click();
+  expect(opened.at(-1)).toEqual(['s1', undefined]);
+});
+
+test('rail search results are cleared on project switch', async ({ mount, page }) => {
+  await page.route('**/api/manager-chat/nodes', (route) => route.fulfill({ json: { nodes: [] } }));
+  await page.route('**/api/manager-chat/search**', (route) => route.fulfill({ json: searchFixture }));
+  const component = await mount(<ProjectRailHarness profiles={[local]} sessions={chatSessions} initialProfile="repo" />);
+  await component.getByRole('searchbox', { name: 'Filter chats and search message text' }).fill('deploy key');
+  await expect(component.getByRole('navigation', { name: 'Message matches' })).toBeVisible();
+  // Switching project clears the previous project's hits immediately.
+  await component.getByRole('button', { name: 'switch project' }).click();
+  await expect(component.getByRole('navigation', { name: 'Message matches' })).toHaveCount(0);
+});
+
+test('a failed rail message search shows an error line with retry', async ({ mount, page }) => {
+  await page.route('**/api/manager-chat/nodes', (route) => route.fulfill({ json: { nodes: [] } }));
+  await page.route('**/api/manager-chat/search**', (route) => route.fulfill({ status: 500, json: { error: 'search_failed', message: 'Failed to search chat history' } }));
+  const component = await mount(<ProjectRail profiles={[local]} currentProfile="repo" sessions={chatSessions} selectedSessionId={null}
+    onSelect={() => {}} onSessionSelect={() => {}} sessionsError={false} onRetrySessions={() => {}} onProjectAdded={() => {}} />);
+  await component.getByRole('searchbox', { name: 'Filter chats and search message text' }).fill('deploy');
+  await expect(component.getByRole('alert')).toContainText('Message search failed');
+  await expect(component.getByRole('navigation', { name: 'Message matches' })).toHaveCount(0);
 });

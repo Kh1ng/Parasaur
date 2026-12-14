@@ -19,6 +19,7 @@ fn resolved(id: &str, version: &str) -> ResolvedSkill {
         version: version.into(),
         content: "secret instructions".into(),
         backends: vec![],
+        audience: crate::skill_bindings::SkillAudience::Both,
     }
 }
 

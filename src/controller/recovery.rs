@@ -1,7 +1,5 @@
-//! Abandoned-run reconciliation, stuck-loop detection, and stale
-//! claim/slot recovery decisions. Independently testable from the daemon
-//! loop -- see `controller::runtime` for what actually drives these from
-//! `run_once`/`run_parallel_once`.
+//! Abandoned-run reconciliation, stuck-loop detection, and stale claim/slot recovery.
+//! See `controller::runtime` for what drives this from `run_once` and `run_parallel_once`.
 
 use super::{
     decide_next_action, plan_remediation, HumanRequiredReason, NextAction, RemediationContext,
@@ -13,10 +11,8 @@ use std::path::Path;
 mod history;
 pub(super) use history::{read_recovery_reports, read_stuck_loop};
 
-/// A route-only capacity refusal launched no backend and cannot become
-/// actionable while the observed routing state is unchanged. Suppress that
-/// work item for a bounded interval so one unroutable repair cannot monopolize
-/// a profile or make the parallel refill loop create sessions indefinitely.
+/// A route-only capacity refusal cannot become actionable while routing state is unchanged.
+/// Suppress it briefly so one unroutable repair cannot monopolize the parallel refill loop.
 const CAPACITY_DEFERRAL_BACKOFF: time::Duration = time::Duration::minutes(5);
 
 fn capacity_deferral_retry_at(
@@ -100,7 +96,11 @@ pub(super) fn recently_capacity_deferred_work_ids(
         if event.reason_code.as_deref() == Some("node_capacity_deferred") {
             continue;
         }
-        if !event.details.contains(": deferred_capacity:") {
+        if !event.details.contains(": deferred_capacity:")
+            && !event.details.contains(": native_route_unavailable:")
+            && !event.details.contains(": native_handoff_unconfirmed:")
+            && !event.details.contains(": native_handoff_cancelled:")
+        {
             continue;
         }
         let recorded_route_state = event
@@ -267,12 +267,7 @@ pub(super) fn detect_stuck_loop(
         {
             break;
         }
-        // A prior selection that reached only local route contention made no
-        // agent call and explicitly deferred itself. It is an expected wait
-        // boundary, not evidence that the controller is spinning without a
-        // state change.
-        if event.event_type == "dispatch_finished" && event.details.contains(": deferred_capacity:")
-        {
+        if history::confirmed_retry(event) {
             break;
         }
         // Live bug (2026-08-04, #531): `defer_if_branch_attached` emits a
@@ -375,10 +370,9 @@ fn timestamp_at_or_before(timestamp: &str, boundary: &str) -> bool {
     }
 }
 
-/// Return the latest operator reset that applies to this exact
-/// profile/repository/work item. The ledger remains append-only; consumers
-/// use the tombstone timestamp as the lower bound for controller history.
-pub(super) fn latest_clear_attempts_timestamp<'a>(
+/// Start stuck-loop detection after the latest attempt reset or route-gate
+/// release for this profile, repository, and work item.
+pub(super) fn latest_stuck_loop_reset_timestamp<'a>(
     entries: &'a [crate::ledger::LedgerEntry],
     profile_name: &str,
     repo_id: &str,
@@ -388,7 +382,7 @@ pub(super) fn latest_clear_attempts_timestamp<'a>(
     entries.iter().rev().find_map(|entry| {
         (entry.profile == profile_name
             && entry.repo_id == repo_id
-            && entry.mode == "clear_attempts"
+            && matches!(entry.mode.as_str(), "clear_attempts" | "route_gate_release")
             && entry
                 .work_id
                 .as_deref()
@@ -776,7 +770,7 @@ mod manual_worker_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        latest_clear_attempts_timestamp, recently_capacity_deferred_work_ids,
+        latest_stuck_loop_reset_timestamp, recently_capacity_deferred_work_ids,
         resolve_attached_branch_conflicts, HumanRequiredReason, NextAction, STUCK_LOOP_THRESHOLD,
     };
     use crate::config::{Defaults, GahConfig, RoutingPolicy};
@@ -1334,7 +1328,7 @@ mod tests {
     }
 
     #[test]
-    fn latest_clear_attempts_is_scoped_to_profile_repo_and_work_alias() {
+    fn stuck_loop_reset_is_scoped_to_profile_repo_and_work_alias() {
         let profile: crate::config::Profile = toml::from_str(
             r#"
 display_name = "Real"
@@ -1358,7 +1352,7 @@ default_target_branch = "main"
         other_work.timestamp = "2026-07-05T00:00:03Z".into();
 
         assert_eq!(
-            latest_clear_attempts_timestamp(
+            latest_stuck_loop_reset_timestamp(
                 &[matching, other_profile, other_work],
                 "real",
                 "real-repo",

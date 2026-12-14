@@ -52,6 +52,9 @@ pub struct RoutingRuntimeState {
 pub struct RemoteInstanceAvailability {
     pub backend: String,
     pub models: Vec<String>,
+    /// Installed, but disabled or logged out on the worker: a condition that
+    /// clears without changing the work item, unlike a missing executable.
+    pub ready: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -190,7 +193,8 @@ impl RouteDecision {
 
 /// A backend+model combination that was considered but not selected, along
 /// with the reason it was skipped.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SkippedBackend {
     pub backend: String,
     pub backend_instance: Option<String>,
@@ -200,7 +204,8 @@ pub struct SkippedBackend {
 }
 
 /// Error returned when routing cannot find an eligible backend+model combination.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RouteError {
     NoEligibleBackend {
         preferred_backend: String,
@@ -233,6 +238,29 @@ impl RouteError {
                     .iter()
                     .any(|candidate| candidate.reason == "max_concurrent_reached")
         )
+    }
+
+    pub fn skipped(&self) -> &[SkippedBackend] {
+        match self {
+            Self::NoEligibleBackend { skipped, .. } | Self::ApprovalRequired { skipped, .. } => {
+                skipped
+            }
+        }
+    }
+
+    /// Only refusals tied to this item's history or explicit operator
+    /// approval should create a durable work-item gate. Missing/unready fleet
+    /// capacity must be re-evaluated as routing inputs change.
+    pub fn is_item_scoped(&self) -> bool {
+        match self {
+            Self::ApprovalRequired { .. } => true,
+            Self::NoEligibleBackend { skipped, .. } => {
+                !skipped.is_empty()
+                    && skipped.iter().all(|candidate| {
+                        candidate.reason == "already_attempted_after_capability_failure"
+                    })
+            }
+        }
     }
 }
 
@@ -416,5 +444,43 @@ mod tests {
             skipped: Vec::new(),
         };
         assert!(!approval.is_capacity_deferral());
+    }
+
+    #[test]
+    fn only_item_specific_route_failures_can_be_terminal_gates() {
+        let item_specific = RouteError::NoEligibleBackend {
+            preferred_backend: "codex".into(),
+            preferred_model: Some("fixture-model".into()),
+            skipped: vec![SkippedBackend {
+                backend: "codex".into(),
+                backend_instance: Some("work".into()),
+                model: Some("fixture-model".into()),
+                reason: "already_attempted_after_capability_failure".into(),
+                unavailable_until: None,
+            }],
+            earliest_reset: None,
+        };
+        let fleet_unavailable = RouteError::NoEligibleBackend {
+            preferred_backend: "codex".into(),
+            preferred_model: Some("fixture-model".into()),
+            skipped: vec![SkippedBackend {
+                backend: "codex".into(),
+                backend_instance: Some("work".into()),
+                model: Some("fixture-model".into()),
+                reason: "authentication_error".into(),
+                unavailable_until: None,
+            }],
+            earliest_reset: None,
+        };
+        let approval = RouteError::ApprovalRequired {
+            backend: "opencode".into(),
+            backend_instance: None,
+            model: Some("glm-5.2".into()),
+            skipped: Vec::new(),
+        };
+
+        assert!(item_specific.is_item_scoped());
+        assert!(!fleet_unavailable.is_item_scoped());
+        assert!(approval.is_item_scoped());
     }
 }

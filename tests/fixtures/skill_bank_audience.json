@@ -1,0 +1,192 @@
+{
+  "comment": "Shared skill-bank fixture pinning the TypeScript (apps/server/src/skillBank.ts) and Rust (src/skill_bindings.rs) resolvers together (#1730). Both test suites read this file: apps/server/src/skillBank.test.ts and src/skill_bindings.rs::tests::shared_fixture_pins_both_resolvers. The bank mixes the legacy layout (gah-manager bound at unscoped labels, one version without the audience field) with a version-pinned canonical binding, a profile override containing gah-manager, a shared skill at the same scopes, and a worker-only skill. Each case lists the expected id@version set (sorted by id) for a resolution role; role null applies no audience filter.",
+  "bank": {
+    "skills": [
+      {
+        "id": "gah-manager",
+        "version": "1.0.0",
+        "displayName": "GAH Manager",
+        "description": "fixture",
+        "content": "# Role: Parasaur Manager\n\nYou do not write the fix yourself.",
+        "backends": [
+          "codex",
+          "hermes"
+        ],
+        "audience": "manager",
+        "source": "fixture",
+        "createdAt": 1,
+        "updatedAt": 1
+      },
+      {
+        "id": "gah-manager",
+        "version": "0.9.0",
+        "displayName": "GAH Manager (legacy)",
+        "description": "fixture: record written before the audience field existed",
+        "content": "# Role: Parasaur Manager (legacy)\n\nOld text.",
+        "backends": [
+          "codex",
+          "hermes"
+        ],
+        "source": "fixture",
+        "createdAt": 1,
+        "updatedAt": 1
+      },
+      {
+        "id": "shared",
+        "version": "1.0.0",
+        "displayName": "Shared",
+        "description": "fixture",
+        "content": "Follow the shared rules.",
+        "backends": [],
+        "source": "fixture",
+        "createdAt": 1,
+        "updatedAt": 1
+      },
+      {
+        "id": "worker-only",
+        "version": "1.0.0",
+        "displayName": "Worker only",
+        "description": "fixture",
+        "content": "Worker-only instructions.",
+        "backends": [
+          "hermes"
+        ],
+        "audience": "worker",
+        "source": "fixture",
+        "createdAt": 1,
+        "updatedAt": 1
+      }
+    ],
+    "bindings": {
+      "gah-manager": [
+        {
+          "label": "backend:codex",
+          "version": "0.9.0"
+        },
+        "profile:repo:backend:codex",
+        "profile:repo:instance:main"
+      ],
+      "shared": [
+        "backend:codex",
+        "profile:repo:backend:codex",
+        "instance:main"
+      ],
+      "worker-only": [
+        "backend:hermes"
+      ]
+    },
+    "bindingOverrides": [
+      "backend:codex",
+      "profile:repo:backend:codex",
+      "backend:hermes",
+      "profile:repo:instance:main",
+      "instance:main"
+    ]
+  },
+  "cases": [
+    {
+      "comment": "Profile override wins and contains gah-manager; a worker must still not receive it.",
+      "profile": "repo",
+      "backend": "codex",
+      "instance": null,
+      "role": "worker",
+      "expected": [
+        "shared@1.0.0"
+      ]
+    },
+    {
+      "profile": "repo",
+      "backend": "codex",
+      "instance": null,
+      "role": "manager",
+      "expected": [
+        "gah-manager@1.0.0",
+        "shared@1.0.0"
+      ]
+    },
+    {
+      "comment": "Role-less resolution (status views, bindings UI) applies no audience filter.",
+      "profile": "repo",
+      "backend": "codex",
+      "instance": null,
+      "role": null,
+      "expected": [
+        "gah-manager@1.0.0",
+        "shared@1.0.0"
+      ]
+    },
+    {
+      "comment": "Canonical scope: the version pin on gah-manager is preserved for the manager; the legacy 0.9.0 record (no audience field) is still dropped for workers by the built-in id rule.",
+      "profile": "other",
+      "backend": "codex",
+      "instance": null,
+      "role": "worker",
+      "expected": [
+        "shared@1.0.0"
+      ]
+    },
+    {
+      "profile": "other",
+      "backend": "codex",
+      "instance": null,
+      "role": "manager",
+      "expected": [
+        "gah-manager@0.9.0",
+        "shared@1.0.0"
+      ]
+    },
+    {
+      "profile": "other",
+      "backend": "hermes",
+      "instance": null,
+      "role": "worker",
+      "expected": [
+        "worker-only@1.0.0"
+      ]
+    },
+    {
+      "comment": "A worker-only skill is hidden from the manager chat.",
+      "profile": "other",
+      "backend": "hermes",
+      "instance": null,
+      "role": "manager",
+      "expected": []
+    },
+    {
+      "comment": "Instance precedence: the profile-instance label beats the profile-backend label; the worker still does not get gah-manager.",
+      "profile": "repo",
+      "backend": "codex",
+      "instance": "main",
+      "role": "worker",
+      "expected": []
+    },
+    {
+      "profile": "repo",
+      "backend": "codex",
+      "instance": "main",
+      "role": "manager",
+      "expected": [
+        "gah-manager@1.0.0"
+      ]
+    },
+    {
+      "comment": "Canonical instance label beats the canonical backend label (which carries the pinned gah-manager@0.9.0 and shared).",
+      "profile": "other",
+      "backend": "codex",
+      "instance": "main",
+      "role": "worker",
+      "expected": [
+        "shared@1.0.0"
+      ]
+    },
+    {
+      "profile": "other",
+      "backend": "codex",
+      "instance": "main",
+      "role": "manager",
+      "expected": [
+        "shared@1.0.0"
+      ]
+    }
+  ]
+}

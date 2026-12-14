@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Info, Loader2, Upload } from 'lucide-react';
-import type { Skill, SkillCreateData, SkillSummary } from '@git-agent-harness/contracts';
+import type { Skill, SkillAudience, SkillCreateData, SkillSummary } from '@git-agent-harness/contracts';
 import { gahApi } from '../api/client.js';
 import { useWsReconnectRefresh } from '../hooks/useWsReconnectRefresh.js';
 import { skillFromFrontMatter, SkillFrontMatterError } from '../lib/skillFrontMatter.js';
@@ -15,6 +15,7 @@ interface SkillDraft {
   backendText: string;
   content: string;
   source: string;
+  audience: SkillAudience;
 }
 
 function message(error: unknown): string {
@@ -22,7 +23,7 @@ function message(error: unknown): string {
 }
 
 function draftFromSkill(skill: Skill): SkillDraft {
-  return { ...skill, backendText: skill.backends.join(', ') };
+  return { ...skill, backendText: skill.backends.join(', '), audience: skill.audience ?? 'both' };
 }
 
 function skillFromDraft(draft: SkillDraft): SkillCreateData {
@@ -33,6 +34,7 @@ function skillFromDraft(draft: SkillDraft): SkillCreateData {
     description: draft.description.trim(),
     backends: [...new Set(draft.backendText.split(',').map(value => value.trim()).filter(Boolean))],
     content: draft.content,
+    audience: draft.audience,
     source: draft.source
   };
 }
@@ -184,10 +186,14 @@ export function SkillBankSettingsSection() {
                     <span className="font-medium text-primary">{skill.displayName}</span>
                     <code className="font-mono text-muted">{skill.id}@{skill.version}</code>
                     {skill.bound && <StatusBadge tone="good" label="bound" />}
+                    <StatusBadge
+                      tone={(skill.audience ?? 'both') === 'manager' ? 'warning' : 'unknown'}
+                      label={`audience: ${skill.audience ?? 'both'}`}
+                    />
                   </div>
                   {skill.description && <p className="mt-1 break-words text-muted">{skill.description}</p>}
                   <p className="mt-1 break-all text-muted">
-                    {skill.backends.length > 0 ? `Backends: ${skill.backends.join(', ')}` : 'All backends'} · {skill.source}
+                    {skill.backends.length > 0 ? `Backends: ${skill.backends.join(', ')}` : 'All backends'} · Audience: {skill.audience ?? 'both'} · {skill.source}
                   </p>
                 </div>
                 <button
@@ -229,8 +235,25 @@ export function SkillBankSettingsSection() {
                             aria-describedby="skill-backends-help"
                           />
                         </label>
+                        <label className="space-y-1 font-medium text-secondary">
+                          <span>Audience</span>
+                          <select
+                            className="input w-full"
+                            value={draft.audience}
+                            disabled={draft.id === 'gah-manager'}
+                            onChange={event => setDraft({ ...draft, audience: event.target.value as SkillAudience })}
+                            aria-describedby="skill-audience-help"
+                          >
+                            <option value="both">both (manager chat and worker jobs)</option>
+                            <option value="manager">manager only (never sent to worker jobs)</option>
+                            <option value="worker">worker only (never sent to manager chat)</option>
+                          </select>
+                        </label>
                       </div>
                       <p id="skill-backends-help" className="text-muted">Comma-separated backend IDs. Leave blank for all backends.</p>
+                      <p id="skill-audience-help" className="text-muted">
+                        Who may receive this skill. The built-in gah-manager skill is always manager-only.
+                      </p>
                       <label className="block space-y-1 font-medium text-secondary">
                         <span>Description</span>
                         <textarea

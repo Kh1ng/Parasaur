@@ -43,6 +43,12 @@ pub(super) fn execution_gate_still_required(
     {
         return false;
     }
+    // Under central dispatch the workers' catalogs decide which routes are
+    // eligible; the coordinator's own executables say nothing about them.
+    // The approval gate stays until it is granted.
+    if crate::controller::native_dispatch_enabled(cfg).unwrap_or(true) {
+        return true;
+    }
     let mode: &'static str = match JobKind::parse(&gate.mode) {
         Ok(JobKind::Review) => "review",
         Ok(JobKind::Pm) => "pm",
@@ -180,7 +186,7 @@ fn mr_work_id_from_ledger<'a>(
     })
 }
 
-pub(super) fn project_effective_mr_gates(
+pub(crate) fn project_effective_mr_gates(
     cfg: &GahConfig,
     profile_name: &str,
     profile: &Profile,

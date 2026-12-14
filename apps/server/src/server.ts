@@ -79,7 +79,8 @@ import type {
   SettingsConfigProfileSummary,
   DoctorSnapshot,
   ProfileSummary,
-  ChatSessionEvent
+  ChatSessionEvent,
+  SkillAudience
 } from '@git-agent-harness/contracts';
 import { parseGitLabDispatchContext } from './integrations/gitlab/dispatchContext.js';
 import { getFleetDispatch, sessionStore } from './wsServer.js';
@@ -139,7 +140,8 @@ import {
 import { ChatRewindError, rewindChatSession, undoChatRewind } from './managerChat/chatRewind.js';
 import { PreviewTargetRefusedError } from './managerChat/previewProxy.js';
 import { reclaimChatSessions } from './managerChat/chatMaintenance.js';
-import { getSession, listAllChatSessions, resolveSessionCwd, chatSessionStoreOptions } from './managerChat/chatSessions.js';
+import { getSession, listAllChatSessions, peekSessionCwd, resolveSessionCwd, chatSessionStoreOptions } from './managerChat/chatSessions.js';
+import { MAX_CHAT_SEARCH_QUERY_LENGTH, searchChatMessages } from './managerChat/chatSearch.js';
 import { usageRollup } from './managerChat/usageRollup.js';
 import { MessagingBridge } from './managerChat/messagingBridge.js';
 import { projectRoutes } from './projectRoutes.js';
@@ -149,7 +151,7 @@ import { timed } from './serverTiming.js';
 import type { AuthHealthMonitor, AuthHealthProber } from './authHealth.js';
 import { LoginRepairError, type LoginRepairBroker, type LoginRepairs, type RepairPrincipal } from './loginRepair.js';
 import { createWorkerChatRouter } from './workerChat.js';
-import { getGitStatusCached, getGitBranchesCached, getGitLogCached, getGitWorktreesCached, getGitReviewState, getReviewChangesForHelper, getSelectedChangesForHelper, commitGitChanges, cliInDir } from './gitCache.js';
+import { getGitStatusCached, getGitBranchesCached, getGitLogCached, getGitWorktreesCached, getGitReviewState, getReviewChangesForHelper, getSelectedChangesForHelper, getWorktreeDiff, getBranchDiff, commitGitChanges, cliInDir, GitDiffClientError } from './gitCache.js';
 import { commitMessageInput, helperFallback, linkedIssueNumbers, prSummaryInput, publicSuggestion, readHelperUsage, recordHelperUsage, runHelperTask, type HelperTaskResult } from './managerChat/helperTasks.js';
 import { fetchLinkedChatIssues } from './managerChat/issueChats.js';
 import { createGitLabMergeRequest, findOpenPullRequest, publishPullRequest, updatePullRequest } from './gitPullRequest.js';
@@ -158,8 +160,12 @@ import {
   clearSkillBindings,
   deleteSkill,
   getSkill,
+  ensureSkillAudience,
   listSkillSummaries,
   listSkills,
+  MANAGER_SKILL_ID,
+  parseSkillAudience,
+  parseSkillResolutionRole,
   putSkill,
   resolveSkillBindings,
   seedSkillFromDocs,
@@ -297,11 +303,19 @@ export function initializeSkillBank(node: NodeRoleStatus = { role: 'central', ce
       '1.0.0',
       'GAH Project Manager & Orchestrator',
       'The GAH manager agent skill: sits above worker agents to break down issues, enforce policies, and dispatch isolated tasks.',
-      ['hermes', 'codex', 'claude', 'opencode']
+      ['hermes', 'codex', 'claude', 'opencode'],
+      // #1730: the manager skill carries the manager's role text, so it is
+      // manager-only; worker resolutions filter it out by audience.
+      'manager'
     );
   } catch (error) {
     console.error('Failed to seed skill bank from docs:', error);
   }
+  // Banks written before the audience field existed keep the built-in
+  // manager skill unmarked (the idempotent seed never overwrites them), so
+  // mark every existing gah-manager version manager-only. Content, versions
+  // and bindings are untouched, so version pins survive (#1730).
+  ensureSkillAudience('gah-manager', 'manager');
   if (getSkill('gah-manager')) {
     for (const backend of ['hermes', 'codex', 'claude', 'opencode']) {
       addCanonicalSkillBinding('gah-manager', backend);
@@ -1849,12 +1863,20 @@ export function createServer(
     const backend = typeof req.query.backend === 'string' ? req.query.backend : '';
     const instance = typeof req.query.instance === 'string' ? req.query.instance : undefined;
     const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : undefined;
+    // This endpoint serves dispatched worker jobs, so an absent role means
+    // worker: manager-only skills (e.g. the seeded gah-manager skill) are
+    // never delivered to a job prompt (#1730).
+    const role = req.query.role === undefined ? 'worker' : parseSkillResolutionRole(req.query.role);
     if (!profile || !backend) {
       res.status(400).json({ error: 'Invalid skill resolution', message: 'profile and backend are required' });
       return;
     }
+    if (!role) {
+      res.status(400).json({ error: 'Invalid skill resolution', message: "role must be 'manager' or 'worker'" });
+      return;
+    }
     try {
-      res.json(resolveSkillBindings(profile, backend, { instance, sessionId }));
+      res.json(resolveSkillBindings(profile, backend, { instance, sessionId, role }));
     } catch (error) {
       res.status(400).json({
         error: 'Failed to resolve skills',
@@ -1921,6 +1943,7 @@ export function createServer(
       description?: unknown;
       content?: unknown;
       backends?: unknown;
+      audience?: unknown;
       source?: unknown;
     };
     if (
@@ -1934,9 +1957,26 @@ export function createServer(
       res.status(400).json({ error: 'Invalid skill', message: 'id, version, and non-empty content are required' });
       return;
     }
+    const existing = getSkill(body.id, body.version);
+    // #1730: an omitted audience keeps the stored value on update (a
+    // title-only edit must not widen a manager-only skill to workers);
+    // 'both' is the default only for a new record. The built-in manager id
+    // stays manager-only regardless of what is posted.
+    let audience: SkillAudience;
+    if (body.id === MANAGER_SKILL_ID) {
+      audience = 'manager';
+    } else if (body.audience !== undefined) {
+      const parsed = parseSkillAudience(body.audience);
+      if (!parsed) {
+        res.status(400).json({ error: 'Invalid skill', message: "audience must be 'manager', 'worker', or 'both'" });
+        return;
+      }
+      audience = parsed;
+    } else {
+      audience = existing?.audience ?? 'both';
+    }
     try {
       const now = Date.now();
-      const existing = getSkill(body.id, body.version);
       const skill = putSkill({
         id: body.id,
         version: body.version,
@@ -1944,6 +1984,7 @@ export function createServer(
         description: typeof body.description === 'string' ? body.description : '',
         content: body.content,
         backends: Array.isArray(body.backends) ? body.backends.filter((b): b is string => typeof b === 'string') : [],
+        audience,
         source: typeof body.source === 'string' ? body.source : 'api',
         createdAt: existing?.createdAt ?? now,
         updatedAt: now
@@ -2409,6 +2450,59 @@ export function createServer(
     res.json({ sessions: listChatSessions(profile) });
   });
 
+  // Message-text search over the stored session logs (one store, no copy).
+  // Same surface as the other chat routes: authenticated above, and the
+  // worker route guard answers 409 on execution workers like chat listing.
+  // Archived chats only match when explicitly asked for. The scan is
+  // rate-limited, and each request's scan stops when that request closes --
+  // independent clients never cancel each other (the rail already aborts its
+  // own superseded request). The query/result caps inside searchChatMessages
+  // bound each scan.
+  const searchLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: 20,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'rate_limited', message: 'Too many searches. Retry in a minute.' }
+  });
+  app.get('/api/manager-chat/search', searchLimiter, async (req, res) => {
+    const rawQuery = req.query.q;
+    if (typeof rawQuery !== 'string' || rawQuery.trim() === '') {
+      res.status(400).json({ error: 'invalid_query', message: 'Provide a non-empty q query parameter.' });
+      return;
+    }
+    if (rawQuery.length > MAX_CHAT_SEARCH_QUERY_LENGTH) {
+      res.status(400).json({ error: 'invalid_query', message: `q must be at most ${MAX_CHAT_SEARCH_QUERY_LENGTH} characters.` });
+      return;
+    }
+    // An absent profile means all projects; a supplied one must be a single
+    // well-formed name (repeated/empty/over-long values are rejected instead
+    // of silently widening the scan to every project).
+    let profile: string | undefined;
+    if (req.query.profile !== undefined) {
+      const value = req.query.profile;
+      if (typeof value !== 'string' || value.length === 0 || value.length > 128 || value.trim() !== value || /[\x00-\x1f\x7f]/.test(value)) {
+        res.status(400).json({ error: 'invalid_profile', message: 'profile must be a single project name of at most 128 characters.' });
+        return;
+      }
+      profile = value;
+    }
+    const includeArchived = req.query.includeArchived === 'true' || req.query.includeArchived === '1';
+    const controller = new AbortController();
+    let clientGone = false;
+    const onClose = () => { clientGone = true; controller.abort(); };
+    req.on('close', onClose);
+    try {
+      res.json(await searchChatMessages(rawQuery, { profile, includeArchived, signal: controller.signal }));
+    } catch (error) {
+      if (clientGone || res.writableEnded) return; // the caller disconnected mid-scan
+      // Stable error code, no internals: messages can embed filesystem paths.
+      res.status(502).json({ error: 'search_failed', message: 'Failed to search chat history' });
+    } finally {
+      req.off('close', onClose);
+    }
+  });
+
   // Cross-project listing for the chat picker: every project's sessions,
   // grouped and named from the profile list when it resolves (the picker
   // falls back to the raw profile id for projects the list doesn't cover).
@@ -2806,6 +2900,19 @@ export function createServer(
     return { kind: 'checkout', cwd: resolved.cwd };
   }
 
+  /** Read-only variant of resolveGitTarget for inspection routes: a pruned
+   * session worktree is reported as read-only, never rematerialized with
+   * `git worktree add`. */
+  async function resolveGitTargetReadOnly(profile: string, sessionId?: string): Promise<GitTarget> {
+    const profileInfo = await resolveProfileInfo(profile);
+    if (!profileInfo) return { kind: 'error', status: 404, error: 'Profile not found' };
+    if (!sessionId) return { kind: 'checkout', cwd: profileInfo.local_path };
+    const peeked = await peekSessionCwd(profile, sessionId, profileInfo, chatSessionStoreOptions);
+    if (!peeked) return { kind: 'error', status: 404, error: 'Chat session not found' };
+    if (peeked.kind === 'read-only') return { kind: 'read-only', branch: peeked.branch };
+    return { kind: 'checkout', cwd: peeked.cwd };
+  }
+
   app.get('/api/git/status', async (req, res) => {
     const profile = typeof req.query.profile === 'string' ? req.query.profile : defaultProfile();
     const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : undefined;
@@ -2834,6 +2941,7 @@ export function createServer(
     const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : undefined;
     const nodeId = typeof req.query.nodeId === 'string' ? req.query.nodeId : undefined;
     const base = typeof req.query.base === 'string' ? req.query.base : undefined;
+    const whitespace = req.query.w === '1' || req.query.w === 'true';
     try {
       const route = await chatRoute(profile, nodeId, undefined, false);
       const review = route.remote
@@ -2862,7 +2970,7 @@ export function createServer(
               readOnly: true
             };
           }
-          const state = await getGitReviewState(target.cwd, base);
+          const state = await getGitReviewState(target.cwd, base, { whitespace });
           return {
             ...state,
             provider: profileInfo.provider,
@@ -2879,6 +2987,56 @@ export function createServer(
         ? detail
         : 'Failed to prepare git review';
       res.status(502).json({ error: 'Failed to prepare git review', message });
+    }
+  });
+
+  // Starts git processes, so it sits behind the process limiter like the
+  // other work-starting routes.
+  app.get('/api/git/diff', processLimiter, async (req, res) => {
+    const profile = typeof req.query.profile === 'string' ? req.query.profile : defaultProfile();
+    // A supplied-but-malformed scope field (empty or repeated parameter,
+    // wrong type) is a client error; it must never fall through to the
+    // shared profile checkout.
+    const sessionIdRaw = req.query.sessionId;
+    if (sessionIdRaw !== undefined && (typeof sessionIdRaw !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(sessionIdRaw))) {
+      return res.status(400).json({ error: 'Invalid chat session identity' });
+    }
+    const nodeIdRaw = req.query.nodeId;
+    if (nodeIdRaw !== undefined && (typeof nodeIdRaw !== 'string' || !nodeIdRaw || nodeIdRaw.length > 128)) {
+      return res.status(400).json({ error: 'Invalid node identity' });
+    }
+    const baseRaw = req.query.base;
+    if (baseRaw !== undefined && typeof baseRaw !== 'string') return res.status(400).json({ error: 'Invalid base branch' });
+    const mode = req.query.mode === 'base' ? 'base' : req.query.mode === 'worktree' ? 'worktree' : null;
+    if (!mode) return res.status(400).json({ error: "mode must be 'worktree' or 'base'" });
+    const whitespace = req.query.w === '1' || req.query.w === 'true';
+    const sessionId = sessionIdRaw as string | undefined;
+    const nodeId = nodeIdRaw as string | undefined;
+    const base = baseRaw as string | undefined;
+    try {
+      // ponytail: diffs are read only where the worktree lives; a worker
+      // action for remote sessions is a follow-up. The session's own record
+      // decides where it lives, whatever node the request names.
+      const remoteOnly = () => res.status(409).json({ error: 'git_diff_remote_unavailable', message: 'Diff is not available for chats on another node yet.' });
+      const owner = sessionId ? getSession(profile, sessionId, chatSessionStoreOptions)?.nodeId : undefined;
+      if (owner && owner !== getCoordinatorIdentity(undefined, coordinatorPort).node_id) return remoteOnly();
+      const route = await chatRoute(profile, nodeId, undefined, false);
+      if (route.remote) return remoteOnly();
+      const target = await resolveGitTargetReadOnly(route.profileName, sessionId);
+      if (target.kind === 'error') return res.status(target.status).json({ error: target.error });
+      let result: object;
+      if (target.kind === 'read-only') {
+        result = { mode, branch: target.branch, base: null, patch: '', readOnly: true };
+      } else if (mode === 'worktree') {
+        result = { mode, base: null, ...await getWorktreeDiff(target.cwd, { whitespace }), whitespace };
+      } else {
+        result = { mode, ...await getBranchDiff(target.cwd, base, { whitespace }), whitespace };
+      }
+      const identity = getCoordinatorIdentity(undefined, coordinatorPort);
+      res.json({ ...result, ownerNodeId: route.nodeId ?? identity.node_id, ownerNodeName: route.nodeName ?? identity.display_name });
+    } catch (error) {
+      if (error instanceof GitDiffClientError) return res.status(400).json({ error: 'git_diff_failed', message: error.message });
+      res.status(502).json({ error: 'git_diff_failed', message: 'Failed to read git diff' });
     }
   });
 

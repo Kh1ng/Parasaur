@@ -17,10 +17,36 @@ import {
   FolderCog,
   CircleDot,
   Bot,
-  ChevronDown, Users } from 'lucide-react';
+  ChevronDown, Users, RotateCcw } from 'lucide-react';
 import { ProjectSwitcher } from './ProjectSwitcher.js';
 import { RepoLinksMenu } from './RepoLinksMenu.js';
+import { DEFAULT_THEME, isTheme } from '../lib/themes.js';
+import { useUiStore } from '../store/uiStore.js';
 import type { MainPage, Page, SideView } from '../lib/navigationState.js';
+import { MAIN_NAV } from '../lib/mainNav.js';
+
+/** The recovery control's own focus ring: the global one follows the theme
+ * accent, which a custom accent can hide. */
+const RESET_FOCUS = 'focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1e62b4]';
+
+/** Escape hatch for an applied custom theme, always present and always
+ * readable: solid fill and fixed colours, never theme tokens. */
+function ThemeResetButton() {
+  const { theme, setTheme } = useUiStore();
+  if (isTheme(theme)) return null;
+  return (
+    <button
+      type="button"
+      onClick={() => setTheme(DEFAULT_THEME)}
+      aria-label="Reset theme to built-in Dark"
+      title="Reset theme to built-in Dark"
+      style={{ backgroundColor: '#1e62b4', color: '#ffffff' }}
+      className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md ${RESET_FOCUS}`}
+    >
+      <RotateCcw size={14} aria-hidden="true" />
+    </button>
+  );
+}
 
 type NavItem<Id extends Page> = { id: Id; label: string; icon: typeof LayoutDashboard };
 /** A navbar entry: its own page, plus the pages shown as tabs under it. */
@@ -44,23 +70,30 @@ type NavbarProps = {
 
 export const FRONTEND_BUILD = `v${__GAH_VERSION__} (${__GAH_COMMIT__})`;
 
+/** Icons per destination; the structure itself lives in lib/mainNav.ts so the
+ * command registry can read it without importing this component. */
+const NAV_ICONS: Record<MainPage, typeof LayoutDashboard> = {
+  overview: LayoutDashboard,
+  agentpool: Users,
+  work: ListChecks,
+  kanban: KanbanSquare,
+  git: FolderGit2,
+  planning: Orbit,
+  telemetry: BarChart3,
+  quota: Gauge,
+  nodes: Server,
+  chat: MessageSquare
+};
+
 /** The top navbar: each entry fills the main panel. A group opens on its
  * first page and lists the rest as tabs above the page. */
-const mainItems: NavGroup[] = [
-  { id: 'overview', label: 'Overview', icon: LayoutDashboard },
-  { id: 'agentpool', label: 'Agents', icon: Users },
-  { id: 'work', label: 'Factory', icon: ListChecks },
-  { id: 'kanban', label: 'Kanban', icon: KanbanSquare },
-  { id: 'git', label: 'Projects', icon: FolderGit2, tabs: [
-    { id: 'git', label: 'Git', icon: GitBranch },
-    { id: 'planning', label: 'Planning', icon: Orbit }
-  ] },
-  { id: 'telemetry', label: 'Usage', icon: BarChart3, menu: true, tabs: [
-    { id: 'telemetry', label: 'Telemetry', icon: BarChart3 },
-    { id: 'quota', label: 'Quota', icon: Gauge }
-  ] },
-  { id: 'nodes', label: 'Fleet', icon: Server }
-];
+const mainItems: NavGroup[] = MAIN_NAV.map((entry) => ({
+  id: entry.id,
+  label: entry.label,
+  icon: NAV_ICONS[entry.id],
+  menu: entry.id === 'telemetry',
+  tabs: entry.tabs?.map((tab) => ({ id: tab.id, label: tab.label, icon: NAV_ICONS[tab.id] }))
+}));
 
 const groupOf = (page: MainPage) => mainItems.find((group) => group.id === page || group.tabs?.some((tab) => tab.id === page));
 
@@ -252,6 +285,7 @@ export function Navbar({ currentPage, sideView, onPageChange, activityUnreadCoun
             Chat
           </button>
           {actions}
+          <ThemeResetButton />
           <p className="hidden font-mono text-[10px] text-muted lg:block" data-testid="frontend-build">{FRONTEND_BUILD}</p>
           <button
             onClick={() => setDrawerOpen(true)}
@@ -291,6 +325,7 @@ export function Navbar({ currentPage, sideView, onPageChange, activityUnreadCoun
           >
             <X size={18} aria-hidden="true" />
           </button>
+          <ThemeResetButton />
         </div>
         <nav className="flex flex-col gap-0.5" aria-label="Primary">
           {[...items.flatMap((item): NavItem<Page>[] => (item.menu ? item.tabs! : [item])), chatItem, ...sideItems].map((item: NavItem<Page>) => {

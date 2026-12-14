@@ -17,11 +17,16 @@ import { WorkingNowMenu } from './components/WorkingNowMenu.js';
 import { workingNow } from './lib/kanbanBoard.js';
 import { busySubscriptionIds, subscriptionUsage } from './lib/subscriptionUsage.js';
 import { useGahStore } from './store/gahStore.js';
-import { Maximize2, PanelRight, X } from 'lucide-react';
+import { Command, Maximize2, PanelRight, X } from 'lucide-react';
 import { WorkDetailDrawer } from './components/WorkDetailDrawer.js';
 import { generateProviderInstanceId } from '@git-agent-harness/shared';
 import { useUiStore } from './store/uiStore.js';
 import type { EmbedContext } from './lib/embed.js';
+import { createCommands, type CommandWhen } from './lib/commands.js';
+import { formatCombo, isMacPlatform, resolveBindings } from './lib/shortcuts.js';
+import { useShortcuts } from './hooks/useShortcuts.js';
+import { CommandPalette } from './components/CommandPalette.js';
+import { ShortcutsHelpDialog } from './components/ShortcutsHelpDialog.js';
 
 const AgentsPage = lazy(() => import('./pages/AgentsPage.js').then((module) => ({ default: module.AgentsPage })));
 const WorkPage = lazy(() => import('./pages/WorkPage.js').then((module) => ({ default: module.WorkPage })));
@@ -80,6 +85,12 @@ export function App({ standaloneEmbedContext = null }: { /** A standalone link (
   const profileOverride = useUiStore((state) => state.profileOverride);
   const requestAction = useUiStore((state) => state.requestAction);
   const notificationPopups = useUiStore((state) => state.notificationPopups);
+  const shortcutRemaps = useUiStore((state) => state.shortcutRemaps);
+  const shortcutsHelpOpen = useUiStore((state) => state.shortcutsHelpOpen);
+  const setShortcutsHelpOpen = useUiStore((state) => state.setShortcutsHelpOpen);
+  const issueChatCommand = useUiStore((state) => state.issueChatCommand);
+  const chatTurnRunning = useUiStore((state) => state.chatTurnRunning);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const { isConnected, isConnecting, sessions, liveActivity, activityUnreadCount, profile, sendMessage, activityRevision, reconnectSeq, controllerActivity } = useWebSocket();
   useEffect(() => {
     if (!linkedSessionId) return;
@@ -156,6 +167,33 @@ export function App({ standaloneEmbedContext = null }: { /** A standalone link (
     setCurrentPage(expanded ? 'chat' : pageBehindChat);
     setChatDocked(!expanded);
   };
+  // The one command registry (lib/commands.ts) wired to this shell; a single
+  // window keydown listener (hooks/useShortcuts.ts) dispatches it.
+  const ensureChat = () => { if (currentPage !== 'chat' && !chatDocked) navigate('chat'); };
+  const commands = createCommands({
+    togglePalette: () => setPaletteOpen((open) => !open),
+    toggleShortcutsHelp: () => setShortcutsHelpOpen(!shortcutsHelpOpen),
+    navigate,
+    ensureChat,
+    toggleChat,
+    // Chat commands are bound to the project they were issued for; a chat page
+    // showing another project drops them instead of running them there.
+    issueChatCommand: (kind) => issueChatCommand(kind, activeProfile ?? 'gah')
+  });
+  // A queued chat command dies with the chat view that was meant to run it.
+  const chatVisible = currentPage === 'chat' || chatDocked;
+  const clearChatCommand = useUiStore((state) => state.clearChatCommand);
+  useEffect(() => { if (!chatVisible) clearChatCommand(); }, [chatVisible, clearChatCommand]);
+  const isMac = useMemo(() => isMacPlatform(), []);
+  const when: CommandWhen = {
+    turnRunning: chatTurnRunning,
+    embedActive: embedContext !== null
+  };
+  useShortcuts({ commands, remaps: shortcutRemaps, when, isMac });
+  const paletteBinding = useMemo(() => {
+    const resolved = resolveBindings(commands, shortcutRemaps)['palette.open'];
+    return resolved ? formatCombo(resolved, isMac) : null;
+  }, [commands, shortcutRemaps, isMac]);
   const redispatch = ({ profile, repo, workId, backend }: { profile: string; repo: string; workId: string; backend: Parameters<typeof generateProviderInstanceId>[0] }) => sendMessage({
     type: 'session.start',
     requestId: `redispatch_${Date.now()}`,
@@ -244,7 +282,7 @@ export function App({ standaloneEmbedContext = null }: { /** A standalone link (
       <Navbar currentPage={currentPage} sideView={sideView} onPageChange={navigate} activityUnreadCount={activityUnreadCount}
         chatOpen={isChatPage || chatDocked} onChatToggle={toggleChat}
         onImportProject={openImportProject} onCreateProject={openCreateProject}
-        actions={<>{!noProjects && <WorkingNowMenu jobs={working.jobs} agents={working.agents} unavailable={statusUnavailable} onOpenBoard={() => navigate('kanban')} />}<SubscriptionUsageMenu subscriptions={subscriptions} busy={busySubscriptions} unavailable={Boolean(quota.error)} onOpenQuota={() => navigate('quota')} /><NotificationsMenu liveActivity={liveActivity} muted={sideView === 'events'} unreadCount={activityUnreadCount} revision={activityRevision} autoPopup={notificationPopups} /></>} />
+        actions={<><button type="button" id="command-palette-button" onClick={() => setPaletteOpen(true)} className="activity-bar-button hidden lg:flex" aria-label="Open command palette" title={paletteBinding ? `Command palette (${paletteBinding})` : 'Command palette'}><Command size={16} aria-hidden="true" /></button>{!noProjects && <WorkingNowMenu jobs={working.jobs} agents={working.agents} unavailable={statusUnavailable} onOpenBoard={() => navigate('kanban')} />}<SubscriptionUsageMenu subscriptions={subscriptions} busy={busySubscriptions} unavailable={Boolean(quota.error)} onOpenQuota={() => navigate('quota')} /><NotificationsMenu liveActivity={liveActivity} muted={sideView === 'events'} unreadCount={activityUnreadCount} revision={activityRevision} autoPopup={notificationPopups} /></>} />
 
       {/* Left to right: icon strip, sidebar view, main panel, chat sidebar. */}
       <div className="flex min-h-0 flex-1">
@@ -296,6 +334,9 @@ export function App({ standaloneEmbedContext = null }: { /** A standalone link (
         <SessionDetailModal session={selectedSession} onClose={() => setSelectedSession(null)} />
       )}
       {selectedWorkId && workDetail(selectedWorkId, () => setSelectedWorkId(null))}
+      <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} commands={commands} remaps={shortcutRemaps}
+        when={when} embedActive={embedContext !== null} onOpenChat={ensureChat} />
+      <ShortcutsHelpDialog open={shortcutsHelpOpen} onClose={() => setShortcutsHelpOpen(false)} commands={commands} remaps={shortcutRemaps} />
     </div>
   );
 }

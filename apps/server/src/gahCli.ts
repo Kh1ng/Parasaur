@@ -196,9 +196,36 @@ export function runReceiveNativeResult(options: { bindingFile: string; receiptFi
 }
 
 export interface NativeJobRequest {args:Record<string,unknown>}
-export function runPlanNativeJob(request:NativeJobRequest,catalog:import('@git-agent-harness/contracts').NativeWorkerCatalog,config?:string):Promise<NativeJobRequest> {
+export interface NativeSkippedRoute {
+  backend:string;
+  backend_instance:string|null;
+  model:string|null;
+  reason:string;
+  unavailable_until:string|null;
+}
+export type NativeRouteRefusal=
+  | {kind:'no_eligible_backend';preferred_backend:string;preferred_model:string|null;skipped:NativeSkippedRoute[];earliest_reset:string|null}
+  | {kind:'approval_required';backend:string;backend_instance:string|null;model:string|null;skipped:NativeSkippedRoute[]};
+function describeNativeRouteRefusal(routeError:NativeRouteRefusal):string {
+  const skipped=routeError.skipped.map(route=>
+    `${route.backend}${route.model?`/${route.model}`:''}: ${route.reason}${route.unavailable_until?` until ${route.unavailable_until}`:''}`
+  ).join(', ');
+  if(routeError.kind==='approval_required') {
+    return `operator approval required before using paid route ${routeError.backend}${routeError.model?`/${routeError.model}`:''}${skipped?`; skipped: ${skipped}`:''}`;
+  }
+  return `no eligible backend available for preferred ${routeError.preferred_backend}${routeError.preferred_model?`/${routeError.preferred_model}`:''}${skipped?`; skipped: ${skipped}`:''}${routeError.earliest_reset?`; earliest reset: ${routeError.earliest_reset}`:''}`;
+}
+export class NativeRouteRefusalError extends Error {
+  /** `runId`: the central run the refusal belongs to (a cancelled start cooling down). */
+  constructor(readonly routeError:NativeRouteRefusal,readonly runId?:string) {
+    super(describeNativeRouteRefusal(routeError));
+  }
+}
+export async function runPlanNativeJob(request:NativeJobRequest,catalog:import('@git-agent-harness/contracts').NativeWorkerCatalog,config?:string):Promise<NativeJobRequest> {
   const path=getConfigPath(config??process.env.PARASAUR_CONFIG_PATH??process.env.PARASAUR_CONFIG);
-  return runJsonCommand(['native-handoff','plan',...(path?['--config-path',path]:[])],path,false,JSON.stringify({request,catalog}),8*1024*1024);
+  const result=await runJsonCommand<NativeJobRequest|{routing_refusal:NativeRouteRefusal}>(['native-handoff','plan',...(path?['--config-path',path]:[])],path,false,JSON.stringify({request,catalog}),8*1024*1024);
+  if ('routing_refusal' in result) throw new NativeRouteRefusalError(result.routing_refusal);
+  return result;
 }
 export function runPrepareNativeJob(options:{requestFile:string;output:string;nodeId:string;centralUrl:string;config?:string}):Promise<import('./nativeDispatchBroker.js').NativeDispatchBinding> {
   const path=getConfigPath(options.config??process.env.PARASAUR_CONFIG_PATH??process.env.PARASAUR_CONFIG);
