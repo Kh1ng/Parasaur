@@ -565,3 +565,12 @@
 .quota-page h2 { font-size: 1.875rem; line-height: 1.2; letter-spacing: -.025em; }
 @media (max-width: 639px) { .quota-page h2 { font-size: 1.5rem; } }
 .quota-summary-secondary { display: flex; justify-content: space-between; flex-wrap: wrap; gap: .25rem .5rem; margin-top: .8rem; padding-top: .6rem; border-top: 1px solid rgb(var(--border-subtle)); }
+
+.mobile-bottom-nav {
+  padding-bottom: env(safe-area-inset-bottom);
+}
+@media (max-height: 500px) {
+  .mobile-bottom-nav {
+    display: none;
+  }
+}

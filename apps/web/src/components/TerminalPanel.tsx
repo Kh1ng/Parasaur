@@ -5,6 +5,7 @@ import '@xterm/xterm/css/xterm.css';
 import type { ClientMessage, ServerMessage } from '@git-agent-harness/contracts';
 import { useWebSocket } from '../ws/WebSocketContext.js';
 import { randomRequestKey } from '../api/client.js';
+import { MobileTerminalKeys } from './MobileTerminalKeys.js';
 
 // The server attaches each socket once per shell, even if multiple panel
 // effects open it. Keep the attachment until the last panel releases it.
@@ -21,6 +22,7 @@ export function TerminalPanel({ profile, sessionId }: { profile: string; session
   const [status, setStatus] = useState<string | null>('Connecting…');
   const [generation, setGeneration] = useState(0);
   const endShell = useRef<(() => void) | null>(null);
+  const sendInput = useRef<((data: string) => void) | null>(null);
 
   useEffect(() => {
     if (!socket || !host.current) return;
@@ -43,6 +45,7 @@ export function TerminalPanel({ profile, sessionId }: { profile: string; session
     let reattach: ReturnType<typeof setTimeout> | undefined;
     const send = (message: ClientMessage) => { if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message)); };
     endShell.current = () => { if (terminalId) send({ type: 'terminal.close', terminalId }); };
+    sendInput.current = (data) => { if (terminalId) send({ type: 'terminal.input', terminalId, data }); };
     setStatus('Connecting…');
     const onMessage = (event: MessageEvent) => {
       const message = JSON.parse(event.data) as ServerMessage;
@@ -104,6 +107,7 @@ export function TerminalPanel({ profile, sessionId }: { profile: string; session
       observer.disconnect();
       clearTimeout(reattach);
       endShell.current = null;
+      sendInput.current = null;
       input.dispose();
       resize.dispose();
       term.dispose();
@@ -126,6 +130,7 @@ export function TerminalPanel({ profile, sessionId }: { profile: string; session
           </p>
         )}
       </div>
+      <MobileTerminalKeys disabled={status !== null} onKey={(seq) => sendInput.current?.(seq)} />
       {status === 'Shell ended.' ? (
         <button type="button" onClick={() => setGeneration((n) => n + 1)} className="btn-secondary text-xs self-start">Start a new shell</button>
       ) : (

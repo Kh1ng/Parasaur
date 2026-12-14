@@ -28,6 +28,7 @@ import { AttentionTable, attentionRows } from '../components/AttentionTable.js';
 import { LiveAgentsCard } from '../components/LiveAgentsCard.js';
 import type { WatchableRun } from '../components/AgentLiveView.js';
 import { NonFactoryAgentsCard } from '../components/NonFactoryAgentsCard.js';
+import { MobileControlBar } from '../components/MobileControlBar.js';
 
 type OverviewPageProps = {
   sessions: Session[];
@@ -182,6 +183,16 @@ export function OverviewPage({ sessions, onNavigate, onOpenWork = () => {}, onWa
       {profile && loopDecision.key === profile && !loopDecision.loading && !decisionError && !lastDecision && (
         <p className="text-sm text-secondary">No factory decision recorded in the last 24 hours.</p>
       )}
+
+      <MobileControlBar
+        loopRunning={loopRunning}
+        loopBusy={loopAction.pending || loopStatus.loading}
+        canToggleLoop={Boolean(profile && loopKnown)}
+        activeWorkers={activeWorkCount}
+        attentionCount={attention.length + needsReviewMrs.length}
+        onToggleLoop={toggleLoop}
+        onNavigate={onNavigate}
+      />
 
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
         <StatTile label="Tasks (7d)" value={formatCount(usage?.entries)} icon={ListChecks} />
