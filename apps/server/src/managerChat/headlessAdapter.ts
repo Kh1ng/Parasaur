@@ -497,7 +497,16 @@ const VIBE_STDIN_BRIDGE = [
   'import sys',
   'prompt = sys.stdin.buffer.read().decode("utf-8", "replace")',
   'sys.argv = ["vibe", "-p", prompt, "--output", "text"]',
-  'from vibe.cli.entrypoint import main',
+  'try:',
+  '    from vibe.cli.launcher import main',
+  'except ModuleNotFoundError as exc:',
+  '    if exc.name not in ("vibe.cli.launcher", "vibe.cli", "vibe"):',
+  '        raise',
+  '    try:',
+  '        from vibe.cli.entrypoint import main',
+  '    except ModuleNotFoundError:',
+  '        sys.stderr.write("Unsupported Vibe installation: neither vibe.cli.launcher nor vibe.cli.entrypoint is available.\\n")',
+  '        sys.exit(1)',
   'sys.exit(main())'
 ].join('\n');
 
@@ -858,6 +867,16 @@ function planHeadlessTool(displayName: string, name: string, args: Record<string
   if (!isInsideWorkingDirectory(resolved, cwd)) {
     throw new Error(`${displayName} requested to read "${requested}", which resolves outside this conversation's working directory (${cwd}).`);
   }
+  const realCwd = realpathSync(cwd);
+  try {
+    const realTarget = realpathSync(resolved);
+    if (!isInsideWorkingDirectory(realTarget, realCwd)) {
+      throw new Error(`${displayName} requested to read "${requested}", which resolves outside this conversation's working directory (${cwd}).`);
+    }
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('resolves outside')) throw error;
+    // Nonexistent targets still fail inside run() after permission handling; only reject symlink escapes here.
+  }
   return {
     title: `Read ${resolved}`,
     kind: 'read',
@@ -865,8 +884,13 @@ function planHeadlessTool(displayName: string, name: string, args: Record<string
     run: async () => {
       let content: Buffer;
       try {
-        content = readFileSync(resolved);
+        const realTarget = realpathSync(resolved);
+        if (!isInsideWorkingDirectory(realTarget, realCwd)) {
+          throw new Error(`${displayName} requested to read "${requested}", which resolves outside this conversation's working directory (${cwd}).`);
+        }
+        content = readFileSync(realTarget);
       } catch (error) {
+        if (error instanceof Error && error.message.includes('resolves outside')) throw error;
         const detail = error instanceof Error ? error.message : String(error);
         throw new Error(`${displayName} requested to read "${resolved}" but the read failed: ${detail}`);
       }

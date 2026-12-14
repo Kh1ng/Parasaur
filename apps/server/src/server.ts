@@ -2216,6 +2216,7 @@ export function createServer(
         modelOverrides: current.modelOverrides,
         reasoningEffortOverrides: current.reasoningEffortOverrides,
         helperRoutes,
+        quotaRoutes: current.quotaRoutes,
         permissionMode
       });
       res.json({ success: true });
@@ -2246,7 +2247,7 @@ export function createServer(
     }
   });
 
-  app.post('/api/manager-chat/wake', async (req, res) => {
+  app.post('/api/manager-chat/wake', requireOwner, async (req, res) => {
     const manager = typeof req.body?.manager === 'string' ? req.body.manager : '';
     const repoId = typeof req.body?.repoId === 'string' ? req.body.repoId : '';
     const instruction = typeof req.body?.instruction === 'string' ? req.body.instruction : '';
