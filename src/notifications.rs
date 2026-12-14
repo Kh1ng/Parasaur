@@ -863,6 +863,8 @@ fn terminal_failure_cache_key(
     )
 }
 
+const MAX_TERMINAL_FAILURE_CACHE_ENTRIES: usize = 2048;
+
 fn cache_terminal_failure_record(
     cfg: &GahConfig,
     profile: &str,
@@ -873,6 +875,9 @@ fn cache_terminal_failure_record(
     let mut cache = terminal_failure_state_cache()
         .lock()
         .unwrap_or_else(|err| err.into_inner());
+    if !cache.contains_key(&key) && cache.len() >= MAX_TERMINAL_FAILURE_CACHE_ENTRIES {
+        cache.clear();
+    }
     cache.insert(key, failure);
 }
 
