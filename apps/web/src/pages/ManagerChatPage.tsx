@@ -2281,6 +2281,23 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
           title="New chat: choose project, node, and provider/model — starts in a fresh worktree">
           <Plus size={15} aria-hidden="true" /><span className="hidden sm:inline">New chat</span>
         </button>
+        <button
+          type="button"
+          onClick={() => setInteractionMode((mode) => mode === 'plan' ? 'build' : 'plan')}
+          aria-pressed={interactionMode === 'plan'}
+          data-testid="plan-mode-toggle"
+          title={interactionMode === 'plan'
+            ? 'Plan mode (read-only planning — click to switch back to Build mode)'
+            : 'Build mode (click to switch to read-only Plan mode)'}
+          className={`shrink-0 !px-2.5 text-xs ${
+            interactionMode === 'plan'
+              ? 'btn-secondary border-accent bg-accent/15 text-accent'
+              : 'btn-secondary'
+          }`}
+        >
+          <ClipboardList size={15} aria-hidden="true" />
+          <span className="hidden md:inline">{interactionMode === 'plan' ? 'Plan' : 'Build'}</span>
+        </button>
         <button type="button" ref={findButtonRef} onClick={() => {
           const next = !findOpen;
           setFindOpen(next);
@@ -3003,23 +3020,6 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
                     ? 'Attachments are not available for chats on another node'
                     : 'Attach images (PNG, JPEG, GIF, WebP) or text files')}
             />
-            <button
-              type="button"
-              onClick={() => setInteractionMode((mode) => mode === 'plan' ? 'build' : 'plan')}
-              aria-pressed={interactionMode === 'plan'}
-              data-testid="plan-mode-toggle"
-              title={interactionMode === 'plan'
-                ? 'Plan mode (read-only planning — click to switch back to Build mode)'
-                : 'Build mode (click to switch to read-only Plan mode)'}
-              className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-md border px-2 text-xs font-medium transition-colors ${
-                interactionMode === 'plan'
-                  ? 'border-accent bg-accent/15 text-accent'
-                  : 'border-subtle bg-card text-secondary hover:bg-overlay/5 hover:text-primary'
-              }`}
-            >
-              <ClipboardList size={12} aria-hidden="true" />
-              <span>{interactionMode === 'plan' ? 'Plan' : 'Build'}</span>
-            </button>
             {composerPicker && <ProviderPicker {...composerPicker} />}
             <ChatNodePicker compact {...nodeSnapshot} value={chosenNode} disabled={turnBusy || !isConnected || backendChanging || modelChanging || reasoningEffortChanging || sessionSelectionChanging}
               onChange={nodeId => setNodeChoice({ profile, sessionId, nodeId })} />
@@ -3046,16 +3046,18 @@ export function ManagerChatPage({ docked = false, onNavigate, onOpenWork, gitlab
             <div className="flex shrink-0 items-center gap-1.5">
               {turnBusy && (
                 <>
-                  <button
-                    type="button"
-                    onClick={handleQueueDraft}
-                    disabled={!isConnected || !draft.trim() || sendBlocked}
-                    className="btn-secondary !px-2.5 max-sm:!min-h-11 max-sm:!min-w-11 disabled:opacity-40"
-                    aria-label="Queue message"
-                    title="Queue this message to run after the current turn finishes"
-                  >
-                    <ListPlus size={14} aria-hidden="true" />
-                  </button>
+                  {draft.trim().length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleQueueDraft}
+                      disabled={!isConnected || sendBlocked}
+                      className="btn-secondary !px-2.5 max-sm:!min-h-11 max-sm:!min-w-11 disabled:opacity-40"
+                      aria-label="Queue message"
+                      title="Queue this message to run after the current turn finishes"
+                    >
+                      <ListPlus size={14} aria-hidden="true" />
+                    </button>
+                  )}
                   <button
                     onClick={handleCancel}
                     className="btn-secondary !px-2.5 max-sm:!min-h-11 max-sm:!min-w-11"
