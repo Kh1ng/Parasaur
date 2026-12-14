@@ -9,7 +9,7 @@ import { constants, lstatSync, realpathSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import type { GitReviewState } from '@git-agent-harness/contracts';
+import type { ChatPrCheckItem, ChatPrChecksSummary, GitReviewState } from '@git-agent-harness/contracts';
 import { AsyncTtlCache } from './asyncTtlCache.js';
 
 const DEFAULT_GIT_CACHE_TTL_MS = 15_000; // 15 seconds TTL for git data
@@ -459,6 +459,94 @@ export function getReviewChangesForHelper(cwd: string, requestedBase?: string) {
 
 export function getReviewHelperPatch(cwd: string, requestedBase?: string): string {
   return getReviewChangesForHelper(cwd, requestedBase).patch;
+}
+
+const prChecksCache = new AsyncTtlCache<string, ChatPrChecksSummary>(DEFAULT_GIT_CACHE_TTL_MS);
+
+/** Pure parser for GitHub `gh pr view --json number,title,url,headRefName,statusCheckRollup`. */
+export function parseGhPrChecksJson(raw: string, fallbackBranch: string | null): ChatPrChecksSummary {
+  const empty: ChatPrChecksSummary = { prNumber: null, prTitle: null, prUrl: null, branch: fallbackBranch, checks: [], passed: 0, failed: 0, pending: 0 };
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(raw) as Record<string, unknown>;
+  } catch {
+    return empty;
+  }
+  if (!parsed || typeof parsed !== 'object') return empty;
+  const rollup = Array.isArray(parsed.statusCheckRollup) ? parsed.statusCheckRollup : [];
+  const checks: ChatPrCheckItem[] = [];
+  let passed = 0;
+  let failed = 0;
+  let pending = 0;
+  for (const item of rollup) {
+    if (!item || typeof item !== 'object') continue;
+    const entry = item as Record<string, unknown>;
+    const name = typeof entry.name === 'string' ? entry.name : typeof entry.context === 'string' ? entry.context : null;
+    if (!name) continue;
+    const conclusion = typeof entry.conclusion === 'string' ? entry.conclusion.toUpperCase() : '';
+    const state = typeof entry.state === 'string' ? entry.state.toUpperCase() : '';
+    const statusRaw = typeof entry.status === 'string' ? entry.status.toUpperCase() : '';
+    let status: ChatPrCheckItem['status'] = 'pending';
+    if (conclusion === 'SUCCESS' || state === 'SUCCESS') {
+      status = 'pass';
+      passed += 1;
+    } else if (
+      conclusion === 'FAILURE' || conclusion === 'ERROR' || conclusion === 'TIMED_OUT'
+      || conclusion === 'STARTUP_FAILURE' || conclusion === 'ACTION_REQUIRED' || conclusion === 'CANCELLED'
+      || state === 'FAILURE' || state === 'ERROR'
+    ) {
+      status = 'fail';
+      failed += 1;
+    } else if (conclusion === 'SKIPPED' || conclusion === 'NEUTRAL') {
+      status = 'skipped';
+    } else if (statusRaw === 'COMPLETED' && !conclusion) {
+      status = 'pass';
+      passed += 1;
+    } else {
+      status = 'pending';
+      pending += 1;
+    }
+    const url = typeof entry.detailsUrl === 'string' ? entry.detailsUrl
+      : typeof entry.targetUrl === 'string' ? entry.targetUrl : null;
+    const workflow = typeof entry.workflowName === 'string' ? entry.workflowName : null;
+    checks.push({ name, status, url, workflow });
+  }
+  return {
+    prNumber: typeof parsed.number === 'number' ? parsed.number : null,
+    prTitle: typeof parsed.title === 'string' ? parsed.title : null,
+    prUrl: typeof parsed.url === 'string' ? parsed.url : null,
+    branch: typeof parsed.headRefName === 'string' ? parsed.headRefName : fallbackBranch,
+    checks,
+    passed,
+    failed,
+    pending
+  };
+}
+
+/** Fetches live PR CI check rollup for a branch using `gh pr view`. Degrades
+ * cleanly to an empty summary if no PR exists or `gh` is unavailable. */
+export async function getPrChecksForBranch(cwd: string, explicitBranch?: string | null): Promise<ChatPrChecksSummary> {
+  let branch = explicitBranch?.trim() || null;
+  if (!branch) {
+    const out = gitInDir(cwd, ['branch', '--show-current']);
+    branch = out.ok && out.out.trim() ? out.out.trim() : null;
+  }
+  if (!branch || branch.startsWith('-')) {
+    return { prNumber: null, prTitle: null, prUrl: null, branch: null, checks: [], passed: 0, failed: 0, pending: 0 };
+  }
+  const cacheKey = `${cwd}\0${branch}`;
+  return prChecksCache.get(cacheKey, async () => {
+    try {
+      const { stdout } = await promisify(execFile)(
+        'gh',
+        ['pr', 'view', branch!, '--json', 'number,title,url,headRefName,statusCheckRollup'],
+        { cwd, timeout: SUBPROCESS_TIMEOUT_MS, maxBuffer: MAX_OUTPUT_BYTES }
+      );
+      return parseGhPrChecksJson(stdout, branch);
+    } catch {
+      return { prNumber: null, prTitle: null, prUrl: null, branch, checks: [], passed: 0, failed: 0, pending: 0 };
+    }
+  });
 }
 
 function reviewBase(cwd: string, requested?: string): { base: string; ref: string } {

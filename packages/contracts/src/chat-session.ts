@@ -480,6 +480,12 @@ export interface ChatSessionSummary {
   outcome: 'live' | 'archived' | 'settled';
   settledAt: number | null;
   settledReason: 'merged' | 'closed' | 'delivered' | null;
+  /** Pinned/starred in the chat rail so it stays at the top of the project's list. */
+  pinned?: boolean;
+  /** Source session id when this chat was forked from an existing conversation. */
+  forkedFromSessionId?: string;
+  /** Shared group id linking parallel multi-model comparison chats. */
+  compareGroupId?: string;
 }
 
 /** One project's chat sessions for the cross-project picker: the profile
@@ -635,6 +641,24 @@ export interface ChatPrStartResult {
   /** True when a live session for this PR already existed and was
    * returned as-is (idempotent open). */
   existing: boolean;
+}
+
+export interface ChatPrCheckItem {
+  name: string;
+  status: 'pass' | 'fail' | 'pending' | 'skipped';
+  url: string | null;
+  workflow?: string | null;
+}
+
+export interface ChatPrChecksSummary {
+  prNumber: number | null;
+  prTitle: string | null;
+  prUrl: string | null;
+  branch: string | null;
+  checks: ChatPrCheckItem[];
+  passed: number;
+  failed: number;
+  pending: number;
 }
 
 export interface ChatRewindResult {

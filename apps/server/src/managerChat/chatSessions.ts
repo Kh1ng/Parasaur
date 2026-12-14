@@ -22,7 +22,7 @@ import { randomBytes } from 'node:crypto';
 import { dirname, join, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import type { ChatProfileStorage, ChatSessionSummary, ProfileSummary } from '@git-agent-harness/contracts';
-import { appendEvents, readLog } from './sessionLog.js';
+import { appendEvents, readLog, visibleEvents } from './sessionLog.js';
 import { parsePermissionMode } from './permissionPolicy.js';
 import { removeChatAttachments } from './chatAttachments.js';
 
@@ -218,6 +218,14 @@ export interface CreateSessionInput {
   /** Worktree-less session (PR chats): no branch is created and no
    * worktree materialized; turns run in the profile checkout. */
   worktree?: boolean;
+  /** Optional git ref/branch to start the new worktree branch from (default: HEAD). */
+  baseBranch?: string;
+  /** Optional compare-group id linking parallel multi-model comparison chats. */
+  compareGroupId?: string;
+  /** Optional source session id when forked from an existing session. */
+  forkedFromSessionId?: string;
+  /** Optional pinned flag. */
+  pinned?: boolean;
 }
 
 /**
@@ -251,10 +259,13 @@ export async function createSession(input: CreateSessionInput, opts?: ChatSessio
     archivedAt: null,
     outcome: 'live',
     settledAt: null,
-    settledReason: null
+    settledReason: null,
+    ...(input.pinned ? { pinned: true } : {}),
+    ...(input.forkedFromSessionId ? { forkedFromSessionId: input.forkedFromSessionId } : {}),
+    ...(input.compareGroupId ? { compareGroupId: input.compareGroupId } : {})
   };
 
-  if (input.worktree !== false) await createWorkspace(record, profileInfo);
+  if (input.worktree !== false) await createWorkspace(record, profileInfo, input.baseBranch);
 
   const sessions = readIndex(profile, opts);
   sessions.push(record);
@@ -263,14 +274,85 @@ export async function createSession(input: CreateSessionInput, opts?: ChatSessio
 }
 
 /** Materialize a new node-local branch without replacing conversation metadata. */
-export async function createWorkspace(record: ChatSessionSummary, profileInfo: Pick<ProfileSummary, 'local_path' | 'worktree_base' | 'repo_id'>): Promise<void> {
+export async function createWorkspace(
+  record: ChatSessionSummary,
+  profileInfo: Pick<ProfileSummary, 'local_path' | 'worktree_base' | 'repo_id'>,
+  baseBranch?: string
+): Promise<void> {
   if (!existsSync(profileInfo.local_path)) throw new Error('Profile checkout is not available on this node.');
   if (profileInfo.worktree_base.trim().length > 0) {
     const dir = sessionWorktreePath(profileInfo.worktree_base, profileInfo.repo_id, record.id);
     mkdirSync(profileInfo.worktree_base, { recursive: true });
-    await git(profileInfo.local_path, 'worktree', 'add', '-b', record.branch, dir);
+    const startPoint = baseBranch?.trim();
+    if (startPoint) {
+      if (startPoint.startsWith('-')) throw new Error('Invalid base branch');
+      await git(profileInfo.local_path, 'check-ref-format', '--branch', startPoint.replace(/^origin\//, '')).catch(() => {
+        throw new Error(`Invalid base branch '${startPoint}'`);
+      });
+      await git(profileInfo.local_path, 'worktree', 'add', '-b', record.branch, dir, startPoint);
+    } else {
+      await git(profileInfo.local_path, 'worktree', 'add', '-b', record.branch, dir);
+    }
     record.worktreePath = dir;
   }
+}
+
+export interface ForkSessionInput {
+  profile: string;
+  sourceSessionId: string;
+  profileInfo: Pick<ProfileSummary, 'repo_id' | 'local_path' | 'worktree_base'>;
+  title?: string;
+  /** Copy events only up to this turn number (inclusive). Absent = copy full visible transcript. */
+  upToTurn?: number;
+  backend?: string;
+  model?: string | null;
+}
+
+/** Forks an existing live chat session into a sibling worktree branched from
+ * the source session's current branch, copying visible transcript events up to
+ * `upToTurn` (or the full visible history). */
+export async function forkSession(input: ForkSessionInput, opts?: ChatSessionStoreOptions): Promise<ChatSessionSummary> {
+  const source = getSession(input.profile, input.sourceSessionId, opts);
+  if (!source) throw new Error(`No chat session '${input.sourceSessionId}' for profile '${input.profile}'`);
+  if (source.archivedAt !== null) throw new Error(`Chat session '${input.sourceSessionId}' is archived`);
+
+  let baseRef: string | undefined;
+  if (source.branch) {
+    try {
+      await git(input.profileInfo.local_path, 'rev-parse', '--verify', '--quiet', `refs/heads/${source.branch}`);
+      baseRef = source.branch;
+    } catch {
+      baseRef = undefined;
+    }
+  }
+
+  const baseTitle = source.title?.trim() || 'Chat';
+  const title = input.title?.trim() || `${baseTitle} (fork)`;
+  const forked = await createSession({
+    profile: input.profile,
+    profileInfo: input.profileInfo,
+    backend: input.backend ?? source.backend,
+    backendInstance: source.backendInstance ?? null,
+    model: input.model !== undefined ? input.model : source.model,
+    reasoningEffort: source.reasoningEffort,
+    title,
+    worktree: source.worktreePath !== null,
+    baseBranch: baseRef,
+    forkedFromSessionId: source.id
+  }, opts);
+
+  const logBase = { stateDir: stateBase(opts) };
+  const sourceEvents = visibleEvents(readLog(input.profile, { ...logBase, sessionId: source.id }));
+  const filtered = sourceEvents.filter((event) => {
+    if (event.type === 'session/settled') return false;
+    if (input.upToTurn !== undefined && event.turn > 0 && event.turn > input.upToTurn) return false;
+    return true;
+  });
+  if (filtered.length > 0) {
+    const copied = filtered.map((event, index) => ({ ...event, seq: index + 1 }));
+    appendEvents(input.profile, copied, { ...logBase, sessionId: forked.id });
+  }
+  return forked;
 }
 
 /** Commit dirty chat work with an explicit audit commit and publish the
@@ -378,7 +460,7 @@ export function getSession(profile: string, sessionId: string, opts?: ChatSessio
 export function updateSession(
   profile: string,
   sessionId: string,
-  patch: { backend?: string; backendInstance?: string | null; model?: string | null; reasoningEffort?: string | null; title?: string; titleSuggestion?: ChatSessionSummary['titleSuggestion']; quotaHandoff?: ChatSessionSummary['quotaHandoff']; permissionMode?: ChatSessionSummary['permissionMode']; permissionModeChange?: ChatSessionSummary['permissionModeChange'] },
+  patch: { backend?: string; backendInstance?: string | null; model?: string | null; reasoningEffort?: string | null; title?: string; pinned?: boolean; titleSuggestion?: ChatSessionSummary['titleSuggestion']; quotaHandoff?: ChatSessionSummary['quotaHandoff']; permissionMode?: ChatSessionSummary['permissionMode']; permissionModeChange?: ChatSessionSummary['permissionModeChange'] },
   opts?: ChatSessionStoreOptions
 ): ChatSessionSummary {
   const sessions = readIndex(profile, opts);
@@ -395,6 +477,7 @@ export function updateSession(
     else session.permissionMode = patch.permissionMode;
     session.permissionModeChange = patch.permissionModeChange;
   }
+  if (patch.pinned !== undefined) session.pinned = patch.pinned;
   if (patch.title !== undefined) {
     session.title = patch.title;
     session.titleSuggestion = patch.titleSuggestion;

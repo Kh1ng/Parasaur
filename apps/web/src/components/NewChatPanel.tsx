@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { FolderGit2, Cpu, X, CircleDot, GitPullRequest, SlidersHorizontal } from 'lucide-react';
+import { FolderGit2, Cpu, X, CircleDot, GitPullRequest, SlidersHorizontal, Columns, GitBranch } from 'lucide-react';
 import type { ChatAccountInfo, ChatIssueSummary, ChatPrSummary, ManagerModelInfo, ProfileSummary, ProjectSummary } from '@git-agent-harness/contracts';
 import { ChatNodePicker } from './ChatNodePicker.js';
 import { useChatNodes } from '../hooks/useChatNodes.js';
@@ -8,7 +8,7 @@ import { gahApi } from '../api/client.js';
 import type { ManagerBackendInfo } from '@git-agent-harness/contracts';
 
 export type ChatProfile = ProfileSummary & Partial<Pick<ProjectSummary, 'node_id' | 'chat_profile'>> & { remote?: boolean; catalogName?: string };
-export type ChatSource = 'blank' | 'issue' | 'pr';
+export type ChatSource = 'blank' | 'compare' | 'issue' | 'pr';
 
 function creationError(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
@@ -54,6 +54,8 @@ export function NewChatPanel({ currentProfile, profiles, backends, onClose, onCr
   const [accountFailure, setAccountFailure] = useState<{ scope: string; message: string } | null>(null);
   const [accountRetry, setAccountRetry] = useState(0);
   const [title, setTitle] = useState('');
+  const [baseBranch, setBaseBranch] = useState('');
+  const [compareBackends, setCompareBackends] = useState<string[]>([]);
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -224,8 +226,35 @@ export function NewChatPanel({ currentProfile, profiles, backends, onClose, onCr
         if (!pr) return;
         const { session } = await gahApi.startChatFromPr(project, pr.number, backend, model, nodeId, backendInstance);
         onCreated(project, session.id);
+      } else if (mode === 'compare') {
+        if (compareBackends.length < 2) return;
+        const groupId = `cmp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+        const baseName = title.trim();
+        const createdSessions = [];
+        for (const chosenBackend of compareBackends) {
+          const label = implementedBackends.find((b) => b.id === chosenBackend)?.displayName ?? chosenBackend;
+          const created = await gahApi.createChatSession(
+            project,
+            chosenBackend,
+            null,
+            `${baseName} (${label})`,
+            nodeId,
+            null,
+            { ...(baseBranch.trim() ? { baseBranch: baseBranch.trim() } : {}), compareGroupId: groupId }
+          );
+          createdSessions.push(created);
+        }
+        if (createdSessions[0]) onCreated(project, createdSessions[0].id);
       } else {
-        const session = await gahApi.createChatSession(project, backend, model, title.trim() || undefined, nodeId, backendInstance);
+        const session = await gahApi.createChatSession(
+          project,
+          backend,
+          model,
+          title.trim() || undefined,
+          nodeId,
+          backendInstance,
+          baseBranch.trim() ? { baseBranch: baseBranch.trim() } : undefined
+        );
         onCreated(project, session.id);
       }
       onClose();
@@ -261,6 +290,20 @@ export function NewChatPanel({ currentProfile, profiles, backends, onClose, onCr
       >
         Blank chat
       </button>
+      {implementedBackends.length >= 2 && (
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mode === 'compare'}
+          onClick={() => {
+            setMode('compare');
+            setCompareBackends((prev) => prev.length >= 2 ? prev : implementedBackends.slice(0, 2).map((b) => b.id));
+          }}
+          className={`flex-1 disabled:opacity-50 rounded-md px-2 py-1.5 text-xs inline-flex items-center justify-center gap-1.5 ${mode === 'compare' ? 'bg-accent/15 border border-accent/40 text-primary' : 'border border-subtle text-secondary hover:bg-overlay/5'}`}
+        >
+          <Columns size={12} aria-hidden="true" /> Compare
+        </button>
+      )}
       <button
         type="button"
         role="tab"
@@ -281,13 +324,45 @@ export function NewChatPanel({ currentProfile, profiles, backends, onClose, onCr
       </button>
     </div>
 
-    {mode !== 'blank' && (
+    {(mode === 'issue' || mode === 'pr') && (
       <label className="block space-y-1 text-sm text-secondary">
         <span>Filter {mode === 'issue' ? 'issues' : 'pull requests'}</span>
         <input type="search" value={query} onChange={(event) => setQuery(event.target.value)}
           placeholder={mode === 'issue' ? 'Number, title or label' : 'Number, title, branch or author'}
           className="w-full rounded-md border border-subtle bg-raised px-2 py-1.5 text-base text-primary placeholder:text-secondary focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent" />
       </label>
+    )}
+
+    {mode === 'compare' && (
+      <section className="space-y-2" aria-label="Compare providers">
+        <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted">
+          <Columns size={13} aria-hidden="true" /> Select 2+ providers to compare in parallel worktrees
+        </h3>
+        <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
+          {implementedBackends.map((b) => {
+            const checked = compareBackends.includes(b.id);
+            return (
+              <label
+                key={b.id}
+                className={`flex cursor-pointer items-center gap-2 rounded-md border px-2.5 py-2 text-xs ${
+                  checked ? 'border-accent/50 bg-accent/15 text-primary' : 'border-subtle text-secondary hover:bg-overlay/5'
+                }`}
+              >
+                <input
+                  type="checkbox"
+                  checked={checked}
+                  onChange={() => setCompareBackends((prev) => checked ? prev.filter((id) => id !== b.id) : [...prev, b.id])}
+                  className="accent-[rgb(var(--accent))]"
+                />
+                <span className="truncate">{b.displayName}</span>
+              </label>
+            );
+          })}
+        </div>
+        <p className="text-[11px] text-muted">
+          Creates one isolated git worktree chat per selected provider, linked by a comparison switcher.
+        </p>
+      </section>
     )}
 
     {mode === 'issue' && (
@@ -459,18 +534,36 @@ export function NewChatPanel({ currentProfile, profiles, backends, onClose, onCr
         <p className="text-[11px] text-muted">No model selected. Use the provider's configured default.</p>
       )}
     </section>
+
+    {(mode === 'blank' || mode === 'compare') && (
+      <section className="space-y-1.5">
+        <label htmlFor="new-chat-base-branch" className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted">
+          <GitBranch size={13} aria-hidden="true" /> Base branch (optional)
+        </label>
+        <input
+          id="new-chat-base-branch"
+          type="text"
+          value={baseBranch}
+          onChange={(e) => setBaseBranch(e.target.value)}
+          placeholder="Default: current HEAD (e.g. origin/main)"
+          className="w-full rounded-md border border-subtle bg-raised px-2 py-1.5 font-mono text-xs text-primary placeholder:text-muted"
+        />
+      </section>
+    )}
       </div>
     </details>
 
-    {mode === 'blank' && (
+    {(mode === 'blank' || mode === 'compare') && (
       <section className="space-y-2">
-        <label htmlFor="new-chat-title" className="block text-xs font-medium text-secondary">Chat name</label>
+        <label htmlFor="new-chat-title" className="block text-xs font-medium text-secondary">
+          {mode === 'compare' ? 'Comparison title' : 'Chat name'}
+        </label>
         <input
           id="new-chat-title"
           type="text"
           value={title}
           onChange={(e) => setTitle(e.target.value)}
-          placeholder="e.g. Fix the retry loop"
+          placeholder={mode === 'compare' ? 'e.g. Benchmark caching approaches' : 'e.g. Fix the retry loop'}
           required
           className="w-full rounded-md border border-subtle bg-raised px-2 py-1.5 text-base text-primary"
         />
@@ -484,10 +577,17 @@ export function NewChatPanel({ currentProfile, profiles, backends, onClose, onCr
       <button
         type="button"
         onClick={create}
-        disabled={creating || !backend || !nodeReady || !accountsReady || profiles.length === 0 || (mode === 'blank' && !title.trim()) || (mode === 'issue' && !issue) || (mode === 'pr' && !pr)}
+        disabled={
+          creating || !nodeReady || profiles.length === 0
+          || (mode !== 'compare' && (!backend || !accountsReady))
+          || (mode === 'blank' && !title.trim())
+          || (mode === 'compare' && (!title.trim() || compareBackends.length < 2))
+          || (mode === 'issue' && !issue)
+          || (mode === 'pr' && !pr)
+        }
         className="btn-primary text-xs"
       >
-        {creating ? 'Creating…' : 'Start chat'}
+        {creating ? 'Creating…' : mode === 'compare' ? `Start compare (${compareBackends.length})` : 'Start chat'}
       </button>
     </div>
     </section>
