@@ -1233,7 +1233,7 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
     }
   }
 
-  function createSession(profile: string, backend?: string, model: string | null = null, title?: string, backendInstance: string | null = null): ChatSessionSummary {
+  function createSession(profile: string, backend?: string, model: string | null = null, title?: string, backendInstance: string | null = null, extra?: { compareGroupId?: string; forkedFromSessionId?: string; pinned?: boolean }): ChatSessionSummary {
     const id = `mock-session-${state.sessions.size + 1}`;
     const created = {
       id,
@@ -1250,13 +1250,16 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
       archivedAt: null,
       outcome: 'live',
       settledAt: null,
-      settledReason: null
+      settledReason: null,
+      ...(extra?.compareGroupId ? { compareGroupId: extra.compareGroupId } : {}),
+      ...(extra?.forkedFromSessionId ? { forkedFromSessionId: extra.forkedFromSessionId } : {}),
+      ...(extra?.pinned ? { pinned: true } : {})
     } satisfies ChatSessionSummary;
     state.sessions.set(id, created);
     return created;
   }
 
-  function updateSession(profile: string, id: string, patch: { backend?: string; backendInstance?: string | null; model?: string | null; reasoningEffort?: string | null; title?: string }): ChatSessionSummary | null {
+  function updateSession(profile: string, id: string, patch: { backend?: string; backendInstance?: string | null; model?: string | null; reasoningEffort?: string | null; title?: string; pinned?: boolean }): ChatSessionSummary | null {
     const current = state.sessions.get(id);
     if (!current || current.profile !== profile || current.archivedAt !== null) return null;
     const updated = {
@@ -1266,6 +1269,7 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
       ...(patch.model !== undefined ? { model: patch.model } : {}),
       ...(patch.reasoningEffort !== undefined ? { reasoningEffort: patch.reasoningEffort } : {}),
       ...(patch.title !== undefined ? { title: patch.title } : {}),
+      ...(patch.pinned !== undefined ? { pinned: patch.pinned } : {}),
       lastActiveAt: FIXED_NOW + state.reset
     } satisfies ChatSessionSummary;
     state.sessions.set(id, updated);
@@ -2187,6 +2191,27 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
   app.get('/api/git/prs', (_req, res) => res.json({
     prs: state.gitPrs.map((pr) => ({ ...pr, body: state.gitPrBodies[pr.number] ?? null }))
   }));
+  app.get('/api/git/pr-checks', (req, res) => {
+    const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : undefined;
+    const session = sessionId ? state.sessions.get(sessionId) : null;
+    if (!session) {
+      return res.json({ prNumber: null, prTitle: null, prUrl: null, branch: 'main', checks: [], passed: 0, failed: 0, pending: 0 });
+    }
+    res.json({
+      prNumber: 42,
+      prTitle: session.title ?? 'Mock PR',
+      prUrl: 'https://github.com/example/fixture/pull/42',
+      branch: session.branch,
+      checks: [
+        { name: 'node', status: 'pass', url: 'https://github.com/example/fixture/actions/runs/1', workflow: 'CI' },
+        { name: 'e2e', status: 'fail', url: 'https://github.com/example/fixture/actions/runs/2', workflow: 'CI' },
+        { name: 'rust', status: 'pending', url: 'https://github.com/example/fixture/actions/runs/3', workflow: 'CI' }
+      ],
+      passed: 1,
+      failed: 1,
+      pending: 1
+    });
+  });
   app.post('/api/git/suggest', (req, res) => {
     if (req.body?.kind === 'pr_summary') {
       res.json({ kind: 'pr_summary', text: '## Summary\n\n- Describe the change', title: 'Describe the change', body: '## Summary\n\n- Describe the change',
@@ -2494,9 +2519,26 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
       bodyString(req.body?.backend),
       bodyString(req.body?.model) ?? null,
       bodyString(req.body?.title),
-      bodyString(req.body?.backendInstance) ?? null
+      bodyString(req.body?.backendInstance) ?? null,
+      { compareGroupId: bodyString(req.body?.compareGroupId) }
     );
     res.status(201).json(created satisfies ChatSessionSummary);
+  });
+  app.post('/api/manager-chat/sessions/fork', (req, res) => {
+    const profile = bodyString(req.body?.profile) ?? 'fixture';
+    const sourceId = bodyString(req.body?.sourceSessionId);
+    if (!sourceId) return jsonError(res, 400, 'Missing required field: sourceSessionId', 'sourceSessionId is required');
+    const source = state.sessions.get(sourceId);
+    if (!source || source.profile !== profile || source.archivedAt !== null) {
+      return jsonError(res, 404, 'Mock session not found', sourceId);
+    }
+    const title = bodyString(req.body?.title) ?? `${source.title ?? 'Chat'} (fork)`;
+    const forked = createSession(profile, source.backend, source.model, title, source.backendInstance ?? null, { forkedFromSessionId: source.id });
+    const srcConv = getConversation(profile, source.id);
+    const dstConv = getConversation(profile, forked.id);
+    dstConv.turns = srcConv.turns.map((turn) => ({ ...turn }));
+    dstConv.cursor = srcConv.cursor;
+    res.status(201).json(forked satisfies ChatSessionSummary);
   });
   app.post('/api/manager-chat/sessions/update', (req, res) => {
     const profile = bodyString(req.body?.profile) ?? 'fixture';
@@ -2507,7 +2549,8 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
       ...(typeof req.body?.backendInstance === 'string' || req.body?.backendInstance === null ? { backendInstance: req.body.backendInstance as string | null } : {}),
       ...(typeof req.body?.model === 'string' || req.body?.model === null ? { model: req.body.model as string | null } : {}),
       ...(typeof req.body?.reasoningEffort === 'string' || req.body?.reasoningEffort === null ? { reasoningEffort: req.body.reasoningEffort as string | null } : {}),
-      ...(bodyString(req.body?.title) ? { title: req.body.title as string } : {})
+      ...(bodyString(req.body?.title) ? { title: req.body.title as string } : {}),
+      ...(typeof req.body?.pinned === 'boolean' ? { pinned: req.body.pinned } : {})
     });
     if (!updated) return jsonError(res, 404, 'Mock session not found', id);
     res.json(updated satisfies ChatSessionSummary);
