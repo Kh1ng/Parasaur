@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronRight, FolderGit2, Search } from 'lucide-react';
+import { ChevronRight, FolderGit2, Pin, Search } from 'lucide-react';
 import type { ChatNodeInfo, ChatSearchResponse, ChatSessionSummary, ProfileSummary, ProjectSummary } from '@git-agent-harness/contracts';
 import { highlightParts } from '@git-agent-harness/shared';
 import { formatChatName } from '../lib/format.js';
@@ -26,7 +26,8 @@ export function ProjectRail({
   onSessionSelect,
   sessionsError,
   onRetrySessions,
-  onProjectAdded
+  onProjectAdded,
+  onTogglePin
 }: {
   currentProfile: string;
   profiles: (ProfileSummary & Partial<Pick<ProjectSummary, 'node_id' | 'chat_profile'>>)[];
@@ -39,6 +40,7 @@ export function ProjectRail({
   sessionsError: boolean;
   onRetrySessions: () => void;
   onProjectAdded: (profile: ProjectSummary) => void;
+  onTogglePin?: (sessionId: string, pinned: boolean) => void;
 }) {
   const [query, setQuery] = useState('');
   const [gitUrl, setGitUrl] = useState('');
@@ -67,7 +69,10 @@ export function ProjectRail({
     () => [...profiles].sort((a, b) => (a.display_name || a.name).localeCompare(b.display_name || b.name)),
     [profiles]
   );
-  const liveSessions = sessions.filter((session) => session.outcome === 'live');
+  const liveSessions = useMemo(() => {
+    const live = sessions.filter((session) => session.outcome === 'live');
+    return [...live.filter((session) => session.pinned), ...live.filter((session) => !session.pinned)];
+  }, [sessions]);
   const archivedSessions = sessions.filter((session) => session.outcome !== 'live');
   const sessionClasses = (active: boolean) =>
     `block w-full rounded-md px-2 py-1.5 text-left ${active ? 'bg-accent/15' : 'hover:bg-overlay/5'}`;
@@ -208,15 +213,46 @@ export function ProjectRail({
             label="chats" emptyMessage="No chats yet."
             searchText={(session) => session ? `${formatChatName(session)} ${session.branch} ${session.prNumber ?? ''}` : 'Default conversation'}
             isSelected={(session) => (session?.id ?? null) === selectedSessionId}>
-            {(session) => (
-              <button key={session?.id ?? 'default'} type="button" onClick={() => onSessionSelect(session?.id ?? null)}
-                className={sessionClasses((session?.id ?? null) === selectedSessionId)}
-                aria-current={(session?.id ?? null) === selectedSessionId ? 'page' : undefined}>
-                <span className="block truncate text-sm text-primary">{session ? formatChatName(session) : 'Default conversation'}</span>
-                {session && <span className="block truncate text-[11px] text-muted">{session.branch}</span>}
-                {session?.titleSuggestion && <span className="block truncate text-[11px] text-muted">Suggested by {session.titleSuggestion.backendInstance ?? session.titleSuggestion.backend} · {session.titleSuggestion.actualModel ?? session.titleSuggestion.effectiveModel}</span>}
-              </button>
-            )}
+            {(session) => {
+              const active = (session?.id ?? null) === selectedSessionId;
+              if (!session) {
+                return (
+                  <button key="default" type="button" onClick={() => onSessionSelect(null)}
+                    className={sessionClasses(active)}
+                    aria-current={active ? 'page' : undefined}>
+                    <span className="block truncate text-sm text-primary">Default conversation</span>
+                  </button>
+                );
+              }
+              return (
+                <div key={session.id} className={`group flex items-start gap-1 rounded-md ${active ? 'bg-accent/15' : 'hover:bg-overlay/5'}`}>
+                  <button type="button" onClick={() => onSessionSelect(session.id)}
+                    className="min-w-0 flex-1 px-2 py-1.5 text-left"
+                    aria-current={active ? 'page' : undefined}>
+                    <span className="flex items-center gap-1 text-sm text-primary">
+                      {session.pinned && <Pin size={11} className="shrink-0 text-accent" aria-hidden="true" />}
+                      <span className="truncate">{formatChatName(session)}</span>
+                    </span>
+                    <span className="block truncate text-[11px] text-muted">{session.branch}</span>
+                    {session.titleSuggestion && <span className="block truncate text-[11px] text-muted">Suggested by {session.titleSuggestion.backendInstance ?? session.titleSuggestion.backend} · {session.titleSuggestion.actualModel ?? session.titleSuggestion.effectiveModel}</span>}
+                  </button>
+                  {onTogglePin && (
+                    <button
+                      type="button"
+                      onClick={() => onTogglePin(session.id, !session.pinned)}
+                      aria-label={session.pinned ? 'Unpin chat' : 'Pin chat'}
+                      aria-pressed={Boolean(session.pinned)}
+                      title={session.pinned ? 'Unpin chat' : 'Pin chat'}
+                      className={`mt-1 mr-1 shrink-0 rounded p-1 transition-opacity ${
+                        session.pinned ? 'text-accent opacity-100' : 'text-muted opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-primary'
+                      }`}
+                    >
+                      <Pin size={12} aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+              );
+            }}
           </BoundedCollection>
         </nav>
 

@@ -125,6 +125,7 @@ import {
   setReasoningEffortForProfile as setManagerChatReasoningEffort,
   listChatSessions,
   createChatSession,
+  forkChatSession,
   archiveChatSession,
   restoreChatSession,
   updateChatSession,
@@ -152,7 +153,7 @@ import { timed } from './serverTiming.js';
 import type { AuthHealthMonitor, AuthHealthProber } from './authHealth.js';
 import { LoginRepairError, type LoginRepairBroker, type LoginRepairs, type RepairPrincipal } from './loginRepair.js';
 import { createWorkerChatRouter } from './workerChat.js';
-import { getGitStatusCached, getGitBranchesCached, getGitLogCached, getGitWorktreesCached, getGitReviewState, getReviewChangesForHelper, getSelectedChangesForHelper, getWorktreeDiff, getBranchDiff, commitGitChanges, cliInDir, GitDiffClientError } from './gitCache.js';
+import { getGitStatusCached, getGitBranchesCached, getGitLogCached, getGitWorktreesCached, getGitReviewState, getReviewChangesForHelper, getSelectedChangesForHelper, getWorktreeDiff, getBranchDiff, getPrChecksForBranch, commitGitChanges, cliInDir, GitDiffClientError } from './gitCache.js';
 import { commitMessageInput, helperFallback, linkedIssueNumbers, prSummaryInput, publicSuggestion, readHelperUsage, recordHelperUsage, runHelperTask, type HelperTaskResult } from './managerChat/helperTasks.js';
 import { fetchLinkedChatIssues } from './managerChat/issueChats.js';
 import { createGitLabMergeRequest, findOpenPullRequest, publishPullRequest, updatePullRequest } from './gitPullRequest.js';
@@ -813,7 +814,7 @@ export function createServer(
   });
   app.post([
     '/api/dispatch', '/api/git/suggest', '/api/git/pr', '/api/loop/start',
-    '/api/manager-chat/sessions', '/api/manager-chat/sessions/archive', '/api/manager-chat/sessions/restore',
+    '/api/manager-chat/sessions', '/api/manager-chat/sessions/fork', '/api/manager-chat/sessions/archive', '/api/manager-chat/sessions/restore',
     '/api/manager-chat/sessions/rewind', '/api/manager-chat/sessions/rewind/undo',
     '/api/manager-chat/issues/start', '/api/manager-chat/prs/start'
   ], processLimiter);
@@ -2560,12 +2561,50 @@ export function createServer(
     const backend = typeof req.body?.backend === 'string' ? req.body.backend : undefined;
     const model = typeof req.body?.model === 'string' ? req.body.model : null;
     const title = typeof req.body?.title === 'string' ? req.body.title : undefined;
+    const baseBranch = typeof req.body?.baseBranch === 'string' && req.body.baseBranch.trim() ? req.body.baseBranch.trim() : undefined;
+    const compareGroupRaw = typeof req.body?.compareGroupId === 'string' ? req.body.compareGroupId.trim() : undefined;
+    if (compareGroupRaw !== undefined && !/^[a-zA-Z0-9_-]{1,64}$/.test(compareGroupRaw)) {
+      res.status(400).json({ error: 'Invalid compareGroupId' });
+      return;
+    }
     try {
-      const session = await createChatSession(profile, backend, model, title, typeof req.body.reasoningEffort === 'string' ? req.body.reasoningEffort : null, typeof req.body.nodeId === 'string' ? req.body.nodeId : undefined, typeof req.body.backendInstance === 'string' ? req.body.backendInstance : null);
+      const workspaceOpts = (baseBranch || compareGroupRaw) ? { ...(baseBranch ? { baseBranch } : {}), ...(compareGroupRaw ? { compareGroupId: compareGroupRaw } : {}) } : undefined;
+      const session = await createChatSession(profile, backend, model, title, typeof req.body.reasoningEffort === 'string' ? req.body.reasoningEffort : null, typeof req.body.nodeId === 'string' ? req.body.nodeId : undefined, typeof req.body.backendInstance === 'string' ? req.body.backendInstance : null, workspaceOpts);
       res.status(201).json(session);
     } catch (error) {
       res.status(502).json({
         error: 'Failed to create chat session',
+        message: error instanceof Error ? error.message : String(error)
+      });
+    }
+  });
+
+  app.post('/api/manager-chat/sessions/fork', async (req, res) => {
+    const profile = typeof req.body?.profile === 'string' ? req.body.profile : defaultProfile();
+    const sourceSessionId = typeof req.body?.sourceSessionId === 'string' ? req.body.sourceSessionId : undefined;
+    if (!sourceSessionId || !/^[a-zA-Z0-9_-]{1,128}$/.test(sourceSessionId)) {
+      res.status(400).json({ error: 'Missing or invalid required field: sourceSessionId' });
+      return;
+    }
+    const upToTurnRaw = req.body?.upToTurn;
+    let upToTurn: number | undefined;
+    if (upToTurnRaw !== undefined && upToTurnRaw !== null) {
+      const n = Number(upToTurnRaw);
+      if (!Number.isSafeInteger(n) || n <= 0) {
+        res.status(400).json({ error: 'upToTurn must be a positive integer' });
+        return;
+      }
+      upToTurn = n;
+    }
+    const title = typeof req.body?.title === 'string' ? req.body.title : undefined;
+    const backend = typeof req.body?.backend === 'string' ? req.body.backend : undefined;
+    const model = typeof req.body?.model === 'string' || req.body?.model === null ? req.body.model : undefined;
+    try {
+      const forked = await forkChatSession(profile, sourceSessionId, { title, upToTurn, backend, model });
+      res.status(201).json(forked);
+    } catch (error) {
+      res.status(502).json({
+        error: 'Failed to fork chat session',
         message: error instanceof Error ? error.message : String(error)
       });
     }
@@ -2578,12 +2617,13 @@ export function createServer(
       res.status(400).json({ error: 'Missing required field: sessionId' });
       return;
     }
-    const patch: { backend?: string; backendInstance?: string | null; model?: string | null; reasoningEffort?: string | null; title?: string } = {};
+    const patch: { backend?: string; backendInstance?: string | null; model?: string | null; reasoningEffort?: string | null; title?: string; pinned?: boolean } = {};
     if (typeof req.body?.backend === 'string') patch.backend = req.body.backend;
     if (typeof req.body?.backendInstance === 'string' || req.body?.backendInstance === null) patch.backendInstance = req.body.backendInstance;
     if (typeof req.body?.model === 'string' || req.body?.model === null) patch.model = req.body.model;
     if (typeof req.body?.reasoningEffort === 'string' || req.body?.reasoningEffort === null) patch.reasoningEffort = req.body.reasoningEffort;
     if (typeof req.body?.title === 'string') patch.title = req.body.title;
+    if (typeof req.body?.pinned === 'boolean') patch.pinned = req.body.pinned;
     try {
       const session = await updateChatSession(profile, sessionId, patch);
       res.json(session);
@@ -3042,6 +3082,27 @@ export function createServer(
     } catch (error) {
       if (error instanceof GitDiffClientError) return res.status(400).json({ error: 'git_diff_failed', message: error.message });
       res.status(502).json({ error: 'git_diff_failed', message: 'Failed to read git diff' });
+    }
+  });
+
+  app.get('/api/git/pr-checks', processLimiter, async (req, res) => {
+    const profile = typeof req.query.profile === 'string' ? req.query.profile : defaultProfile();
+    const sessionIdRaw = req.query.sessionId;
+    if (sessionIdRaw !== undefined && (typeof sessionIdRaw !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(sessionIdRaw))) {
+      return res.status(400).json({ error: 'Invalid chat session identity' });
+    }
+    const sessionId = sessionIdRaw as string | undefined;
+    try {
+      const target = await resolveGitTargetReadOnly(profile, sessionId);
+      if (target.kind === 'error') return res.status(target.status).json({ error: target.error });
+      const branch = target.kind === 'read-only' ? target.branch : undefined;
+      const cwd = target.kind === 'read-only'
+        ? (await findChatProfileInfo(profile))?.local_path
+        : target.cwd;
+      if (!cwd) return res.json({ prNumber: null, prTitle: null, prUrl: null, branch: branch ?? null, checks: [], passed: 0, failed: 0, pending: 0 });
+      res.json(await getPrChecksForBranch(cwd, branch));
+    } catch {
+      res.json({ prNumber: null, prTitle: null, prUrl: null, branch: null, checks: [], passed: 0, failed: 0, pending: 0 });
     }
   });
 
