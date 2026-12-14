@@ -25,6 +25,7 @@ import type { ChatProfileStorage, ChatSessionSummary, ProfileSummary } from '@gi
 import { appendEvents, readLog, visibleEvents } from './sessionLog.js';
 import { parsePermissionMode } from './permissionPolicy.js';
 import { removeChatAttachments } from './chatAttachments.js';
+import { linkSharedPaths, loadRepoWorkspaceConfig } from '../workspaceConfig.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -292,6 +293,12 @@ export async function createWorkspace(
       await git(profileInfo.local_path, 'worktree', 'add', '-b', record.branch, dir, startPoint);
     } else {
       await git(profileInfo.local_path, 'worktree', 'add', '-b', record.branch, dir);
+    }
+    // Orca parity: symlink validated shared dependency paths (e.g. node_modules, .venv)
+    // declared in `.parasaur/workspace.yaml` or `orca.yaml`.
+    const wsConfig = loadRepoWorkspaceConfig(profileInfo.local_path);
+    if (wsConfig.shared.length > 0) {
+      linkSharedPaths(profileInfo.local_path, dir, wsConfig.shared);
     }
     record.worktreePath = dir;
   }

@@ -82,6 +82,7 @@ pub fn run() -> Result<()> {
             args.backend_instance.as_deref(),
             args.config_path.as_deref(),
         )?,
+        Commands::Workspace(args) => commands::workspace::run(args)?,
         Commands::Map(args) => crate::planning::run(args)?,
         Commands::Installer(command) => crate::installer::run(command)?,
         Commands::Setup {
