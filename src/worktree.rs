@@ -988,6 +988,7 @@ pub fn push_branch(
 
 /// Publish this exact object only to an absent branch. An identical remote
 /// ref is an idempotent success, including after a lost push response.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn publish_preserved_commit(
     repo: &Path,
     branch: &str,

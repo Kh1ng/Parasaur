@@ -452,7 +452,7 @@ export function getReviewChangesForHelper(cwd: string, requestedBase?: string) {
   const changed = nulList(gitOutput(cwd, ['diff', '--name-only', '-z', '--no-renames', `${ref}...HEAD`]));
   const files = changed.filter(helperSafePath);
   return {
-    patch: files.length === 0 ? '' : gitOutput(cwd, trackedDiffArgs([], `${ref}...HEAD`, files)),
+    patch: files.length === 0 ? '' : gitOutput(cwd, trackedDiffArgs(['--no-renames'], `${ref}...HEAD`, files)),
     skippedFiles: changed.filter(path => !helperSafePath(path)).slice(0, 100).map(path => path.slice(0, 300))
   };
 }
@@ -502,6 +502,14 @@ export async function getGitReviewState(cwd: string, requestedBase?: string, opt
     return { hash, short, subject: subject.join('\x1f') };
   });
   const changes = changedFiles(cwd);
+  const deadline = opts.deadline ?? Date.now() + DIFF_DEADLINE_MS;
+  const mergeBaseResult = await gitAsync(cwd, ['merge-base', ref, 'HEAD'], deadline);
+  let patch = '';
+  if (mergeBaseResult.ok && mergeBaseResult.out.trim()) {
+    const allowed = await withholdProtected(cwd, deadline, 'diff', `${ref}...HEAD`, [mergeBaseResult.out.trim(), 'HEAD'], []);
+    const diff = await trackedPatch(cwd, 'diff', `${ref}...HEAD`, allowed.tracked, opts.whitespace ? ['-w'] : [], deadline);
+    patch = diff.patch;
+  }
   return {
     branch,
     base,
@@ -511,7 +519,7 @@ export async function getGitReviewState(cwd: string, requestedBase?: string, opt
     files: changes.files,
     commits,
     changedFiles: nulList(gitOutput(cwd, ['diff', '--name-only', '-z', '--no-renames', `${ref}...HEAD`])).sort(),
-    patch: gitOutput(cwd, [...diffArgs(), ...(opts.whitespace ? ['-w'] : []), `${ref}...HEAD`])
+    patch
   };
 }
 

@@ -25,6 +25,7 @@ import type { PermissionAsk } from './permissionPolicy.js';
 import { agentChildEnv } from './childEnv.js';
 import { terminateProcessTree } from '../gahCli.js';
 import { createSecretStreamRedactor, leaseManagedSecrets, redactManagedSecrets } from './redactText.js';
+import { checkScheduledClaudePolicy } from './scheduledClaudePolicy.js';
 
 export interface ManagerCommandInfo {
   name: string;
@@ -50,6 +51,7 @@ export interface SpawnSpec {
   command: string;
   args: string[];
   env?: Record<string, string>;
+  claudeSettingsSdk?: string;
   /** Set by backends with a bundled SDK fallback (#1507): true when this
    * spawn runs the bundled binary because no CLI is installed. Recorded on
    * the connection it starts, so each cached connection reports its own
@@ -253,6 +255,8 @@ interface ProfileConnection {
   connection: acp.ClientSideConnection;
   client: AcpClient;
   sessionId: string;
+  scheduled: boolean;
+  claudeBridge: boolean;
   /** Working directory for new ACP sessions. The server's cwd for the
    * default per-profile conversation; a session's worktree for session-bound
    * turns (WP2) -- which is what makes a worktree interchangeable between
@@ -465,9 +469,11 @@ export function codexSpawnSpec(runtime?: { executable: string; state_root: strin
 }
 
 export function claudeSpawnSpec(runtime?: { executable: string; state_root: string | null }): SpawnSpec {
+  const bridge = resolveBinScript('@agentclientprotocol/claude-agent-acp');
   return {
     command: 'node',
-    args: [resolveBinScript('@agentclientprotocol/claude-agent-acp')],
+    args: [bridge],
+    claudeSettingsSdk: createRequire(bridge).resolve('@anthropic-ai/claude-agent-sdk'),
     ...(runtime ? { env: {
       CLAUDE_CODE_EXECUTABLE: runtime.executable,
       ...(runtime.state_root ? { HOME: runtime.state_root, CLAUDE_CONFIG_DIR: path.join(runtime.state_root, '.claude') } : {})
@@ -562,8 +568,18 @@ export function createAcpBackend(
     if (unsupported.length) {
       throw new Error(`${label} does not accept HTTP MCP servers; this chat needs ${unsupported.map((server) => server.name).join(', ')}. Disable them for this backend's projects or use another backend.`);
     }
-    const session = await state.connection.newSession({ cwd: state.cwd, mcpServers: state.mcpServers });
+    const supervisedClaude = state.scheduled && state.claudeBridge;
+    const session = await state.connection.newSession({
+      cwd: state.cwd,
+      mcpServers: state.mcpServers,
+      // Claude evaluates deny, then ask, then allow. Add an ask rule for
+      // all tools without dropping existing user or workspace restrictions.
+      ...(supervisedClaude ? { _meta: { claudeCode: { options: { settings: { permissions: { ask: ['*'] }, disableAllHooks: true } } } } } : {})
+    });
     state.sessionId = session.sessionId;
+    if (supervisedClaude && session.modes?.currentModeId !== 'default') {
+      await state.connection.setSessionMode({ sessionId: session.sessionId, modeId: 'default' });
+    }
     state.client.configOptions = session.configOptions ?? [];
     updateSessionConfig(state, state.client.configOptions);
     if (previousModel && previousModel !== state.currentModelId && state.models.some((model) => model.id === previousModel)) {
@@ -578,32 +594,46 @@ export function createAcpBackend(
     }
   }
 
-  async function connect(conversation: ManagerConversation, cwd?: string, mcpServers?: acp.McpServer[], mcpSecrets: string[] = []): Promise<ProfileConnection> {
+  async function connect(conversation: ManagerConversation, cwd?: string, mcpServers?: acp.McpServer[], mcpSecrets: string[] = [], turn?: { scheduledSignal?: AbortSignal }): Promise<ProfileConnection> {
     const { key: gahProfile } = conversation;
     const pending = starting.get(gahProfile);
-    if (pending) return pending.promise;
-    const existing = connections.get(gahProfile);
+    const existing = pending ? await pending.promise : connections.get(gahProfile);
     if (existing) {
       await existing.ready;
-      return existing;
+      const modeMismatch = turn && !!turn.scheduledSignal !== existing.scheduled;
+      // Recheck Claude configuration on each scheduled dispatch, including
+      // when continuing a chat previously used by the scheduler.
+      const needsClaudePolicyCheck = turn?.scheduledSignal && existing.claudeBridge;
+      if (!modeMismatch && !needsClaudePolicyCheck) return existing;
+      // A provider session can remember approvals beyond a single request.
+      // Switching between interactive and scheduled runs starts a clean one.
+      await releaseConversation(gahProfile);
+      turn?.scheduledSignal?.throwIfAborted();
+      return connect(conversation, cwd, mcpServers, mcpSecrets, turn);
     }
+    turn?.scheduledSignal?.throwIfAborted();
     const controller = new AbortController();
-    const promise = startConnection(conversation, cwd, mcpServers, mcpSecrets, controller.signal);
+    const promise = startConnection(conversation, cwd, mcpServers, mcpSecrets, controller.signal, !!turn?.scheduledSignal);
     starting.set(gahProfile, { controller, promise });
     try { return await promise; }
     finally { if (starting.get(gahProfile)?.promise === promise) starting.delete(gahProfile); }
   }
 
-  async function startConnection(conversation: ManagerConversation, cwd: string | undefined, mcpServers: acp.McpServer[] | undefined, mcpSecrets: string[], signal: AbortSignal): Promise<ProfileConnection> {
+  async function startConnection(conversation: ManagerConversation, cwd: string | undefined, mcpServers: acp.McpServer[] | undefined, mcpSecrets: string[], signal: AbortSignal, scheduled = false): Promise<ProfileConnection> {
     const { key: gahProfile } = conversation;
     const workspaceEnv = await options.environment?.(conversation, signal);
     signal.throwIfAborted();
     const client = new AcpClient(label);
     const spec = spawnSpec();
+    const env = agentChildEnv({ ...workspaceEnv, ...spec.env });
+    if (scheduled && spec.claudeSettingsSdk) {
+      await checkScheduledClaudePolicy(spec.claudeSettingsSdk, cwd ?? process.cwd(), env, signal);
+    }
+    signal.throwIfAborted();
     const child = spawn(spec.command, spec.args, {
       stdio: ['pipe', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
-      env: agentChildEnv({ ...workspaceEnv, ...spec.env })
+      env
     });
 
     const stream = acp.ndJsonStream(
@@ -617,6 +647,8 @@ export function createAcpBackend(
       connection,
       client,
       sessionId: '',
+      scheduled,
+      claudeBridge: !!spec.claudeSettingsSdk,
       cwd: cwd ?? process.cwd(),
       bundledRuntime: spec.bundledRuntime,
       mcpServers: mcpServers ?? [],
@@ -726,6 +758,7 @@ export function createAcpBackend(
        * a model picker (e.g. Claude's bridge) throw in selectModel; that's
        * expected and degrades to the backend's default. */
       model?: string | null;
+      scheduledSignal?: AbortSignal;
       /** Structured tool-call stream (slice 3). */
       onToolCall?: (tool: {
         toolCallId: string;
@@ -757,9 +790,10 @@ export function createAcpBackend(
     }
   ): Promise<{ reply: string; model: string | null; usage: ChatUsage | null }> {
     const { key: gahProfile } = conversation;
-    const mcpServers = input.mcpServers ?? [];
-    const mcpSecrets = input.mcpSecrets ?? [];
-    let state = await connect(conversation, input.cwd, mcpServers, mcpSecrets);
+    const mcpServers = input.scheduledSignal ? [] : (input.mcpServers ?? []);
+    const mcpSecrets = input.scheduledSignal ? [] : (input.mcpSecrets ?? []);
+    let state = await connect(conversation, input.cwd, mcpServers, mcpSecrets, { scheduledSignal: input.scheduledSignal });
+    input.scheduledSignal?.throwIfAborted();
     // ACP fixes MCP servers at session/new, and an old session's stdio servers
     // keep their credentials for as long as its agent runs. A changed list (or
     // a connection a model listing opened without one) therefore retires the
@@ -768,7 +802,8 @@ export function createAcpBackend(
     // below restores the conversation.
     if (JSON.stringify(mcpServers) !== JSON.stringify(state.mcpServers)) {
       await releaseConversation(gahProfile);
-      state = await connect(conversation, input.cwd, mcpServers, mcpSecrets);
+      state = await connect(conversation, input.cwd, mcpServers, mcpSecrets, { scheduledSignal: input.scheduledSignal });
+      input.scheduledSignal?.throwIfAborted();
     }
     let missingHistory = historyDelta(state.knownHistory, input.history);
     if (missingHistory === null) {
@@ -776,14 +811,15 @@ export function createAcpBackend(
         // A second session inside the same agent would start its MCP servers
         // again beside the first; retire the agent instead.
         await releaseConversation(gahProfile);
-        state = await connect(conversation, input.cwd, mcpServers, mcpSecrets);
+        state = await connect(conversation, input.cwd, mcpServers, mcpSecrets, { scheduledSignal: input.scheduledSignal });
       } else {
         await startSession(state, true);
       }
       state.knownHistory = [];
       missingHistory = input.history;
     }
-    if (input.model && input.model !== state.currentModelId && state.models.some((m) => m.id === input.model)) {
+    input.scheduledSignal?.throwIfAborted();
+    if (!input.scheduledSignal && input.model && input.model !== state.currentModelId && state.models.some((m) => m.id === input.model)) {
       await selectModel(state, input.model);
     }
     if (
@@ -795,6 +831,16 @@ export function createAcpBackend(
     }
     state.client.replyChunks = [];
     state.client.toolCalls.clear();
+    if (input.scheduledSignal && input.model && state.currentModelId !== input.model) {
+      if (!state.models.some(model => model.id === input.model)) {
+        throw new Error(`Scheduled model '${input.model}' is not available in this ${label} session.`);
+      }
+      await selectModel(state, input.model);
+      if (state.currentModelId !== input.model) {
+        throw new Error(`Could not select scheduled model '${input.model}' in this ${label} session.`);
+      }
+    }
+    input.scheduledSignal?.throwIfAborted();
     const slashCommand = commandName(input.prompt) !== null;
     const command = commandName(input.prompt);
     // ponytail: ACP cannot inject roleful history ahead of a native command;

@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import express from 'express';
 import type { ProfileSummary } from '@git-agent-harness/contracts';
-import type { ManagerAdapter } from './managerChat/registry.js';
+import { resolveAdapter, type ManagerAdapter } from './managerChat/registry.js';
 import { createWorkerChatRouter } from './workerChat.js';
 import { workerChatConnection } from './remoteChat.js';
 import { RegistryService } from './registryService.js';
@@ -110,6 +110,124 @@ test('remote agent runs only in the worker profile and streams permission, steer
     await connection.request({ action: 'prepare', backend: 'claude', sessionId: 'test-session' });
     assert.throws(() => workerChatConnection(registry, 'worker', 'not-declared', profile), /not registered/);
     await assert.rejects(workerChatConnection(registry, 'worker', 'demo', { ...profile, web_url: 'https://other-gitlab.test/team/repo' }).request({ action: 'prepare', backend: 'claude', sessionId: 'test-session' }), /409/);
+});
+
+test('scheduled dispatch requires a worker that supports it and stops on disconnect during setup', { timeout: 10_000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'gah-worker-scheduled-'));
+  const profile: ProfileSummary = {
+    ...JSON.parse(readFileSync(new URL('../tests/fixtures/gah/responses/profile-list.json', import.meta.url), 'utf8'))[0],
+    name: 'demo', local_path: root
+  };
+  let legacy = true;
+  let legacyLaunches = 0;
+  let entered!: () => void;
+  let resume!: () => void;
+  let closed!: () => void;
+  let completed!: () => void;
+  const setup = new Promise<void>(resolve => { entered = resolve; });
+  const release = new Promise<void>(resolve => { resume = resolve; });
+  const disconnected = new Promise<void>(resolve => { closed = resolve; });
+  const settled = new Promise<void>(resolve => { completed = resolve; });
+  let dispatched = 0;
+  const adapter: ManagerAdapter = {
+    ...resolveAdapter('claude'),
+    async runTurn() {
+      dispatched++;
+      return { reply: 'scheduled reply', model: null, usage: null };
+    }
+  };
+  let holdConfirmation = false;
+  let closeAfterConfirmation = false;
+  let closeAdmission: (() => void) | undefined;
+  let confirming!: () => void;
+  let confirmationClosed!: () => void;
+  const confirmation = new Promise<void>(resolve => { confirming = resolve; });
+  const closedConfirmation = new Promise<void>(resolve => { confirmationClosed = resolve; });
+  const app = express();
+  app.use(express.json());
+  app.use('/api/worker-chat', (req, res, next) => {
+    if (holdConfirmation && req.body.action === 'start-scheduled') {
+      res.once('close', confirmationClosed);
+      confirming();
+      if (closeAfterConfirmation) closeAdmission?.();
+      return;
+    }
+    if (legacy) {
+      // An intermediate version recognizes run-scheduled and launches
+      // immediately. Only the new admission action is unknown to it.
+      if (req.body.action === 'run-scheduled') legacyLaunches++;
+      return void res.status(400).json({ error: 'Unknown worker chat action.' });
+    }
+    if (req.body.action === 'prepare-scheduled-turn') {
+      res.once('close', () => closed());
+      closeAdmission = () => res.destroy();
+    }
+    next();
+  });
+  app.use('/api/worker-chat', createWorkerChatRouter({
+    node: { role: 'worker', central_url: 'https://central.test' }, nodeId: 'worker', profiles: async () => [profile],
+    adapter: async (_backend, _profile, _instance, scheduled) => {
+      if (!legacy) assert.equal(scheduled, true);
+      entered();
+      await release;
+      completed();
+      return adapter;
+    }
+  }));
+  const server = createServer(app);
+  t.after(async () => {
+    resume();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    rmSync(root, { recursive: true, force: true });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const registry = new RegistryService(join(root, 'registry.json'));
+  registry.registerNode({ node_id: 'worker', display_name: 'Worker', advertised_url: `http://127.0.0.1:${address.port}`, version: '0.1.0', schema_digest: COORDINATOR_SCHEMA_DIGEST, transport_mode: 'loopback', secret_ref: 'env:WORKER_CHAT_TEST_TOKEN', profiles: ['demo'] });
+  const remote = workerChatConnection(registry, 'worker', 'demo', profile).adapter('claude', undefined, null, true);
+  const send = () => remote.runTurn({ key: 'demo', profile: 'demo' }, { prompt: 'hello', history: [], onChunk() {}, onToolResult() {} });
+  await assert.rejects(send(), /rejected scheduled chat/);
+  assert.equal(legacyLaunches, 0);
+
+  legacy = false;
+  const turn = assert.rejects(send());
+  await setup;
+  const cancel = assert.rejects(remote.cancelTurn('demo'), /409/);
+  await disconnected;
+  resume();
+  await settled;
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await Promise.all([turn, cancel]);
+  assert.equal(dispatched, 0);
+
+  const requestId = 'confirm-scheduled-test';
+  const ready = await fetch(`http://127.0.0.1:${address.port}/api/worker-chat`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      nodeId: 'worker', action: 'prepare-scheduled-turn', profile: 'demo', repo: profile.repo,
+      provider: profile.provider, origin: new URL(profile.web_url!).origin,
+      backend: 'claude', requestId, prompt: 'hello', history: []
+    })
+  });
+  assert.equal(ready.status, 200);
+  assert.equal(dispatched, 0, 'a prepared stream must wait for central confirmation');
+  await workerChatConnection(registry, 'worker', 'demo', profile).request({ action: 'start-scheduled', requestId });
+  assert.match(await ready.text(), /scheduled reply/);
+  assert.equal((await send()).reply, 'scheduled reply', 'central confirms a live scheduled request');
+  assert.equal(dispatched, 2);
+
+  holdConfirmation = true;
+  const stopping = assert.rejects(send());
+  await confirmation;
+  await remote.cancelTurn('demo').catch(() => {});
+  await Promise.all([stopping, closedConfirmation]);
+  assert.equal(dispatched, 2, 'cancellation aborts an outstanding confirmation request');
+
+  closeAfterConfirmation = true;
+  await assert.rejects(send(), /terminated|disconnected/i);
+  assert.equal(dispatched, 2, 'loss of the ready stream aborts an outstanding confirmation request');
 });
 
 test('a worker opens a worktree-less PR chat in its checkout (#1276)', async (t) => {

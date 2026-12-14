@@ -20,6 +20,7 @@ import { externalApprovalsRouter } from './externalApprovals.js';
 import { backendInstancesRouter } from './backendInstances.js';
 import { mcpServersRouter } from './mcpServerRoutes.js';
 import { pmPlansRouter } from './pmPlans.js';
+import { scheduledChatTasksRouter, type ScheduledChatTasks } from './scheduledChatTasks.js';
 import { planningRouter } from './planning.js';
 import { nodeSetupRouter } from './nodeSetup.js';
 import { notificationSettingsRouter, type NotificationSettingsDeps } from './notificationSettings.js';
@@ -245,6 +246,8 @@ type CreateServerOptions = Partial<ConfigEffectiveDeps> & {
   /** Trusted node extensions share the API's authentication and owner boundary.
    * Mounted before role filtering so a worker can expose its own output. */
   ownerRoutes?: (mutation: ReturnType<typeof mutationSafety>) => express.Router;
+  /** Central's scheduled manager chat prompts; owner-only routes when present. */
+  scheduledChatTasks?: ScheduledChatTasks;
 };
 
 const activityKinds = new Set<ActivityKind>([
@@ -495,6 +498,7 @@ export function createServer(
   const mutation = mutationSafety(getCoordinatorIdentity(undefined, coordinatorPort).node_id);
   if (configDeps.ownerRoutes) app.use('/api/owner', requireOwner, configDeps.ownerRoutes(mutation));
   app.use(workerRouteGuard(node));
+  if (configDeps.scheduledChatTasks) app.use('/api/scheduled-chat-tasks', requireOwner, scheduledChatTasksRouter(configDeps.scheduledChatTasks, mutation));
   if(node.role==='worker' && configDeps.nativeWorker) app.use('/api/native-worker',nativeWorkerRouter(configDeps.nativeWorker));
   if (node.role === 'central') app.use('/api/integrations/gitlab',
     gitLabQueueRouter(app.locals.gitLabEventsStore, app.locals.gitLabEventsQueue, mutation));
@@ -2218,6 +2222,7 @@ export function createServer(
         modelOverrides: current.modelOverrides,
         reasoningEffortOverrides: current.reasoningEffortOverrides,
         helperRoutes,
+        quotaRoutes: current.quotaRoutes,
         permissionMode
       });
       res.json({ success: true });
@@ -2248,7 +2253,7 @@ export function createServer(
     }
   });
 
-  app.post('/api/manager-chat/wake', async (req, res) => {
+  app.post('/api/manager-chat/wake', requireOwner, async (req, res) => {
     const manager = typeof req.body?.manager === 'string' ? req.body.manager : '';
     const repoId = typeof req.body?.repoId === 'string' ? req.body.repoId : '';
     const instruction = typeof req.body?.instruction === 'string' ? req.body.instruction : '';

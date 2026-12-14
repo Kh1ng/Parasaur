@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execPath } from 'node:process';
@@ -638,6 +638,13 @@ printf '${reply}'
     );
     await assert.rejects(
       runWithReply('read_file죰{"file_path": "../outside.txt"}'),
+      /resolves outside this conversation's working directory/
+    );
+    const outsideSecret = join(dir, 'outside-secret.txt');
+    writeFileSync(outsideSecret, 'TOP-SECRET');
+    symlinkSync(outsideSecret, join(workdir, 'escape-link.txt'));
+    await assert.rejects(
+      runWithReply('read_file죰{"file_path": "escape-link.txt"}'),
       /resolves outside this conversation's working directory/
     );
     await assert.rejects(

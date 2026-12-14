@@ -21,7 +21,7 @@ import {
   type SpawnSpec
 } from './acpAdapter.js';
 import { createHeadlessBackend, vibeBackendSpec, agyBackendSpec, openhandsBackendSpec } from './headlessAdapter.js';
-import type { ChatAttachment, ChatTranscriptTurn, ChatUsage } from '@git-agent-harness/contracts';
+import { SCHEDULED_CHAT_BACKENDS, type ChatAttachment, type ChatTranscriptTurn, type ChatUsage } from '@git-agent-harness/contracts';
 import type { PermissionAsk } from './permissionPolicy.js';
 import { runBackendInstanceRuntime } from '../gahCli.js';
 import { bindOpenCodeModels, instanceAcpSpawn, instanceHeadlessSpec } from './instanceLaunch.js';
@@ -62,6 +62,8 @@ export interface ManagerAdapter extends ManagerBackendInfo {
       cwd?: string;
       /** Model override for this conversation (WP2 sessions). */
       model?: string | null;
+      /** Scheduled dispatch must stop on abort and enforce its model pin. */
+      scheduledSignal?: AbortSignal;
       /** Per-session reasoning effort (WP2 sessions); backends without the
        * control ignore it rather than failing the turn. */
       reasoningEffort?: string | null;
@@ -193,12 +195,18 @@ export async function releaseManagerConversation(key: string): Promise<void> {
 }
 
 /** Resolve one named account to its own ACP process and connection map. */
-export async function resolveInstanceAdapter(profile: string, backendId: string, instance?: string | null): Promise<ManagerAdapter> {
+export async function resolveInstanceAdapter(profile: string, backendId: string, instance?: string | null, scheduled = false): Promise<ManagerAdapter> {
+  if (scheduled && !SCHEDULED_CHAT_BACKENDS.includes(backendId)) {
+    throw new Error(`Backend '${backendId}' is not approved to handle scheduled tool permissions.`);
+  }
   if (!instance) return resolveAdapter(backendId);
   void refreshUpdatedAgentModels();
   const key = `${profile}\0${instance}`;
   const runtime = await runBackendInstanceRuntime(profile, instance);
   if (runtime.logical_backend !== backendId) throw new Error(`Backend instance "${instance}" does not serve ${backendId}.`);
+  if (scheduled && !SCHEDULED_CHAT_BACKENDS.includes(runtime.runner_kind)) {
+    throw new Error(`Backend instance '${instance}' is not approved to handle scheduled tool permissions.`);
+  }
   const runtimeKey = JSON.stringify(runtime);
   const cached = INSTANCE_ADAPTERS.get(key);
   if (cached?.runtime === runtimeKey) return cached.adapter;
