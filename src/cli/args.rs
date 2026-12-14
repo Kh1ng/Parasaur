@@ -135,6 +135,8 @@ pub enum Commands {
     Diag(crate::cli::commands::diag::DiagArgs),
     /// Shared subscription routes, or classify and record a failed turn read from stdin.
     Route(crate::cli::commands::route::Args),
+    /// Manage isolated worktree chat workspaces (Orca-compatible CLI).
+    Workspace(crate::cli::commands::workspace::Args),
     /// The install scripts' file work (environment files, LaunchAgents, WSL).
     #[command(hide = true, subcommand)]
     Installer(crate::installer::Command),

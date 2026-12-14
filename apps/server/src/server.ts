@@ -31,6 +31,9 @@ import { statfsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getServerReadiness } from './serverReadiness.js';
+import { getWorkspaceConfigSummary, runWorkspaceHook, setWorkspaceHookPolicy } from './workspaceConfig.js';
+import { terminals } from './terminals.js';
+import { WORKSPACE_HOOK_POLICIES, type WorkspaceHookPolicy } from '@git-agent-harness/contracts';
 import {
   runStatus,
   runQuota,
@@ -815,7 +818,8 @@ export function createServer(
     '/api/dispatch', '/api/git/suggest', '/api/git/pr', '/api/loop/start',
     '/api/manager-chat/sessions', '/api/manager-chat/sessions/archive', '/api/manager-chat/sessions/restore',
     '/api/manager-chat/sessions/rewind', '/api/manager-chat/sessions/rewind/undo',
-    '/api/manager-chat/issues/start', '/api/manager-chat/prs/start'
+    '/api/manager-chat/issues/start', '/api/manager-chat/prs/start',
+    '/api/workspaces/hooks/run'
   ], processLimiter);
   // Preview, skill-binding and session metadata edits (rename, backend or
   // model switch) only rewrite small settings or session-index files and
@@ -828,7 +832,7 @@ export function createServer(
     legacyHeaders: false,
     message: { error: 'rate_limited', message: 'Too many setting changes. Retry in a minute.' }
   });
-  app.post(['/api/manager-chat/preview/set', '/api/manager-chat/sessions/update'], settingsWriteLimiter);
+  app.post(['/api/manager-chat/preview/set', '/api/manager-chat/sessions/update', '/api/workspaces/hook-policy'], settingsWriteLimiter);
   app.put('/api/skills/bindings', settingsWriteLimiter);
   app.delete('/api/skills/bindings', settingsWriteLimiter);
 
@@ -2657,6 +2661,78 @@ export function createServer(
     const { profile, sessionId } = rewindTarget(req.body);
     if (!sessionId) return void res.status(400).json({ error: 'invalid_request', message: 'sessionId is required.' });
     try { res.json(await undoChatRewind(profile, sessionId)); } catch (error) { rewindFailure(res, error); }
+  });
+
+  app.get('/api/workspaces/config', async (req, res) => {
+    const profile = typeof req.query.profile === 'string' ? req.query.profile : defaultProfile();
+    try {
+      const info = await findChatProfileInfo(profile);
+      if (!info) return res.status(404).json({ error: `Profile '${profile}' not found` });
+      res.json(getWorkspaceConfigSummary(profile, info.local_path));
+    } catch (error) {
+      res.status(502).json({ error: 'Failed to load workspace config', message: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
+  app.post('/api/workspaces/hook-policy', requireOwner, (req, res) => {
+    const profile = typeof req.body?.profile === 'string' ? req.body.profile : defaultProfile();
+    const policy = req.body?.policy;
+    if (typeof policy !== 'string' || !(WORKSPACE_HOOK_POLICIES as readonly string[]).includes(policy)) {
+      return res.status(400).json({ error: `policy must be one of: ${WORKSPACE_HOOK_POLICIES.join(', ')}` });
+    }
+    try {
+      const saved = setWorkspaceHookPolicy(profile, policy as WorkspaceHookPolicy);
+      res.json({ profile, policy: saved });
+    } catch (error) {
+      res.status(500).json({ error: 'Failed to save workspace hook policy', message: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
+  app.post('/api/workspaces/hooks/run', requireOwner, async (req, res) => {
+    const profile = typeof req.body?.profile === 'string' ? req.body.profile : defaultProfile();
+    const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId : '';
+    const kind = req.body?.kind === 'archive' ? 'archive' : req.body?.kind === 'setup' ? 'setup' : null;
+    if (!sessionId || !/^[a-zA-Z0-9_-]{1,128}$/.test(sessionId)) {
+      return res.status(400).json({ error: 'Missing or invalid required field: sessionId' });
+    }
+    if (!kind) return res.status(400).json({ error: "kind must be 'setup' or 'archive'" });
+    try {
+      const info = await findChatProfileInfo(profile);
+      if (!info) return res.status(404).json({ error: `Profile '${profile}' not found` });
+      const resolved = await resolveSessionCwd(profile, sessionId, info, chatSessionStoreOptions);
+      if (!resolved) return res.status(404).json({ error: `Chat session '${sessionId}' not found` });
+      const config = getWorkspaceConfigSummary(profile, info.local_path);
+      const commands = kind === 'setup' ? config.setup : config.archive;
+      const result = await runWorkspaceHook(kind, resolved.cwd, commands);
+      res.json(result);
+    } catch (error) {
+      res.status(502).json({ error: 'Failed to run workspace hook', message: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
+  app.get('/api/workspaces/overview', async (req, res) => {
+    const profile = typeof req.query.profile === 'string' ? req.query.profile : defaultProfile();
+    try {
+      const info = await findChatProfileInfo(profile);
+      if (!info) return res.status(404).json({ error: `Profile '${profile}' not found` });
+      const config = getWorkspaceConfigSummary(profile, info.local_path);
+      const sessions = listChatSessions(profile);
+      const worktreesResult = await getGitWorktreesCached(profile, info.local_path).catch(() => ({ worktrees: [] }));
+      const dirtyByPath = new Map(worktreesResult.worktrees.map((wt) => [wt.path, wt.changedFiles]));
+      const workspaces = sessions.map((session) => ({
+        sessionId: session.id,
+        title: session.title,
+        branch: session.branch,
+        worktreePath: session.worktreePath,
+        outcome: session.outcome,
+        dirtyCount: session.worktreePath ? (dirtyByPath.get(session.worktreePath) ?? null) : null,
+        openTerminals: terminals.countForSession(profile, session.id),
+        lastActiveAt: session.lastActiveAt
+      }));
+      res.json({ profile, config, workspaces });
+    } catch (error) {
+      res.status(502).json({ error: 'Failed to load workspaces overview', message: error instanceof Error ? error.message : String(error) });
+    }
   });
 
   // Issue → chat (issue-to-workflow): open issues for the project's repo,

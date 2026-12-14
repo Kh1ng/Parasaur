@@ -2134,6 +2134,56 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
       { path: '/workspace/worktrees/gah-mock-1', branch: 'gah/mock-1', head: 'b'.repeat(40), main: false, changedFiles: 2 }
     ]
   }));
+  let mockHookPolicy: 'ask' | 'run-by-default' | 'skip-by-default' = 'ask';
+  const mockWorkspaceConfig = () => ({
+    sourceFile: '.parasaur/workspace.yaml',
+    shared: ['node_modules', '.cache'],
+    setup: ['npm ci --prefer-offline'],
+    archive: ['echo cleanup'],
+    scripts: [
+      { name: 'dev', command: 'npm run dev' },
+      { name: 'test', command: 'npm test' }
+    ],
+    policy: mockHookPolicy
+  });
+  app.get('/api/workspaces/config', (_req, res) => res.json(mockWorkspaceConfig()));
+  app.post('/api/workspaces/hook-policy', (req, res) => {
+    const policy = req.body?.policy;
+    if (policy !== 'ask' && policy !== 'run-by-default' && policy !== 'skip-by-default') {
+      return jsonError(res, 400, 'Invalid workspace hook policy', String(policy));
+    }
+    mockHookPolicy = policy;
+    res.json({ profile: bodyString(req.body?.profile) ?? 'fixture', policy: mockHookPolicy });
+  });
+  app.post('/api/workspaces/hooks/run', (req, res) => {
+    const kind = req.body?.kind === 'archive' ? 'archive' : 'setup';
+    res.json({
+      kind,
+      status: 'succeeded',
+      exitCode: 0,
+      output: `$ ${kind === 'setup' ? 'npm ci --prefer-offline' : 'echo cleanup'}\nDone.\n`,
+      ranAt: new Date(FIXED_NOW).toISOString()
+    });
+  });
+  app.get('/api/workspaces/overview', (req, res) => {
+    const profile = typeof req.query.profile === 'string' ? req.query.profile : 'fixture';
+    res.json({
+      profile,
+      config: mockWorkspaceConfig(),
+      workspaces: [...state.sessions.values()]
+        .filter((s) => s.profile === profile)
+        .map((s) => ({
+          sessionId: s.id,
+          title: s.title,
+          branch: s.branch,
+          worktreePath: s.worktreePath,
+          outcome: s.outcome,
+          dirtyCount: s.outcome === 'live' ? 2 : null,
+          openTerminals: s.outcome === 'live' ? 1 : 0,
+          lastActiveAt: s.lastActiveAt
+        }))
+    });
+  });
   app.get('/api/git/prs', (_req, res) => res.json({
     prs: state.gitPrs.map((pr) => ({ ...pr, body: state.gitPrBodies[pr.number] ?? null }))
   }));

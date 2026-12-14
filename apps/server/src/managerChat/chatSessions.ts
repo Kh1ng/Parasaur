@@ -24,6 +24,7 @@ import { promisify } from 'node:util';
 import type { ChatProfileStorage, ChatSessionSummary, ProfileSummary } from '@git-agent-harness/contracts';
 import { appendEvents, readLog } from './sessionLog.js';
 import { removeChatAttachments } from './chatAttachments.js';
+import { linkSharedPaths, loadRepoWorkspaceConfig } from '../workspaceConfig.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -247,6 +248,12 @@ export async function createWorkspace(record: ChatSessionSummary, profileInfo: P
     const dir = sessionWorktreePath(profileInfo.worktree_base, profileInfo.repo_id, record.id);
     mkdirSync(profileInfo.worktree_base, { recursive: true });
     await git(profileInfo.local_path, 'worktree', 'add', '-b', record.branch, dir);
+    // Orca parity: symlink validated shared dependency paths (e.g. node_modules, .venv)
+    // declared in `.parasaur/workspace.yaml` or `orca.yaml`.
+    const wsConfig = loadRepoWorkspaceConfig(profileInfo.local_path);
+    if (wsConfig.shared.length > 0) {
+      linkSharedPaths(profileInfo.local_path, dir, wsConfig.shared);
+    }
     record.worktreePath = dir;
   }
 }

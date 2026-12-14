@@ -11,6 +11,7 @@ import { EmptyState, LoadingState, ErrorState } from '../components/ui/EmptyStat
 import { CommitPrDialog } from '../components/CommitPrDialog.js';
 import { DiffViewSafe } from '../components/DiffView.js';
 import { OpenLocalCheckout } from '../components/OpenLocalCheckout.js';
+import { WorkspacesOverviewPanel } from '../components/WorkspacesOverviewPanel.js';
 import type { ChatPrSummary, GitDiffResult } from '@git-agent-harness/contracts';
 
 interface GitStatus { branch: string; changes: { status: string; path: string }[]; cwd: string | null; readOnly?: boolean; ownerNodeId: string; ownerNodeName: string }
@@ -234,20 +235,23 @@ export function GitPage() {
         </div>
       )}
 
-      {tab === 'worktrees' && worktreesError && !loading && (
-        <EmptyState icon={FolderGit2} title="Worktrees unavailable" description={worktreesError} />
-      )}
-      {tab === 'worktrees' && worktrees && (
+      {tab === 'worktrees' && (
         <div className="space-y-4">
-          <p className="text-xs text-muted">
-            Each agent job and chat works in its own copy of the repository. Parasaur removes the worktrees it created once they are clean and their pull request is merged or closed; worktrees you added yourself stay.
-          </p>
-          {worktrees.length === 0 ? (
-            <EmptyState icon={FolderGit2} title="No worktrees" description="No agent job or chat has a worktree right now." />
-          ) : (
-            <div className="card overflow-hidden">
-              <table className="table-base">
-                <thead>
+          <WorkspacesOverviewPanel profile={profile} />
+          {worktreesError && !loading && (
+            <EmptyState icon={FolderGit2} title="Worktrees unavailable" description={worktreesError} />
+          )}
+          {worktrees && (
+            <>
+              <p className="text-xs text-muted">
+                Each agent job and chat works in its own copy of the repository. Parasaur removes the worktrees it created once they are clean and their pull request is merged or closed; worktrees you added yourself stay.
+              </p>
+              {worktrees.length === 0 ? (
+                <EmptyState icon={FolderGit2} title="No worktrees" description="No agent job or chat has a worktree right now." />
+              ) : (
+                <div className="card overflow-hidden">
+                  <table className="table-base">
+                    <thead>
                   <tr>
                     <th>Branch</th>
                     <th>Pull request</th>
@@ -286,6 +290,8 @@ export function GitPage() {
                 </tbody>
               </table>
             </div>
+          )}
+            </>
           )}
         </div>
       )}
