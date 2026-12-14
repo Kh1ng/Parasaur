@@ -1,6 +1,7 @@
 import type { Request, Response, NextFunction } from 'express';
 import crypto from 'crypto';
 import { isIP } from 'node:net';
+import path from 'node:path';
 import type { IncomingHttpHeaders } from 'node:http';
 import { deviceCookie, type DeviceAccess } from './deviceAccess.js';
 import { GITLAB_IDENTITY_HEADER, GitLabIdentity } from './integrations/gitlab/identity.js';
@@ -24,6 +25,21 @@ export function coordinatorTokenMatches(token: string): boolean {
   if (!expected) return false;
   const tokenHash = crypto.createHash('sha256').update(token).digest();
   const expectedHash = crypto.createHash('sha256').update(expected).digest();
+  return crypto.timingSafeEqual(tokenHash, expectedHash);
+}
+
+/** Purpose-scoped bearer token derived from COORDINATOR_TOKEN for worker agent
+ * memory hooks so agent subprocesses never inherit the owner coordinator token. */
+export function deriveWorkerMemoryToken(coordinatorToken: string): string {
+  return `wm_${crypto.createHmac('sha256', coordinatorToken).update('parasaur:worker-memory:v1').digest('hex')}`;
+}
+
+export function workerMemoryTokenMatches(token: string): boolean {
+  const expected = process.env.COORDINATOR_TOKEN;
+  if (!expected) return false;
+  const derived = deriveWorkerMemoryToken(expected);
+  const tokenHash = crypto.createHash('sha256').update(token).digest();
+  const expectedHash = crypto.createHash('sha256').update(derived).digest();
   return crypto.timingSafeEqual(tokenHash, expectedHash);
 }
 
@@ -103,6 +119,15 @@ export function authMiddleware(req: Request, res: Response, next: NextFunction) 
   }
 
   if (!coordinatorTokenMatches(token)) {
+    const rawPath = (req.originalUrl || `${req.baseUrl || ''}${req.path || ''}`).split('?')[0];
+    const normalizedPath = path.posix.normalize(rawPath);
+    if (
+      /^\/api\/worker-memory\/(?:recall|capture|session\/end|memories\/list|profiles\/read)$/.test(normalizedPath)
+      && workerMemoryTokenMatches(token)
+    ) {
+      res.locals.authPrincipal = { kind: 'worker_memory' };
+      return next();
+    }
     return res.status(401).json({
       error: 'Unauthorized',
       message: 'Invalid authentication token'

@@ -28,6 +28,9 @@ pub struct PublishingPolicy {
     pub issue_intake_mode: IssueIntakeMode,
     #[serde(default = "issue_intake::default_canonical_autonomous_label")]
     pub canonical_autonomous_label: String,
+    /// Branch prefix owned by autonomous work intake and remote branch pruning (#1430).
+    #[serde(default = "default_managed_branch_prefix")]
+    pub managed_branch_prefix: String,
     /// How this profile claims an issue before working on it.
     #[serde(default)]
     pub issue_claim: IssueClaimPolicy,
@@ -77,6 +80,7 @@ impl Default for PublishingPolicy {
             trusted_issue_bot_authors: None,
             issue_intake_mode: issue_intake::default_issue_intake_mode(),
             canonical_autonomous_label: issue_intake::default_canonical_autonomous_label(),
+            managed_branch_prefix: default_managed_branch_prefix(),
             issue_claim: IssueClaimPolicy::default(),
             pm_difficulty_labels: BTreeMap::new(),
             pm_risk_labels: BTreeMap::new(),
@@ -111,6 +115,10 @@ fn default_pm_timeout_seconds() -> u64 {
     900
 }
 
+fn default_managed_branch_prefix() -> String {
+    "gah/".to_string()
+}
+
 impl PublishingPolicy {
     pub fn pm_decomposition_labels(&self) -> Vec<String> {
         let labels = self
@@ -141,6 +149,15 @@ impl PublishingPolicy {
 
     pub fn pm_timeout_seconds(&self) -> u64 {
         self.pm_timeout_seconds.clamp(30, 7_200)
+    }
+
+    pub fn managed_branch_prefix(&self) -> &str {
+        let trimmed = self.managed_branch_prefix.trim();
+        if trimmed.is_empty() {
+            "gah/"
+        } else {
+            trimmed
+        }
     }
 }
 
@@ -178,5 +195,15 @@ mod tests {
         assert_eq!(policy.pm_max_depth(), 8);
         assert_eq!(policy.pm_max_attempts(), 1);
         assert_eq!(policy.pm_timeout_seconds(), 30);
+    }
+
+    #[test]
+    fn managed_branch_prefix_defaults_and_overrides() {
+        let default_policy: PublishingPolicy = toml::from_str("").unwrap();
+        assert_eq!(default_policy.managed_branch_prefix(), "gah/");
+        let blank: PublishingPolicy = toml::from_str("managed_branch_prefix=\"  \"").unwrap();
+        assert_eq!(blank.managed_branch_prefix(), "gah/");
+        let custom: PublishingPolicy = toml::from_str("managed_branch_prefix=\"fleet/\"").unwrap();
+        assert_eq!(custom.managed_branch_prefix(), "fleet/");
     }
 }

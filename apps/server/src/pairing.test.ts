@@ -149,6 +149,7 @@ test('real HTTP/WS pairing confirms access, rejects CSRF and owner exports, and 
       ['POST', '/api/manager-chat/reclaim', { profile: 'paired-test', dryRun: false }],
       ['POST', '/api/manager-chat/sessions/rewind', { profile: 'paired-test', sessionId: 'abc123', turn: 1 }],
       ['POST', '/api/manager-chat/sessions/rewind/undo', { profile: 'paired-test', sessionId: 'abc123' }],
+      ['POST', '/api/manager-chat/wake', { manager: 'claude', repoId: 'test', instruction: 'hello' }],
       ['POST', '/api/skills', { id: 'paired-skill', version: '1.0.0', content: '# Unsafe edit' }],
       ['DELETE', '/api/skills/gah-manager', {}],
       ['POST', '/api/admin/update', {}],
@@ -187,6 +188,11 @@ test('real HTTP/WS pairing confirms access, rejects CSRF and owner exports, and 
     assert.deepEqual(chatSettings().policyAudit.map((record: { field: string; from: string; to: string }) => [record.field, record.from, record.to]),
       [['permissionMode', 'supervised', 'auto'], ['permissionMode', 'auto', 'full-access']], 'each policy change is audited with the change');
     assert.ok(chatSettings().policyAudit.every((record: { origin?: string }) => /^settings page from /.test(record.origin ?? '')), 'each record names where the change came from');
+    // Saving settings must preserve stored quotaRoutes (#1762).
+    const withQuota = { ...chatSettings(), quotaRoutes: { 'paired-test': { backend: 'codex', backendInstance: null, model: 'gpt-5', updatedAt: '2026-12-01T00:00:00Z' } } };
+    writeFileSync(process.env.PARASAUR_MANAGER_CHAT_SETTINGS_PATH!, JSON.stringify(withQuota));
+    assert.equal((await post('/api/manager-chat/settings', { defaultBackend: 'codex' }, owner)).status, 200);
+    assert.deepEqual(chatSettings().quotaRoutes, withQuota.quotaRoutes, 'Saving manager chat settings must retain stored quotaRoutes');
     assert.equal((await post('/api/manager-chat/backend', { profile: 'paired-test', backendId: 'claude' }, paired)).status, 200);
     assert.equal(chatSettings().permissionMode, 'full-access', 'Unrelated chat-setting writes keep the mode');
 

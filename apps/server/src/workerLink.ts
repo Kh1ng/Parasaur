@@ -48,6 +48,9 @@ export interface WorkerLink {
   readonly kind: WorkerLinkKind;
   /** Scheme, host and port that every request on this link goes to. */
   readonly origin: string;
+  /** Whether requests carry this central's credential. A plain loopback link
+   * does not, so the worker cannot tell central from a local process. */
+  readonly identifies: boolean;
   /** Headers that identify this central to the worker. Throws when the
    * worker's credential cannot be read on this machine. */
   headers(): Record<string, string>;
@@ -97,7 +100,7 @@ export function linkTo(node: LinkRegistration): WorkerLink {
     return sent;
   };
   return {
-    kind, origin, headers,
+    kind, origin, identifies, headers,
     async fetch(path, init = {}, via = fetch) {
       const target = new URL(path, origin);
       if (target.origin !== origin) throw new LinkRefused(`Request path '${path}' leaves worker address ${origin}.`);

@@ -23,7 +23,7 @@ import {
   type SpawnSpec
 } from './acpAdapter.js';
 import { createHeadlessBackend, vibeBackendSpec, agyBackendSpec, openhandsBackendSpec } from './headlessAdapter.js';
-import type { ChatAttachment, ChatTranscriptTurn, ChatUsage, ManagerChatPermissionMode } from '@git-agent-harness/contracts';
+import { SCHEDULED_CHAT_BACKENDS, type ChatAttachment, type ChatTranscriptTurn, type ChatUsage, type ManagerChatPermissionMode } from '@git-agent-harness/contracts';
 import type { PermissionAsk } from './permissionPolicy.js';
 import { runBackendInstanceRuntime } from '../gahCli.js';
 import { bindOpenCodeModels, instanceAcpSpawn, instanceHeadlessSpec } from './instanceLaunch.js';
@@ -31,6 +31,7 @@ import { findInstalledExecutable } from './installedExecutable.js';
 import { readAgentUpdates } from '../agentCliState.js';
 import { createCliRouterModelRefresher } from '../cliRouter.js';
 import { workspaceEnvironment } from './workspaceEnvironment.js';
+import { onMcpStoreChange } from './mcpServers.js';
 
 export type { ManagerCommandInfo, ManagerModelInfo, ManagerReasoningEffortInfo };
 
@@ -63,6 +64,8 @@ export interface ManagerAdapter extends ManagerBackendInfo {
       cwd?: string;
       /** Model override for this conversation (WP2 sessions). */
       model?: string | null;
+      /** Scheduled dispatch must stop on abort and enforce its model pin. */
+      scheduledSignal?: AbortSignal;
       /** Per-session reasoning effort (WP2 sessions); backends without the
        * control ignore it rather than failing the turn. */
       reasoningEffort?: string | null;
@@ -88,6 +91,10 @@ export interface ManagerAdapter extends ManagerBackendInfo {
       }) => void;
       /** Permission round-trip (slice 3). */
       requestPermission?: (request: PermissionAsk) => Promise<string>;
+      /** Managed MCP servers for this project and backend (mcpServers.ts). */
+      mcpServers?: import('@agentclientprotocol/sdk').McpServer[];
+      /** Secret values among them, so a worker redacts its own logs too. */
+      mcpSecrets?: string[];
     }
   ): Promise<{ reply: string; model: string | null; usage: ChatUsage | null }>;
   listCommands(gahProfile: string): Promise<ManagerCommandInfo[]>;
@@ -119,6 +126,10 @@ export interface ManagerAdapter extends ManagerBackendInfo {
   cancelTurn(gahProfile: string): Promise<void>;
   /** Release one idle conversation's runtime while retaining its durable history. */
   releaseConversation?(key: string): Promise<void>;
+  /** Retire agents holding managed MCP servers (their credentials): idle ones
+   * now, running ones when their prompt settles. `only` limits it to one
+   * project's agents whose list differs from the one given. */
+  releaseIdleMcpSessions?(only?: { profile: string; mcpServers: import('@agentclientprotocol/sdk').McpServer[]; exceptKey?: string }): void;
   /** Release processes when a selected credential or instance changes. */
   dispose?(): void;
   /** Refresh catalogs while retaining controllers for active prompts. */
@@ -191,12 +202,18 @@ export async function releaseManagerConversation(key: string): Promise<void> {
 }
 
 /** Resolve one named account to its own ACP process and connection map. */
-export async function resolveInstanceAdapter(profile: string, backendId: string, instance?: string | null): Promise<ManagerAdapter> {
+export async function resolveInstanceAdapter(profile: string, backendId: string, instance?: string | null, scheduled = false): Promise<ManagerAdapter> {
+  if (scheduled && !SCHEDULED_CHAT_BACKENDS.includes(backendId)) {
+    throw new Error(`Backend '${backendId}' is not approved to handle scheduled tool permissions.`);
+  }
   if (!instance) return resolveAdapter(backendId);
   void refreshUpdatedAgentModels();
   const key = `${profile}\0${instance}`;
   const runtime = await runBackendInstanceRuntime(profile, instance);
   if (runtime.logical_backend !== backendId) throw new Error(`Backend instance "${instance}" does not serve ${backendId}.`);
+  if (scheduled && !SCHEDULED_CHAT_BACKENDS.includes(runtime.runner_kind)) {
+    throw new Error(`Backend instance '${instance}' is not approved to handle scheduled tool permissions.`);
+  }
   const runtimeKey = JSON.stringify(runtime);
   const cached = INSTANCE_ADAPTERS.get(key);
   if (cached?.runtime === runtimeKey) return cached.adapter;
@@ -230,6 +247,13 @@ export async function resolveInstanceAdapter(profile: string, backendId: string,
   INSTANCE_ADAPTERS.set(key, { runtime: runtimeKey, runnerKind: runtime.runner_kind, adapter });
   return adapter;
 }
+
+/** Retire agents still holding an old MCP list. Central calls it on every
+ * store change; a worker calls it when a turn brings a different list. */
+export function retireStaleMcpAgents(only?: Parameters<NonNullable<ManagerAdapter['releaseIdleMcpSessions']>>[0]): void {
+  for (const adapter of [...Object.values(REGISTRY), ...Array.from(INSTANCE_ADAPTERS.values(), entry => entry.adapter)]) adapter.releaseIdleMcpSessions?.(only);
+}
+onMcpStoreChange(() => retireStaleMcpAgents());
 
 /** New connections discover models from the updated CLI; active prompts finish. */
 export function invalidateAgentModels(backend: string): void {

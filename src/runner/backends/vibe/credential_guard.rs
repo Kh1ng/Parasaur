@@ -42,7 +42,9 @@ pub(crate) fn command(executable: &Path, env: &[(String, String)]) -> Result<Com
         return Ok(Command::new(executable));
     }
     let mut cmd = Command::new(interpreter(executable)?);
-    cmd.args(["-c", &format!("{SCRIPT}\nimport sys\nsys.argv = ['vibe', *sys.argv[1:]]\nfrom vibe.cli.entrypoint import main\nmain()\n")]);
+    cmd.args(["-c", &format!(
+        "{SCRIPT}\nimport sys\nsys.argv = ['vibe', *sys.argv[1:]]\ntry:\n    from vibe.cli.launcher import main\nexcept ModuleNotFoundError as exc:\n    if exc.name not in ('vibe.cli.launcher', 'vibe.cli', 'vibe'):\n        raise\n    try:\n        from vibe.cli.entrypoint import main\n    except ModuleNotFoundError:\n        sys.stderr.write('Unsupported Vibe installation: neither vibe.cli.launcher nor vibe.cli.entrypoint is available.\\n')\n        sys.exit(1)\nmain()\n"
+    )]);
     Ok(cmd)
 }
 

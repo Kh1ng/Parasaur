@@ -7,7 +7,7 @@ import { parseDispatchExecutionOptions } from './dispatchExecutionOptions.js';
  */
 
 import { WebSocket, WebSocketServer } from 'ws';
-import { requiresFleetAuthentication, trustedLanWebSocketMode, webSocketAccessValid, webSocketCanApprovePairing, webSocketPermissionActor, webSocketPrincipal, webSocketTerminalOwner, webSocketAttachmentPrincipal } from './webSocketAuth.js';
+import { requiresFleetAuthentication, trustedLanWebSocketMode, webSocketAccessValid, webSocketCanApprovePairing, webSocketPermissionActor, webSocketPrincipal, webSocketTerminalOwner, webSocketAttachmentPrincipal, webSocketIsOwner } from './webSocketAuth.js';
 import { listChatAttachments, mayUseAttachment } from './managerChat/chatAttachments.js';
 import { chatSessionStoreOptions } from './managerChat/chatSessions.js';
 import { SERVER_VERSION } from './server.js';
@@ -552,7 +552,7 @@ async function handleManagerChatSend(ws: WebSocket, message: Extract<ClientMessa
     if (typeof context !== 'string') throw new Error('Quoted diff context must be text.');
     if (context.length > 32_000) throw new Error('Quoted diff context is too long.');
     const prompt = context ? `${message.message}\n\n${frameQuotedContext(context)}` : message.message;
-    const { turn, cancelled } = await sendManagerChatMessage(message.profile, prompt, requestId, message.sessionId, undefined, message.nodeId, { initiator: webSocketPermissionActor(ws), titleText: message.message, attachmentPrincipal: principal }, message.attachments);
+    const { turn, cancelled } = await sendManagerChatMessage(message.profile, prompt, requestId, message.sessionId, undefined, message.nodeId, { initiator: webSocketPermissionActor(ws), titleText: message.message, attachmentPrincipal: principal, ownerInitiated: webSocketIsOwner(ws) }, message.attachments);
 
     // Send a reply for both outcomes: a cancelled turn reports its partial
     // text plus `cancelled: true` so the client can resolve its in-flight

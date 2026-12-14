@@ -261,7 +261,8 @@ test('Vibe argv is fixed and content-free regardless of prompt; the prompt trave
   assert.match(args[2], /sys\.argv/, 'the bridge sets sys.argv in-process rather than relying on exec argv');
   assert.deepEqual(spec.turnArgs({ permissionMode: 'auto' }).slice(3), ['ask'], 'Vibe cannot ask per tool, so it denies them below full access');
   assert.deepEqual(spec.turnArgs({ permissionMode: 'full-access' }).slice(3), ['auto-approve']);
-  assert.equal(spec.encodeStdin('anything, arbitrarily large'), 'anything, arbitrarily large');
+  // The first line carries the managed MCP server list (none here); the prompt follows.
+  assert.equal(spec.encodeStdin('anything, arbitrarily large'), '[]\nanything, arbitrarily large');
 });
 
 test('OpenHands reads the replayed prompt from /dev/stdin and receives profile credentials only through env', async () => {
@@ -637,6 +638,13 @@ printf '${reply}'
     );
     await assert.rejects(
       runWithReply('read_file죰{"file_path": "../outside.txt"}'),
+      /resolves outside this conversation's working directory/
+    );
+    const outsideSecret = join(dir, 'outside-secret.txt');
+    writeFileSync(outsideSecret, 'TOP-SECRET');
+    symlinkSync(outsideSecret, join(workdir, 'escape-link.txt'));
+    await assert.rejects(
+      runWithReply('read_file죰{"file_path": "escape-link.txt"}'),
       /resolves outside this conversation's working directory/
     );
     await assert.rejects(

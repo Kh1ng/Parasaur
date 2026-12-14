@@ -60,6 +60,9 @@ KillSignal=SIGTERM
 # This is the lifecycle invariant: a parent stop/failure kills the loop and
 # all of its concurrent backend children together.
 KillMode=control-group
+# Safety cap so a runaway loop or child cannot push the host into swap (#1681).
+MemoryMax=1500M
+MemorySwapMax=0
 TimeoutStopSec=60
 StandardOutput=journal
 StandardError=journal

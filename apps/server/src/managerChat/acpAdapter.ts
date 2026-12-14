@@ -24,6 +24,8 @@ import type { ChatTranscriptTurn, ChatUsage, ManagerChatPermissionMode } from '@
 import type { PermissionAsk } from './permissionPolicy.js';
 import { agentChildEnv } from './childEnv.js';
 import { terminateProcessTree } from '../gahCli.js';
+import { createSecretStreamRedactor, leaseManagedSecrets, redactManagedSecrets } from './redactText.js';
+import { checkScheduledClaudePolicy } from './scheduledClaudePolicy.js';
 
 export interface ManagerCommandInfo {
   name: string;
@@ -49,6 +51,7 @@ export interface SpawnSpec {
   command: string;
   args: string[];
   env?: Record<string, string>;
+  claudeSettingsSdk?: string;
   /** Set by backends with a bundled SDK fallback (#1507): true when this
    * spawn runs the bundled binary because no CLI is installed. Recorded on
    * the connection it starts, so each cached connection reports its own
@@ -127,7 +130,7 @@ class AcpClient implements acp.Client {
       kind: tool.kind ?? null,
       rawInput: tool.rawInput
     });
-    console.log(`[managerChat] ${this.label} permission "${title}" -> ${chosen}`);
+    console.log(`[managerChat] ${this.label} permission "${redactManagedSecrets(title)}" -> ${chosen}`);
     if (chosen === 'cancelled') {
       return { outcome: { outcome: 'cancelled' } };
     }
@@ -252,6 +255,8 @@ interface ProfileConnection {
   connection: acp.ClientSideConnection;
   client: AcpClient;
   sessionId: string;
+  scheduled: boolean;
+  claudeBridge: boolean;
   /** Working directory for new ACP sessions. The server's cwd for the
    * default per-profile conversation; a session's worktree for session-bound
    * turns (WP2) -- which is what makes a worktree interchangeable between
@@ -259,6 +264,14 @@ interface ProfileConnection {
   cwd: string;
   /** SpawnSpec.bundledRuntime of the spawn that started this connection. */
   bundledRuntime: boolean | undefined;
+  /** Managed MCP servers for this conversation's sessions (see mcpServers.ts). */
+  mcpServers: acp.McpServer[];
+  /** The GAH profile, so a worker can retire only that project's idle agents. */
+  profile: string;
+  /** Set when the store changed during a prompt: retire once it settles. */
+  retireAfterPrompt: boolean;
+  /** The agent's initialize response advertised HTTP MCP transport. */
+  mcpHttp: boolean;
   models: ManagerModelInfo[];
   currentModelId: string | null;
   modelConfigId: string | null;
@@ -330,8 +343,10 @@ export function historyDelta(
   known: ChatTranscriptTurn[],
   current: ChatTranscriptTurn[]
 ): ChatTranscriptTurn[] | null {
+  // Central stores replies with managed secrets redacted; compare that form.
   const matches = known.every(
-    (turn, index) => turn.role === current[index]?.role && turn.text === current[index]?.text
+    (turn, index) => turn.role === current[index]?.role
+      && current[index] !== undefined && redactManagedSecrets(turn.text) === redactManagedSecrets(current[index].text)
   );
   return matches ? current.slice(known.length) : null;
 }
@@ -368,8 +383,8 @@ function appendStderrTail(current: Buffer, chunk: Buffer | string): Buffer {
 }
 
 function childDiagnostics(state: ProfileConnection): string {
-  const stderr = state.stderrTail
-    .toString('utf8')
+  // An MCP server that fails to start can print its own credential.
+  const stderr = redactManagedSecrets(state.stderrTail.toString('utf8'))
     .replace(/\s+/g, ' ')
     .trim()
     .slice(-ACP_STDERR_RENDER_CHARS);
@@ -468,9 +483,11 @@ export function claudeNativeMode(): string {
 }
 
 export function claudeSpawnSpec(runtime?: { executable: string; state_root: string | null }): SpawnSpec {
+  const bridge = resolveBinScript('@agentclientprotocol/claude-agent-acp');
   return {
     command: 'node',
-    args: [resolveBinScript('@agentclientprotocol/claude-agent-acp')],
+    args: [bridge],
+    claudeSettingsSdk: createRequire(bridge).resolve('@anthropic-ai/claude-agent-sdk'),
     ...(runtime ? { env: {
       CLAUDE_CODE_EXECUTABLE: runtime.executable,
       ...(runtime.state_root ? { HOME: runtime.state_root, CLAUDE_CONFIG_DIR: path.join(runtime.state_root, '.claude') } : {})
@@ -571,8 +588,24 @@ export function createAcpBackend(
     state.client.sessionCostUsd = 0;
     state.client.usageUpdate = null;
     state.client.cumulativeUsage = null;
-    const session = await state.connection.newSession({ cwd: state.cwd, mcpServers: [] });
+    // Never run without a server the owner configured: a worker acknowledges
+    // the list only after this session accepted all of it.
+    const unsupported = state.mcpServers.filter((server) => 'type' in server && !(server.type === 'http' && state.mcpHttp));
+    if (unsupported.length) {
+      throw new Error(`${label} does not accept HTTP MCP servers; this chat needs ${unsupported.map((server) => server.name).join(', ')}. Disable them for this backend's projects or use another backend.`);
+    }
+    const supervisedClaude = state.scheduled && state.claudeBridge;
+    const session = await state.connection.newSession({
+      cwd: state.cwd,
+      mcpServers: state.mcpServers,
+      // Claude evaluates deny, then ask, then allow. Add an ask rule for
+      // all tools without dropping existing user or workspace restrictions.
+      ...(supervisedClaude ? { _meta: { claudeCode: { options: { settings: { permissions: { ask: ['*'] }, disableAllHooks: true } } } } } : {})
+    });
     state.sessionId = session.sessionId;
+    if (supervisedClaude && session.modes?.currentModeId !== 'default') {
+      await state.connection.setSessionMode({ sessionId: session.sessionId, modeId: 'default' });
+    }
     state.client.configOptions = session.configOptions ?? [];
     updateSessionConfig(state, state.client.configOptions);
     if (previousModel && previousModel !== state.currentModelId && state.models.some((model) => model.id === previousModel)) {
@@ -587,32 +620,46 @@ export function createAcpBackend(
     }
   }
 
-  async function connect(conversation: ManagerConversation, cwd?: string): Promise<ProfileConnection> {
+  async function connect(conversation: ManagerConversation, cwd?: string, mcpServers?: acp.McpServer[], mcpSecrets: string[] = [], turn?: { scheduledSignal?: AbortSignal }): Promise<ProfileConnection> {
     const { key: gahProfile } = conversation;
     const pending = starting.get(gahProfile);
-    if (pending) return pending.promise;
-    const existing = connections.get(gahProfile);
+    const existing = pending ? await pending.promise : connections.get(gahProfile);
     if (existing) {
       await existing.ready;
-      return existing;
+      const modeMismatch = turn && !!turn.scheduledSignal !== existing.scheduled;
+      // Recheck Claude configuration on each scheduled dispatch, including
+      // when continuing a chat previously used by the scheduler.
+      const needsClaudePolicyCheck = turn?.scheduledSignal && existing.claudeBridge;
+      if (!modeMismatch && !needsClaudePolicyCheck) return existing;
+      // A provider session can remember approvals beyond a single request.
+      // Switching between interactive and scheduled runs starts a clean one.
+      await releaseConversation(gahProfile);
+      turn?.scheduledSignal?.throwIfAborted();
+      return connect(conversation, cwd, mcpServers, mcpSecrets, turn);
     }
+    turn?.scheduledSignal?.throwIfAborted();
     const controller = new AbortController();
-    const promise = startConnection(conversation, cwd, controller.signal);
+    const promise = startConnection(conversation, cwd, mcpServers, mcpSecrets, controller.signal, !!turn?.scheduledSignal);
     starting.set(gahProfile, { controller, promise });
     try { return await promise; }
     finally { if (starting.get(gahProfile)?.promise === promise) starting.delete(gahProfile); }
   }
 
-  async function startConnection(conversation: ManagerConversation, cwd: string | undefined, signal: AbortSignal): Promise<ProfileConnection> {
+  async function startConnection(conversation: ManagerConversation, cwd: string | undefined, mcpServers: acp.McpServer[] | undefined, mcpSecrets: string[], signal: AbortSignal, scheduled = false): Promise<ProfileConnection> {
     const { key: gahProfile } = conversation;
     const workspaceEnv = await options.environment?.(conversation, signal);
     signal.throwIfAborted();
     const client = new AcpClient(label);
     const spec = spawnSpec();
+    const env = agentChildEnv({ ...workspaceEnv, ...spec.env });
+    if (scheduled && spec.claudeSettingsSdk) {
+      await checkScheduledClaudePolicy(spec.claudeSettingsSdk, cwd ?? process.cwd(), env, signal);
+    }
+    signal.throwIfAborted();
     const child = spawn(spec.command, spec.args, {
       stdio: ['pipe', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
-      env: agentChildEnv({ ...workspaceEnv, ...spec.env })
+      env
     });
 
     const stream = acp.ndJsonStream(
@@ -626,8 +673,14 @@ export function createAcpBackend(
       connection,
       client,
       sessionId: '',
+      scheduled,
+      claudeBridge: !!spec.claudeSettingsSdk,
       cwd: cwd ?? process.cwd(),
       bundledRuntime: spec.bundledRuntime,
+      mcpServers: mcpServers ?? [],
+      profile: conversation.profile,
+      retireAfterPrompt: false,
+      mcpHttp: false,
       models: [],
       currentModelId: null,
       modelConfigId: null,
@@ -643,10 +696,17 @@ export function createAcpBackend(
       ready: Promise.resolve(),
       activePrompt: null
     };
+    // This process can print its servers' credentials for as long as it runs,
+    // even after the owner rotates them: keep them registered until it exits.
+    const lease = leaseManagedSecrets(mcpSecrets);
+    child.once('error', () => lease.release());
+    child.once('close', () => lease.release());
+    const stderrLog = createSecretStreamRedactor((text) => process.stderr.write(text));
     child.stderr.on('data', (chunk: Buffer | string) => {
       state.stderrTail = appendStderrTail(state.stderrTail, chunk);
-      process.stderr.write(chunk);
+      stderrLog.push(chunk.toString());
     });
+    child.stderr.on('end', () => stderrLog.finish());
     // A command that cannot be started (not installed, not executable) is
     // reported as an 'error' event with no 'exit'. Without a listener Node
     // rethrows it and takes the whole server down, so turn it into a failed
@@ -674,6 +734,7 @@ export function createAcpBackend(
         });
         const steering = initialized._meta?.steering as { supported?: unknown } | undefined;
         state.steeringSupported = steering?.supported === true;
+        state.mcpHttp = initialized.agentCapabilities?.mcpCapabilities?.http === true;
         const promptCapabilities = initialized.agentCapabilities?.promptCapabilities;
         state.promptCapabilities = { image: promptCapabilities?.image === true, embeddedContext: promptCapabilities?.embeddedContext === true };
         await startSession(state);
@@ -693,6 +754,13 @@ export function createAcpBackend(
     const stopStartup = () => { child.kill(); };
     signal.addEventListener('abort', stopStartup, { once: true });
     try { await state.ready; signal.throwIfAborted(); }
+    catch (error) {
+      // A connection whose session never started is never reused: the next
+      // turn starts again rather than falling back to an older session.
+      if (connections.get(gahProfile) === state) connections.delete(gahProfile);
+      if (child.pid) void terminateProcessTree(child.pid, child);
+      throw error;
+    }
     finally { signal.removeEventListener('abort', stopStartup); }
     return state;
   }
@@ -716,6 +784,7 @@ export function createAcpBackend(
        * a model picker (e.g. Claude's bridge) throw in selectModel; that's
        * expected and degrades to the backend's default. */
       model?: string | null;
+      scheduledSignal?: AbortSignal;
       /** Structured tool-call stream (slice 3). */
       onToolCall?: (tool: {
         toolCallId: string;
@@ -736,6 +805,11 @@ export function createAcpBackend(
       reasoningEffort?: string | null;
       /** The chat's mode; undefined = supervised. */
       permissionMode?: ManagerChatPermissionMode;
+      /** Managed MCP servers, resolved on central for this project and
+       * backend. Absent means none: a run never inherits an earlier list. */
+      mcpServers?: acp.McpServer[];
+      /** Secret values among them, registered for this agent's lifetime. */
+      mcpSecrets?: string[];
       /** Files attached to this turn (never alongside a slash command):
        * delivered as ACP image / embedded resource content blocks. */
       attachments?: ManagerAttachment[];
@@ -744,8 +818,36 @@ export function createAcpBackend(
     }
   ): Promise<{ reply: string; model: string | null; usage: ChatUsage | null }> {
     const { key: gahProfile } = conversation;
-    const state = await connect(conversation, input.cwd);
-    if (input.model && input.model !== state.currentModelId && state.models.some((m) => m.id === input.model)) {
+    const mcpServers = input.scheduledSignal ? [] : (input.mcpServers ?? []);
+    const mcpSecrets = input.scheduledSignal ? [] : (input.mcpSecrets ?? []);
+    let state = await connect(conversation, input.cwd, mcpServers, mcpSecrets, { scheduledSignal: input.scheduledSignal });
+    input.scheduledSignal?.throwIfAborted();
+    // ACP fixes MCP servers at session/new, and an old session's stdio servers
+    // keep their credentials for as long as its agent runs. A changed list (or
+    // a connection a model listing opened without one) therefore retires the
+    // whole agent process tree and connects again with the new list, which is
+    // recorded only by a connection whose session started. The history replay
+    // below restores the conversation.
+    if (JSON.stringify(mcpServers) !== JSON.stringify(state.mcpServers)) {
+      await releaseConversation(gahProfile);
+      state = await connect(conversation, input.cwd, mcpServers, mcpSecrets, { scheduledSignal: input.scheduledSignal });
+      input.scheduledSignal?.throwIfAborted();
+    }
+    let missingHistory = historyDelta(state.knownHistory, input.history);
+    if (missingHistory === null) {
+      if (state.mcpServers.length) {
+        // A second session inside the same agent would start its MCP servers
+        // again beside the first; retire the agent instead.
+        await releaseConversation(gahProfile);
+        state = await connect(conversation, input.cwd, mcpServers, mcpSecrets, { scheduledSignal: input.scheduledSignal });
+      } else {
+        await startSession(state, true);
+      }
+      state.knownHistory = [];
+      missingHistory = input.history;
+    }
+    input.scheduledSignal?.throwIfAborted();
+    if (!input.scheduledSignal && input.model && input.model !== state.currentModelId && state.models.some((m) => m.id === input.model)) {
       await selectModel(state, input.model);
     }
     if (
@@ -757,14 +859,19 @@ export function createAcpBackend(
     }
     state.client.replyChunks = [];
     state.client.toolCalls.clear();
-    let missingHistory = historyDelta(state.knownHistory, input.history);
-    if (missingHistory === null) {
-      await startSession(state, true);
-      state.knownHistory = [];
-      missingHistory = input.history;
+    if (input.scheduledSignal && input.model && state.currentModelId !== input.model) {
+      if (!state.models.some(model => model.id === input.model)) {
+        throw new Error(`Scheduled model '${input.model}' is not available in this ${label} session.`);
+      }
+      await selectModel(state, input.model);
+      if (state.currentModelId !== input.model) {
+        throw new Error(`Could not select scheduled model '${input.model}' in this ${label} session.`);
+      }
     }
-    const nativeMode = options.nativeMode?.(input.permissionMode ?? 'supervised');
+    input.scheduledSignal?.throwIfAborted();
+    const nativeMode = options.nativeMode?.(input.scheduledSignal ? 'supervised' : (input.permissionMode ?? 'supervised'));
     if (nativeMode) await selectNativeMode(state, nativeMode);
+    input.scheduledSignal?.throwIfAborted();
     const slashCommand = commandName(input.prompt) !== null;
     const command = commandName(input.prompt);
     // ponytail: ACP cannot inject roleful history ahead of a native command;
@@ -849,7 +956,7 @@ export function createAcpBackend(
       state.knownHistory = [
         ...input.history,
         { role: 'user', text: input.prompt, timestamp: Date.now() },
-        { role: 'assistant', text: reply, timestamp: Date.now() }
+        { role: 'assistant', text: redactManagedSecrets(reply), timestamp: Date.now() }
       ];
     }
     const usage = toChatUsage(
@@ -972,6 +1079,23 @@ export function createAcpBackend(
     if (connections.get(key) === state) connections.delete(key);
   }
 
+  /** Retire idle agents that hold managed MCP servers, e.g. after the owner
+   * changes or removes one; their next turn reconnects with the new list. */
+  function releaseIdleMcpSessions(only?: { profile: string; mcpServers: acp.McpServer[]; exceptKey?: string }): void {
+    const retire = (key: string) => void releaseConversation(key)
+      .catch((error) => console.error(`[mcp] ${label} could not retire an agent: ${error instanceof Error ? error.message : String(error)}`));
+    for (const [key, state] of connections) {
+      if (state.mcpServers.length === 0) continue;
+      if (only && (key === only.exceptKey || state.profile !== only.profile || JSON.stringify(state.mcpServers) === JSON.stringify(only.mcpServers))) continue;
+      if (!state.activePrompt) { retire(key); continue; }
+      // A running prompt finishes, then its agent goes with the old credentials.
+      if (state.retireAfterPrompt) continue;
+      state.retireAfterPrompt = true;
+      const settled = () => setImmediate(() => { if (connections.get(key) === state && !state.activePrompt) retire(key); });
+      void state.activePrompt.then(settled, settled);
+    }
+  }
+
   function dispose(): void {
     for (const pending of starting.values()) pending.controller.abort(new Error('Agent startup cancelled.'));
     starting.clear();
@@ -985,5 +1109,5 @@ export function createAcpBackend(
     connections.clear();
   }
 
-  return { runTurn, listCommands, listModels, setModel, setReasoningEffort, steerTurn, cancelTurn, releaseConversation, dispose, invalidateModels };
+  return { runTurn, listCommands, listModels, setModel, setReasoningEffort, steerTurn, cancelTurn, releaseConversation, releaseIdleMcpSessions, dispose, invalidateModels };
 }

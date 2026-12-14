@@ -202,6 +202,7 @@ test('getGitReviewState separates dirty files from the committed PR diff', async
   assert.deepEqual(review.files.map(file => file.path), ['local-only.txt']);
   assert.match(review.patch, /committed\.txt/);
   assert.doesNotMatch(review.patch, /local-only\.txt/);
+  assert.doesNotMatch(review.patch, /SECRET/);
   assert.match(getReviewHelperPatch(dir), /committed\.txt/);
   assert.doesNotMatch(getReviewHelperPatch(dir), /SECRET|\.env/);
   assert.deepEqual(getReviewChangesForHelper(dir).skippedFiles, ['.env.production']);

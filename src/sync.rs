@@ -45,7 +45,7 @@ pub fn run(cfg: &GahConfig, profile_name: &str, json: bool) -> Result<()> {
 
     println!("Profile: {}", profile_name);
     for mr in &mrs {
-        let class = classify(mr);
+        let class = classify_with_prefix(mr, profile.publishing.managed_branch_prefix());
         println!(
             "{}  {}  {}  {}",
             class,
@@ -247,6 +247,10 @@ fn fetch_mrs_for_scope(
 }
 
 pub fn classify(mr: &SyncMr) -> &'static str {
+    classify_with_prefix(mr, "gah/")
+}
+
+pub fn classify_with_prefix(mr: &SyncMr, managed_prefix: &str) -> &'static str {
     if mr.merged {
         return "MERGED";
     }
@@ -275,7 +279,7 @@ pub fn classify(mr: &SyncMr) -> &'static str {
     if is_stale(mr.updated_at.as_deref()) {
         return "STALE";
     }
-    if mr.branch.starts_with("gah/") {
+    if mr.branch.starts_with(managed_prefix) {
         return "NEEDS_REVIEW";
     }
     "UNKNOWN"
@@ -544,9 +548,10 @@ fn gitlab_mrs(
         )?;
         let mrs: Vec<GitlabMr> = serde_json::from_value(response)?;
         let count = mrs.len();
+        let managed_prefix = profile.publishing.managed_branch_prefix();
         for mr in mrs
             .into_iter()
-            .filter(|mr| !filter_gah_branches || mr.source_branch.starts_with("gah/"))
+            .filter(|mr| !filter_gah_branches || mr.source_branch.starts_with(managed_prefix))
         {
             let iid = mr
                 .iid

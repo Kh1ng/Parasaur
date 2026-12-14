@@ -20,7 +20,7 @@ import cors from 'cors';
 import express, { type Response } from 'express';
 import { cancellationTarget, matchingCancellableWorkers } from '../src/factoryCancellation.js';
 import { WebSocket, WebSocketServer } from 'ws';
-import { DEFAULT_ACTIVITY_NOTIFICATION_PREFERENCES, PERMISSION_MODES } from '@git-agent-harness/contracts';
+import { DEFAULT_ACTIVITY_NOTIFICATION_PREFERENCES, PERMISSION_MODES, SCHEDULED_CHAT_BACKENDS } from '@git-agent-harness/contracts';
 import type {
   RunningWorker,
   ActivityNotificationPreferences,
@@ -1888,6 +1888,9 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
   app.get('/api/factory-runs/:runId/output', (_req, res) => res.json({ found: false, attempt: null, log: null, next: 0, truncated: false, events: [] }));
   app.get('/api/device-agents', (_req, res) => res.json({ supported: true, generated_at: new Date(FIXED_NOW).toISOString(), agents: [], factory_agents: [] }));
   app.get('/api/route-approvals', (_req, res) => res.json([]));
+  // Scheduled prompts start real chat turns, so sample data lists none and refuses changes.
+  app.get('/api/scheduled-chat-tasks', (_req, res) => res.json({ tasks: [], quarantined: 0, unavailable: 'Scheduled prompts do not run against sample data.', limits: { maxTasks: 50, minIntervalMinutes: 5, minNewChatIntervalMinutes: 60, backends: SCHEDULED_CHAT_BACKENDS } }));
+  app.all(['/api/scheduled-chat-tasks', '/api/scheduled-chat-tasks/:id', '/api/scheduled-chat-tasks/:id/:action'], (_req, res) => res.status(409).json({ error: 'sample_data', message: 'Scheduled prompts do not run against sample data.' }));
 
   app.get('/api/work/:workId', (req, res) => {
     res.json([{ ...MOCK_LEDGER_ENTRY, work_id: req.params.workId }] satisfies LedgerEntry[]);
@@ -2060,6 +2063,13 @@ export function createMockControlPlane(options: MockControlPlaneOptions = {}) {
     state.skills = state.skills.filter(skill => skill.id !== req.params.id);
     res.json({ removed: before - state.skills.length });
   });
+
+  // Sample data has no managed MCP servers and never runs commands, so writes are refused.
+  app.get('/api/mcp-servers', (_req, res) => res.json({ servers: [] }));
+  app.get('/api/mcp-servers/detected', (_req, res) => res.json({ servers: [], unavailable: [] }));
+  app.post(['/api/mcp-servers', '/api/mcp-servers/import'], (_req, res) => jsonError(res, 400, 'Unavailable in sample data', 'MCP servers cannot be added to sample data.'));
+  app.put('/api/mcp-servers/:name', (_req, res) => jsonError(res, 409, 'MCP server not found', 'Sample data has no MCP servers. Refresh the list.'));
+  app.delete('/api/mcp-servers/:name', (_req, res) => jsonError(res, 409, 'MCP server not found', 'Sample data has no MCP servers. Refresh the list.'));
 
   app.get('/api/git/status', (req, res) => {
     const sessionId = bodyString(req.query.sessionId);

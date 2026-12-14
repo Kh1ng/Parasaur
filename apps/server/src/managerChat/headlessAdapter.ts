@@ -36,6 +36,8 @@ import type { ManagerConversation, ManagerAdapter, ManagerCommandInfo, ManagerMo
 import { isInsideWorkingDirectory } from './permissionPolicy.js';
 import { createAgyModelOptions } from './agyModels.js';
 import { agentChildEnv } from './childEnv.js';
+import type { McpServer } from '@agentclientprotocol/sdk';
+import { vibeMcpServers } from './mcpServers.js';
 
 export type { ManagerCommandInfo, ManagerModelInfo };
 
@@ -79,8 +81,9 @@ export interface HeadlessBackendSpec {
    * for one or both (e.g. vibe) may ignore the argument entirely. */
   turnArgs: (opts?: { model?: string | null; reasoningEffort?: string | null; permissionMode?: ManagerChatPermissionMode }) => string[];
   /** Encode this turn's full prompt (history already replayed in) for the
-   * backend's stdin channel. */
-  encodeStdin: (prompt: string) => string;
+   * backend's stdin channel. Only a backend that takes managed MCP servers
+   * (Vibe) reads `mcpServers`; resolution already skipped the rest. */
+  encodeStdin: (prompt: string, mcpServers?: McpServer[]) => string;
   /** Extra environment resolved for this GAH profile and this turn's pinned
    * model, for backends whose model selection is an env the child reads
    * (OpenHands' LLM_MODEL) rather than a CLI flag. Secret values stay in
@@ -234,6 +237,7 @@ export function createHeadlessBackend(spec: HeadlessBackendSpec, options: {
     },
 
     async runTurn(conversation, input) {
+      input.scheduledSignal?.throwIfAborted();
       const state = stateFor(conversation.key);
       const cwd = input.cwd ?? process.cwd();
       const activeTurn: NonNullable<ConversationState['activeTurn']> = { controller: new AbortController(), child: null };
@@ -275,6 +279,7 @@ export function createHeadlessBackend(spec: HeadlessBackendSpec, options: {
           signal.throwIfAborted();
           const env = agentChildEnv({ ...workspaceEnv, ...await spec.spawnEnv?.(conversation, { model: pinnedModel }) });
           signal.throwIfAborted();
+          signal.throwIfAborted();
           const child = spawn(args[0], args.slice(1), {
             cwd,
             env,
@@ -290,7 +295,7 @@ export function createHeadlessBackend(spec: HeadlessBackendSpec, options: {
           // finish writing; a write past that point would otherwise raise an
           // unhandled EPIPE and crash the server.
           child.stdin.on('error', () => {});
-          child.stdin.write(spec.encodeStdin(prompt));
+          child.stdin.write(spec.encodeStdin(prompt, input.mcpServers ?? []));
           child.stdin.end();
 
           const killTimer = setTimeout(() => {
@@ -494,11 +499,24 @@ export function createHeadlessBackend(spec: HeadlessBackendSpec, options: {
  * terminal (as under this server) and discards the prompt it just read. This
  * bridge drains stdin first, so that call sees EOF and returns None — our
  * sys.argv prompt wins instead. Confirmed against the installed CLI. */
+// The first stdin line is the managed MCP server list for Vibe's documented
+// VIBE_MCP_SERVERS config layer, set for this process only so the user's
+// ~/.vibe/config.toml is never rewritten; the rest is the prompt.
 const VIBE_STDIN_BRIDGE = [
-  'import sys',
-  'prompt = sys.stdin.buffer.read().decode("utf-8", "replace")',
+  'import os, sys',
+  'servers, _, prompt = sys.stdin.buffer.read().decode("utf-8", "replace").partition("\\n")',
+  'if servers != "[]": os.environ["VIBE_MCP_SERVERS"] = servers',
   'sys.argv = ["vibe", "-p", prompt, "--output", "text", "--agent", sys.argv[1]]',
-  'from vibe.cli.entrypoint import main',
+  'try:',
+  '    from vibe.cli.launcher import main',
+  'except ModuleNotFoundError as exc:',
+  '    if exc.name not in ("vibe.cli.launcher", "vibe.cli", "vibe"):',
+  '        raise',
+  '    try:',
+  '        from vibe.cli.entrypoint import main',
+  '    except ModuleNotFoundError:',
+  '        sys.stderr.write("Unsupported Vibe installation: neither vibe.cli.launcher nor vibe.cli.entrypoint is available.\\n")',
+  '        sys.exit(1)',
   'sys.exit(main())'
 ].join('\n');
 
@@ -570,7 +588,7 @@ export function vibeBackendSpec(overrides: {
       };
     },
     applyModel: ({ profile }, modelId) => runVibeSetModel(profile, overrides.instance, modelId),
-    encodeStdin: (prompt) => prompt,
+    encodeStdin: (prompt, mcpServers = []) => `${JSON.stringify(vibeMcpServers(mcpServers))}\n${prompt}`,
     decodeToolRequest: decodeVibeToolRequest
   };
 }
@@ -861,6 +879,16 @@ function planHeadlessTool(displayName: string, name: string, args: Record<string
   if (!isInsideWorkingDirectory(resolved, cwd)) {
     throw new Error(`${displayName} requested to read "${requested}", which resolves outside this conversation's working directory (${cwd}).`);
   }
+  const realCwd = realpathSync(cwd);
+  try {
+    const realTarget = realpathSync(resolved);
+    if (!isInsideWorkingDirectory(realTarget, realCwd)) {
+      throw new Error(`${displayName} requested to read "${requested}", which resolves outside this conversation's working directory (${cwd}).`);
+    }
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('resolves outside')) throw error;
+    // Nonexistent targets still fail inside run() after permission handling; only reject symlink escapes here.
+  }
   return {
     title: `Read ${resolved}`,
     kind: 'read',
@@ -876,15 +904,15 @@ function planHeadlessTool(displayName: string, name: string, args: Record<string
       let fd: number | undefined;
       try {
         const real = realpathSync(resolved);
-        if (!isInsideWorkingDirectory(real, cwd)) throw outside;
+        if (!isInsideWorkingDirectory(real, realCwd)) throw outside;
         fd = openSync(real, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
         const opened = fstatSync(fd);
         const current = statSync(real);
-        if (opened.dev !== current.dev || opened.ino !== current.ino || !isInsideWorkingDirectory(real, cwd)) throw outside;
+        if (opened.dev !== current.dev || opened.ino !== current.ino || !isInsideWorkingDirectory(real, realCwd)) throw outside;
         content = Buffer.alloc(Math.min(opened.size, MAX_TOOL_OUTPUT_BYTES + 1));
         content = content.subarray(0, readSync(fd, content, 0, content.length, 0));
       } catch (error) {
-        if (error === outside) throw error;
+        if (error === outside || (error instanceof Error && error.message.includes('resolves outside'))) throw error;
         const detail = error instanceof Error ? error.message : String(error);
         throw new Error(`${displayName} requested to read "${resolved}" but the read failed: ${detail}`);
       } finally {

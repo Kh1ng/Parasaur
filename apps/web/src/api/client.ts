@@ -1120,6 +1120,18 @@ export const backendInstancesApi = {
   setLabel: (profile: string, instance: string, accountLabel: string) => postJson<{ profile: string; backend_instances: import('@git-agent-harness/contracts').BackendInstanceSummary[] }, { profile: string; instance: string; accountLabel: string }>('/api/backend-instances/label', { profile, instance, accountLabel })
 };
 
+type ScheduledChatTask = import('@git-agent-harness/contracts').ScheduledChatTask;
+type ScheduledChatTaskInput = import('@git-agent-harness/contracts').ScheduledChatTaskInput;
+const scheduledTaskPath = (id: string, action = '') => `/api/scheduled-chat-tasks/${encodeURIComponent(id)}${action}`;
+export const scheduledChatTasksApi = {
+  list: () => getJson<import('@git-agent-harness/contracts').ScheduledChatTaskList>('/api/scheduled-chat-tasks'),
+  create: (input: ScheduledChatTaskInput) => postJson<ScheduledChatTask, ScheduledChatTaskInput>('/api/scheduled-chat-tasks', input),
+  update: (id: string, input: ScheduledChatTaskInput) => putJson<ScheduledChatTask, ScheduledChatTaskInput>(scheduledTaskPath(id), input),
+  remove: (id: string) => deleteJson<object>(scheduledTaskPath(id)),
+  setEnabled: (id: string, enabled: boolean) => postJson<ScheduledChatTask, object>(scheduledTaskPath(id, enabled ? '/resume' : '/pause'), {}),
+  runNow: (id: string) => postJson<object, object>(scheduledTaskPath(id, '/run'), {})
+};
+
 export const paidRouteApi = {
   list: (profile: string) => getJson<import('@git-agent-harness/contracts').PaidRouteApproval[]>('/api/route-approvals', { profile }),
   change: (action: 'grant' | 'revoke', scope: import('@git-agent-harness/contracts').PaidRouteScope) => postJson<import('@git-agent-harness/contracts').PaidRouteApproval[], import('@git-agent-harness/contracts').PaidRouteScope & { confirm: true }>(`/api/route-approvals/${action}`, { ...scope, confirm: true })
@@ -1150,4 +1162,15 @@ export const cliRouterApi = {
 export const agentCliApi = {
   versions: () => getJson<import('@git-agent-harness/contracts').AgentVersionsSnapshot>('/api/agents/versions'),
   update: (node_id: string, backend: string) => postJson<{ accepted: boolean }, { node_id: string; backend: string }>('/api/agents/update', { node_id, backend }),
+};
+
+import type { McpDetectedServer, McpServerInput, McpServersSummary } from '@git-agent-harness/contracts';
+/** Owner-only routes; a secret value of null keeps the stored one. */
+export const mcpServersApi = {
+  list: () => getJson<McpServersSummary>('/api/mcp-servers'),
+  detected: () => getJson<{ servers: McpDetectedServer[]; unavailable: { agent: string; reason: string }[] }>('/api/mcp-servers/detected'),
+  create: (server: McpServerInput) => postJson<McpServersSummary, McpServerInput>('/api/mcp-servers', server),
+  update: (name: string, server: McpServerInput) => putJson<McpServersSummary, McpServerInput>(`/api/mcp-servers/${encodeURIComponent(name)}`, server),
+  remove: (name: string) => deleteJson<McpServersSummary>(`/api/mcp-servers/${encodeURIComponent(name)}`),
+  importDetected: (agent: string, name: string, digest: string) => postJson<McpServersSummary, { agent: string; name: string; digest: string }>('/api/mcp-servers/import', { agent, name, digest })
 };

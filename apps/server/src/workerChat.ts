@@ -4,7 +4,7 @@ import { Router } from 'express';
 import { randomUUID } from 'node:crypto';
 import type { ChatTranscriptTurn, HelperRoutePreference, HelperTaskKind, NodeRoleStatus, ProfileSummary } from '@git-agent-harness/contracts';
 import { runProfileList, runSubscriptionRoutes, runQuotaFailure } from './gahCli.js';
-import { releaseManagerConversation, resolveInstanceAdapter, type ManagerAdapter } from './managerChat/registry.js';
+import { releaseManagerConversation, resolveInstanceAdapter, retireStaleMcpAgents, type ManagerAdapter } from './managerChat/registry.js';
 import { archiveSession, chatKey, createSession, getSession, publishWorkspace, refreshWorkspace, resolveSessionCwd, restoreSession, touchSession, updateSession, type ChatSessionStoreOptions } from './managerChat/chatSessions.js';
 import { commitGitChanges, getGitReviewState, getGitStatusCached, getReviewChangesForHelper, getSelectedChangesForHelper } from './gitCache.js';
 import { findOpenPullRequest, publishPullRequest, updatePullRequest } from './gitPullRequest.js';
@@ -14,12 +14,15 @@ import type { WorkerChatEvent } from './workerChatProtocol.js';
 import { chatTitleInput, commitMessageInput, linkedIssueNumbers, prSummaryInput, runHelperTask } from './managerChat/helperTasks.js';
 import { fetchLinkedChatIssues } from './managerChat/issueChats.js';
 import { validHelperRoute } from './managerChat/settingsStore.js';
+import { parseResolvedMcpServers } from './managerChat/mcpServers.js';
+import { redactTurnStreams } from './managerChat/redactText.js';
 import { localChatAccounts } from './chatAccounts.js';
 
 interface ActiveExecution {
   key: string;
   adapter: ManagerAdapter;
   stopping: boolean;
+  startScheduled?: () => void;
   permission?: { id: string; choices: Set<string>; resolve: (choice: string) => void };
   stop: () => void;
 }
@@ -28,16 +31,19 @@ export function createWorkerChatRouter(deps: {
   node: NodeRoleStatus;
   nodeId: string;
   profiles?: () => Promise<ProfileSummary[]>;
-  adapter?: (backend: string, profile?: string, instance?: string | null) => ManagerAdapter | Promise<ManagerAdapter>;
+  adapter?: (backend: string, profile?: string, instance?: string | null, scheduled?: boolean) => ManagerAdapter | Promise<ManagerAdapter>;
   sessions?: ChatSessionStoreOptions;
   accounts?: typeof localChatAccounts;
   release?: typeof releaseManagerConversation;
+  retireStaleMcp?: typeof retireStaleMcpAgents;
 }) {
   const router = Router();
   const active = new Map<string, ActiveExecution>();
   const workspaceOperations = new Set<string>();
   const profiles = deps.profiles ?? runProfileList;
-  const adapterFor = deps.adapter ?? ((backend: string, profile?: string, instance?: string | null) => resolveInstanceAdapter(profile ?? '', backend, instance));
+  const retireStale = deps.retireStaleMcp ?? retireStaleMcpAgents;
+  const adapterFor = deps.adapter ?? ((backend: string, profile?: string, instance?: string | null, scheduled?: boolean) =>
+    resolveInstanceAdapter(profile ?? '', backend, instance, scheduled));
   router.post('/', async (req, res) => {
     if (deps.node.role !== 'worker') return void res.status(409).json({ error: 'Agent execution belongs on a worker.' });
     const body = req.body;
@@ -45,8 +51,10 @@ export function createWorkerChatRouter(deps: {
     if (!body || typeof body.profile !== 'string' || !body.profile || typeof body.action !== 'string') {
       return void res.status(400).json({ error: 'A profile and worker chat action are required.' });
     }
-    const actions = ['accounts', 'quota-routes', 'quota-failure', 'create', 'prepare', 'handoff', 'archive', 'restore', 'models', 'set-model', 'set-effort', 'commands', 'run', 'cancel', 'steer', 'permission', 'git-status', 'git-review', 'git-commit', 'git-publish', 'git-update', 'helper-task'];
+    const actions = ['capabilities', 'accounts', 'quota-routes', 'quota-failure', 'create', 'prepare', 'handoff', 'archive', 'restore', 'models', 'set-model', 'set-effort', 'commands', 'run', 'prepare-scheduled-turn', 'start-scheduled', 'cancel', 'steer', 'permission', 'git-status', 'git-review', 'git-commit', 'git-publish', 'git-update', 'helper-task'];
     if (!actions.includes(body.action)) return void res.status(400).json({ error: 'Unknown worker chat action.' });
+    const scheduled = body.action === 'prepare-scheduled-turn';
+    const running = body.action === 'run' || scheduled;
     const sessionId = body.sessionId;
     if (sessionId !== undefined && (typeof sessionId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(sessionId))) {
       return void res.status(400).json({ error: 'Invalid chat session identity.' });
@@ -54,8 +62,12 @@ export function createWorkerChatRouter(deps: {
     let workspaceKey: string | undefined;
     try {
       const profile = (await profiles()).find(candidate => candidate.name === body.profile);
+      if (running && res.destroyed) return;
       if (!profile) return void res.status(404).json({ error: 'This worker does not have that profile.' });
       if (!profile.web_url || body.repo !== profile.repo || body.provider !== profile.provider || body.origin !== new URL(profile.web_url).origin) return void res.status(409).json({ error: 'The worker profile refers to a different repository or provider host.' });
+      // Central asks before it sends managed MCP servers, so an older worker
+      // (which rejects this action) is refused before any turn starts.
+      if (body.action === 'capabilities') return void res.json({ mcp: 1 });
       if (body.action === 'accounts') {
         if (typeof body.backend !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(body.backend)) return void res.status(400).json({ error: 'Invalid account runner.' });
         return void res.json({ accounts: await (deps.accounts ?? localChatAccounts)(body.profile, body.backend) });
@@ -69,7 +81,7 @@ export function createWorkerChatRouter(deps: {
         return void res.json(await runQuotaFailure(body.profile, body.backend, body.backendInstance, body.model, body.message));
       }
       const key = chatKey(body.profile, sessionId);
-      if (['create', 'prepare', 'handoff', 'archive', 'restore', 'run', 'git-commit', 'git-publish', 'git-update'].includes(body.action)) {
+      if (running || ['create', 'prepare', 'handoff', 'archive', 'restore', 'git-commit', 'git-publish', 'git-update'].includes(body.action)) {
         if (workspaceOperations.has(key) || [...active.values()].some(turn => turn.key === key)) {
           return void res.status(409).json({ error: 'Stop the active turn before changing this worker workspace.' });
         }
@@ -130,16 +142,32 @@ export function createWorkerChatRouter(deps: {
           adapter: async (_profile, backend, instance) => adapterFor(backend, body.profile, instance)
         }), ...(skippedFiles.length ? { skippedFiles } : {}) });
       }
-      if (body.action === 'run' && (typeof body.requestId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(body.requestId)
+      if (running && (typeof body.requestId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(body.requestId)
         || typeof body.prompt !== 'string' || !Array.isArray(body.history)
         || body.history.length > 2000 || !body.history.every((turn: ChatTranscriptTurn) => turn && ['user', 'assistant', 'system', 'tool'].includes(turn.role) && typeof turn.text === 'string'))) {
         return void res.status(400).json({ error: 'Invalid worker turn.' });
       }
-      if (['cancel', 'steer', 'permission'].includes(body.action)) {
+      // A managed server is a command this worker will run. Accept one only
+      // with central's credential, never through the local-caller exemption,
+      // and check that before reading anything else of the list.
+      const fromCentral = res.locals.authPrincipal?.kind === 'owner' && req.headers.authorization?.startsWith('Bearer ') === true;
+      if (body.action === 'run' && !fromCentral && ((Array.isArray(body.mcpServers) && body.mcpServers.length > 0)
+        || (Array.isArray(body.mcpSecrets) && body.mcpSecrets.length > 0))) {
+        return void res.status(403).json({ error: 'Managed MCP servers are accepted only from central over an authenticated link.' });
+      }
+      let mcp: ReturnType<typeof parseResolvedMcpServers>;
+      try { mcp = parseResolvedMcpServers(body.action === 'run' ? body.mcpServers ?? [] : undefined, body.mcpSecrets ?? []); }
+      catch { return void res.status(400).json({ error: 'Invalid worker turn.' }); }
+      if (['start-scheduled', 'cancel', 'steer', 'permission'].includes(body.action)) {
         const execution = active.get(body.requestId);
         if (!execution || execution.key !== key) return void res.status(409).json({ error: 'No matching worker turn is active.' });
         if (execution.stopping && body.action !== 'cancel') return void res.status(409).json({ error: 'The worker turn is stopping.' });
-        if (body.action === 'cancel') {
+        if (body.action === 'start-scheduled') {
+          if (res.destroyed) return;
+          if (!execution.startScheduled) return void res.status(409).json({ error: 'No scheduled turn is waiting to start.' });
+          execution.startScheduled();
+          execution.startScheduled = undefined;
+        } else if (body.action === 'cancel') {
           execution.stop();
           void execution.adapter.cancelTurn(key).catch(() => undefined);
         } else if (body.action === 'steer') {
@@ -204,7 +232,8 @@ export function createWorkerChatRouter(deps: {
       if (backendInstance !== null && (typeof backendInstance !== 'string' || !/^[a-zA-Z0-9_.-]{1,128}$/.test(backendInstance))) {
         return void res.status(400).json({ error: 'Invalid backend instance.' });
       }
-      const adapter = await adapterFor(backend, body.profile, backendInstance);
+      const adapter = await adapterFor(backend, body.profile, backendInstance, scheduled);
+      if (running && res.destroyed) return;
       if (body.action === 'set-model' || body.action === 'set-effort') {
         const value = body.action === 'set-model' ? body.model : body.reasoningEffort;
         if (typeof value !== 'string' || !value.trim() || value.length > 256) return void res.status(400).json({ error: 'A valid model or reasoning effort is required.' });
@@ -273,10 +302,23 @@ export function createWorkerChatRouter(deps: {
         }
         return void res.json({ session: getSession(body.profile, sessionId!, deps.sessions) });
       }
+      // A disconnect during an awaited lookup must stop before dispatch.
+      if (res.destroyed) return;
       if (active.has(body.requestId) || [...active.values()].some(turn => turn.key === key)) return void res.status(409).json({ error: 'This worker conversation already has an active turn.' });
       let stop!: () => void;
       const stopped = new Promise<never>((_, reject) => { stop = () => reject(new Error('Worker turn stopped.')); });
-      const execution: ActiveExecution = { key, adapter, stopping: false, stop: () => { execution.stopping = true; execution.permission?.resolve('cancelled'); stop(); } };
+      const scheduledDispatch = scheduled ? new AbortController() : undefined;
+      let startScheduled: (() => void) | undefined;
+      const readyToRun = scheduled ? new Promise<void>(resolve => { startScheduled = resolve; }) : Promise.resolve();
+      const execution: ActiveExecution = {
+        key, adapter, stopping: false, startScheduled,
+        stop: () => {
+          execution.stopping = true;
+          scheduledDispatch?.abort();
+          execution.permission?.resolve('cancelled');
+          stop();
+        }
+      };
       active.set(body.requestId, execution);
       res.status(200).set({ 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
       res.flushHeaders();
@@ -294,25 +336,43 @@ export function createWorkerChatRouter(deps: {
         void adapter.cancelTurn(key).catch(() => undefined);
       };
       res.once('close', disconnect);
+      const servers = mcp?.servers ?? [];
+      // Agents of this project still holding a different list go now (idle)
+      // or after their prompt; this conversation compares its own list.
+      retireStale({ profile: body.profile, mcpServers: servers, exceptKey: key });
+      if (servers.length) emit({ type: 'mcp', count: servers.length });
+      // Scrub output here too, before it leaves the worker.
+      const redacted = redactTurnStreams<Extract<WorkerChatEvent, { type: 'toolCall' }>['tool']>({
+        onChunk: text => emit({ type: 'chunk', text }),
+        onToolResult: (name, text) => emit({ type: 'toolResult', name, text }),
+        onToolCall: tool => emit({ type: 'toolCall', tool })
+      }, mcp?.secrets ?? []);
       try {
-        const run = Promise.resolve().then(() => adapter.runTurn({ key, profile: body.profile }, {
-          prompt: body.prompt, history: body.history, cwd, model: settings.model, reasoningEffort: settings.reasoningEffort,
-          onChunk: text => emit({ type: 'chunk', text }),
-          onToolResult: (name, text) => emit({ type: 'toolResult', name, text }),
-          onToolCall: tool => emit({ type: 'toolCall', tool }),
-          requestPermission: request => new Promise<string>(resolve => {
-            if (execution.stopping) return resolve('cancelled');
-            execution.permission?.resolve('cancelled');
-            const id = randomUUID();
-            execution.permission = { id, choices: new Set(request.options.map(option => option.optionId)), resolve };
-            emit({ type: 'permission', id, request });
-          })
-        }));
+        const run = Promise.race([readyToRun, stopped]).then(() => {
+          if (execution.stopping || res.destroyed) throw new Error('Worker turn stopped.');
+          return adapter.runTurn({ key, profile: body.profile }, {
+            prompt: body.prompt, history: body.history, cwd, model: settings.model, reasoningEffort: settings.reasoningEffort,
+            scheduledSignal: scheduledDispatch?.signal,
+            // Always explicit: a run without servers never inherits an earlier list.
+            mcpServers: scheduled ? [] : servers, mcpSecrets: scheduled ? [] : (mcp?.secrets ?? []),
+            ...redacted.streams,
+            requestPermission: unredacted => new Promise<string>(resolve => {
+              const request = redacted.permission(unredacted);
+              if (execution.stopping) return resolve('cancelled');
+              if (scheduled && execution.permission) return resolve('cancelled');
+              execution.permission?.resolve('cancelled');
+              const id = randomUUID();
+              execution.permission = { id, choices: new Set(request.options.map(option => option.optionId)), resolve };
+              emit({ type: 'permission', id, request });
+            })
+          });
+        });
         // A cancellation acknowledgement is not proof the process stopped. Keep
         // the workspace fenced until the adapter's actual execution settles.
         const release = () => { if (active.get(body.requestId) === execution) active.delete(body.requestId); };
-        void run.then(release, release);
-        const result = await Promise.race([stopped, run]);
+        const settled = run.then(result => redacted.finish(result), error => redacted.fail(error));
+        void settled.then(release, release);
+        const result = await Promise.race([stopped, settled]);
         if (sessionId) touchSession(body.profile, sessionId, deps.sessions);
         emit({ type: 'result', result });
       } catch (error) {
