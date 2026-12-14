@@ -70,6 +70,8 @@ import { ScheduledChatTargetError } from '../scheduledChatTasks.js';
 import type { ManagerAdapter, ManagerAttachment } from './registry.js';
 import { CHAT_ATTACHMENT_LIMITS, listChatAttachments, loadChatAttachments, mayUseAttachment, selectReplayAttachments, withAttachmentStoreLock, type ChatAttachmentPrincipal } from './chatAttachments.js';
 import { CHAT_ATTACHMENT_BACKENDS, SCHEDULED_CHAT_BACKENDS, chatAttachmentsUnsupportedMessage } from '@git-agent-harness/contracts';
+import { resolveMcpServers } from './mcpServers.js';
+import { redactTurnStreams } from './redactText.js';
 import { chatTitleInput, helperFallback, recordHelperUsage, runHelperTask, type HelperTaskResult } from './helperTasks.js';
 
 // Serializes turns per profile -- without this, two concurrent messages for
@@ -134,6 +136,9 @@ let permissionPublisher: PermissionPublish | undefined;
 export interface ManagerChatTurnHooks {
   onPermission?: PermissionPublish;
   wakeRetry?: boolean;
+  /** The owner (not a paired device, GitLab identity, Telegram or a wake)
+   * sent this turn. Only such turns start managed MCP servers. */
+  ownerInitiated?: boolean;
   /** The user's own text when `message` also carries quoted context; the
    * fallback title is derived from it alone. */
   titleText?: string;
@@ -248,10 +253,22 @@ interface ActiveTurn {
   /** In-flight previewProxy.set promises (WP3), awaited before the turn
    * resolves so a clear() racing a pending set can't leak a listener. */
   previewSets: Promise<unknown>[];
+  /** The running attempt was given managed MCP servers: only the owner may
+   * steer it or answer its permission requests. */
+  managedMcp?: boolean;
   scheduled?: ScheduledTurn;
   scheduledDispatch?: AbortController;
 }
 const activeTurns = new Map<string, ActiveTurn>();
+
+/** A turn given managed MCP servers runs with the owner's tool credentials:
+ * only the owner may steer it or approve its permission requests. Anyone
+ * who may answer can still decline, which never uses a tool. */
+export function assertManagedTurnCaller(turn: { managedMcp?: boolean }, caller: { owner: boolean }, optionId?: string): void {
+  if (turn.managedMcp && !caller.owner && optionId !== 'cancelled') {
+    throw new Error('Only the owner can steer or answer a turn that uses managed MCP servers.');
+  }
+}
 
 const CANCEL_SETTLE_TIMEOUT_MS = 8_000;
 /** Nobody answers a permission prompt within this window -> cancel the
@@ -814,6 +831,8 @@ export interface RunTurnContext {
   reasoningEffort?: string | null;
   route?: ChatRoute;
   sessionId?: string;
+  /** See ManagerChatTurnHooks.ownerInitiated; absent means no MCP servers. */
+  ownerInitiated?: boolean;
   /** Files attached to this turn, resolved from the session's attachment
    * store (see chatAttachments.ts). Absent = a text-only turn. */
   attachments?: ManagerAttachment[];
@@ -927,6 +946,16 @@ export async function runTurn(
             });
           }
         }
+        const mcp = resolveMcpServers(profile, backendId, {
+          ownerInitiated: context.ownerInitiated === true,
+          link: !context.route?.remote ? 'local'
+            : !context.route.remote.linkIdentifies ? 'unauthenticated'
+            : context.route.remote.linkKind === 'lan' ? 'plaintext' : 'encrypted'
+        });
+        // Agent output is scrubbed of managed MCP secrets here, before it is
+        // streamed, journaled or stored, whether the agent ran locally or on a worker.
+        const redacted = redactTurnStreams({ onChunk, onToolResult, onToolCall });
+        active.managedMcp = mcp.servers.length > 0;
         // The attachment note (names only) joins the model-facing prompt,
         // matching what deriveModelHistory replays for this turn, so the
         // backend's history catch-up keeps matching turn over turn.
@@ -941,16 +970,18 @@ export async function runTurn(
         const r = await adapter.runTurn({ key: context.key, profile }, {
           prompt: modelPrompt,
           history: CHAT_ATTACHMENT_BACKENDS.includes(backendId) ? history : context.historyWithoutAttachments ?? history,
-          onChunk,
-          onToolResult,
+          ...redacted.streams,
           cwd: context.cwd,
           model,
           reasoningEffort,
           scheduledSignal: active.scheduledDispatch?.signal,
-          onToolCall,
           ...(context.attachments && context.attachments.length > 0 ? { attachments: context.attachments } : {}),
           ...(context.loadHistoryAttachments ? { loadHistoryAttachments: context.loadHistoryAttachments } : {}),
-          requestPermission: (request) => new Promise<string>((resolve, reject) => {
+          // Always a list: a turn without servers must not reuse a session that has them.
+          mcpServers: mcp.servers,
+          mcpSecrets: mcp.secrets,
+          requestPermission: (unredacted) => new Promise<string>((resolve, reject) => {
+            const request = redacted.permission(unredacted);
             // One live permission at a time per turn: the backend blocks
             // until the human answers, the turn is cancelled, or the
             // timeout cancels fail-closed.
@@ -1045,8 +1076,8 @@ export async function runTurn(
               }
             });
           })
-        });
-        return r;
+        }).catch((error: unknown) => redacted.fail(error));
+        return redacted.finish(r);
       };
       const nodeId = context.route?.nodeId ?? localChatNodeId();
       try {
@@ -1136,11 +1167,13 @@ export async function cancelManagerChatTurn(profile: string, sessionId?: string)
 export async function steerManagerChatTurn(
   profile: string,
   message: string,
-  sessionId?: string
+  sessionId?: string,
+  caller: { owner: boolean } = { owner: false }
 ): Promise<{ outcome: 'injected' }> {
   const key = chatKey(profile, sessionId);
   const active = activeTurns.get(key);
   if (!active) throw new Error('No turn is in flight for this conversation.');
+  assertManagedTurnCaller(active, caller);
 
   const result = await (active.adapter ?? resolveAdapter(active.backend)).steerTurn(key, message);
   const sessionOpts = sessionId && sessionId !== 'default' ? { ...logOptions, sessionId } : logOptions;
@@ -1162,10 +1195,12 @@ export async function respondManagerChatPermission(
   profile: string,
   sessionId: string | undefined,
   permissionId: string,
-  optionId: string
+  optionId: string,
+  caller: { owner: boolean } = { owner: false }
 ): Promise<boolean> {
   const active = activeTurns.get(chatKey(profile, sessionId));
   if (!active || active.pendingPermission?.permissionId !== permissionId) return false;
+  assertManagedTurnCaller(active, caller, optionId);
   if (active.pendingPermission.scheduledChoices && !active.pendingPermission.scheduledChoices.has(optionId)) return false;
   const logOpts = sessionId && sessionId !== 'default' ? { ...logOptions, sessionId } : logOptions;
   appendEvents(profile, [{
@@ -1634,7 +1669,7 @@ export function sendManagerChatMessage(
           detectPreview(text);
         },
         active,
-        { key, sessionId, backend: sessionContext.backend, backendInstance: sessionContext.backendInstance, cwd: sessionContext.cwd, worktree: sessionContext.worktree, model: sessionContext.model, reasoningEffort: sessionContext.reasoningEffort, route: sessionContext.route, ...(turnAttachments.length > 0 ? { attachments: turnAttachments } : {}), loadHistoryAttachments, historyWithoutAttachments },
+        { key, sessionId, backend: sessionContext.backend, backendInstance: sessionContext.backendInstance, cwd: sessionContext.cwd, worktree: sessionContext.worktree, model: sessionContext.model, reasoningEffort: sessionContext.reasoningEffort, route: sessionContext.route, ownerInitiated: hooks.ownerInitiated === true, ...(turnAttachments.length > 0 ? { attachments: turnAttachments } : {}), loadHistoryAttachments, historyWithoutAttachments },
         onToolCall
       );
       // A cancel is a barrier for the queue: once we've sent session/cancel
