@@ -69,6 +69,7 @@ export function MobileControlBar({
         <button
           type="button"
           onClick={() => onNavigate('chat')}
+          aria-label="Open Chat"
           className="btn-secondary min-h-11 flex-col gap-0.5 !px-2 text-[11px]"
         >
           <MessageSquare size={15} aria-hidden="true" />
@@ -77,6 +78,7 @@ export function MobileControlBar({
         <button
           type="button"
           onClick={() => onNavigate('kanban')}
+          aria-label="Open Kanban board"
           className="btn-secondary min-h-11 flex-col gap-0.5 !px-2 text-[11px]"
         >
           <KanbanSquare size={15} aria-hidden="true" />
@@ -85,6 +87,7 @@ export function MobileControlBar({
         <button
           type="button"
           onClick={() => onNavigate('git')}
+          aria-label="Open Git"
           className="btn-secondary min-h-11 flex-col gap-0.5 !px-2 text-[11px]"
         >
           <FolderGit2 size={15} aria-hidden="true" />

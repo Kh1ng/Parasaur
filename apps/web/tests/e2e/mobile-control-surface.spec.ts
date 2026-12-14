@@ -23,15 +23,15 @@ for (const viewport of [
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 
     // 1-tap bottom nav transitions across core surfaces.
-    await bottomNav.getByRole('button', { name: 'Chat', exact: true }).click();
+    await bottomNav.getByRole('button', { name: 'Go to Chat', exact: true }).click();
     await expect(page.getByPlaceholder(/Message the manager/)).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 
-    await bottomNav.getByRole('button', { name: 'Factory' }).click();
+    await bottomNav.getByRole('button', { name: /Go to Factory/ }).click();
     await expect(page.getByRole('heading', { name: 'Factory', exact: true })).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 
-    await bottomNav.getByRole('button', { name: 'Git', exact: true }).click();
+    await bottomNav.getByRole('button', { name: 'Go to Git', exact: true }).click();
     await expect(page.getByRole('heading', { name: 'Git', exact: true })).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 
@@ -50,7 +50,7 @@ for (const viewport of [
     await expect(page.getByRole('heading', { name: 'Connection & pairing' })).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 
-    await bottomNav.getByRole('button', { name: 'Home', exact: true }).click();
+    await bottomNav.getByRole('button', { name: 'Go to Home', exact: true }).click();
     await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible();
   });
 }

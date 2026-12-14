@@ -92,6 +92,7 @@ export function MobileBottomNav({
           <button
             type="button"
             onClick={() => go('overview')}
+            aria-label="Go to Home"
             aria-current={isHome ? 'page' : undefined}
             className={itemClass(isHome)}
           >
@@ -102,6 +103,7 @@ export function MobileBottomNav({
           <button
             type="button"
             onClick={() => go('chat')}
+            aria-label="Go to Chat"
             aria-current={isChat ? 'page' : undefined}
             className={itemClass(isChat)}
           >
@@ -112,6 +114,7 @@ export function MobileBottomNav({
           <button
             type="button"
             onClick={() => go('work')}
+            aria-label={activeWorkersCount > 0 ? `Go to Factory (${activeWorkersCount} running)` : 'Go to Factory'}
             aria-current={isFactory ? 'page' : undefined}
             className={itemClass(isFactory)}
           >
@@ -119,7 +122,7 @@ export function MobileBottomNav({
             <span>Factory</span>
             {activeWorkersCount > 0 && (
               <span
-                aria-label={`${activeWorkersCount} running`}
+                aria-hidden="true"
                 className="absolute right-2 top-1 min-w-4 rounded-full bg-good px-1 text-center text-[9px] font-bold text-page"
               >
                 {activeWorkersCount}
@@ -130,6 +133,7 @@ export function MobileBottomNav({
           <button
             type="button"
             onClick={() => go('git')}
+            aria-label="Go to Git"
             aria-current={isGit ? 'page' : undefined}
             className={itemClass(isGit)}
           >
